@@ -10,7 +10,8 @@ import dataclasses
 import json
 import math
 import os
-from pathlib import Path
+from collections import defaultdict, deque
+from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
 
 from traceroot.eval.types import Score
@@ -20,6 +21,32 @@ from traceroot.utils import serialize_value
 # them on load so a scorer's non-finite result round-trips AS non-finite (no pass verdict, excluded
 # from the mean) instead of masquerading as a legitimate categorical string score on re-upload.
 _NONFINITE_TOKENS = {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}
+
+
+def _is_runner_artifact(doc: dict[str, Any]) -> bool:
+    return doc.get("kind") == "eval_run" or ("cases" in doc and "item_results" not in doc)
+
+
+def _case_payload(row: dict[str, Any], field: str, payloads_complete: bool) -> Any:
+    value = row[field]
+    if "unavailable_payloads" in row:
+        return None if field in row["unavailable_payloads"] else value
+    # Older writers stored the markers inline without recording which fields they replaced.
+    if isinstance(value, dict):
+        if (
+            value.keys() == {"unserializable", "reason"}
+            and value["unserializable"] is True
+            and isinstance(value["reason"], str)
+        ):
+            return None
+        if (
+            not payloads_complete
+            and value.keys() == {"truncated", "preview"}
+            and value["truncated"] is True
+            and isinstance(value["preview"], str)
+        ):
+            return None
+    return value
 
 
 def _restore_score_value(value: Any) -> Any:
@@ -291,7 +318,7 @@ class EvalRunResult:
         This lets ``--baseline`` load an artifact created by either path without a
         schema ``KeyError``.
         """
-        if d.get("kind") == "eval_run" or ("cases" in d and "item_results" not in d):
+        if _is_runner_artifact(d):
             return cls._from_runner_artifact(d)
         ds = d.get("dataset")
         return cls(
@@ -368,39 +395,57 @@ class EvalRunResult:
         os.replace(tmp, p)
 
     @classmethod
-    def load(cls, path: str) -> EvalRunResult:
+    def load(cls, path: str, *, cases_path: str | Path | None = None) -> EvalRunResult:
         """Load a saved result or a runner summary and its adjacent case payloads.
 
         Keep the runner's .json and .cases.jsonl files together to inspect or re-upload
-        case inputs and outputs. A standalone summary can still be used for comparison.
+        case inputs and outputs. Pass cases_path explicitly for a separately stored sidecar.
+        A standalone summary can still be used for comparison. Unavailable payload fields
+        (truncated or unserializable) are left as None.
         """
         run_path = Path(path)
         doc = json.loads(run_path.read_text(encoding="utf-8"))
         result = cls.from_dict(doc)
-        if doc.get("kind") != "eval_run":
+        if not _is_runner_artifact(doc):
             return result
 
-        # Resolve relative to the file being loaded: an artifact pair can be copied from CI.
-        cases_path = run_path.with_suffix(".cases.jsonl")
-        try:
-            case_file = cases_path.open(encoding="utf-8")
-        except FileNotFoundError:
-            return result
+        artifact = doc.get("artifact") or {}
+        if cases_path is None:
+            # Never follow an artifact producer's absolute path on the reader's machine.
+            # Take just the basename, including for artifacts copied from Windows to Unix.
+            basename = PureWindowsPath(artifact.get("cases") or "").name
+            sidecar = run_path.with_suffix(".cases.jsonl")
+            if basename and basename != "..":
+                named_sidecar = run_path.with_name(basename)
+                if named_sidecar != run_path and named_sidecar.is_file():
+                    sidecar = named_sidecar
+            if not sidecar.exists():
+                return result
+        else:
+            sidecar = Path(cases_path)
 
-        remaining = {item.case_id: item for item in result.item_results}
-        with case_file:
+        remaining: dict[str, deque[EvalItemResult]] = defaultdict(deque)
+        for item in result.item_results:
+            remaining[item.case_id].append(item)
+        with sidecar.open(encoding="utf-8") as case_file:
             for line in case_file:
                 row = json.loads(line)
-                item = remaining.pop(row["case_id"], None)
-                if item is None:
-                    raise ValueError(
-                        f"Unexpected or repeated case ID in {cases_path}: {row['case_id']}"
+                case_id = row["case_id"]
+                if case_id not in remaining:
+                    raise ValueError(f"Unexpected or repeated case ID in {sidecar}: {case_id}")
+                # The writer emits summary and sidecar rows in the same order for each ID.
+                items = remaining[case_id]
+                item = items.popleft()
+                if not items:
+                    del remaining[case_id]
+                for field in ("input", "output", "expected"):
+                    setattr(
+                        item,
+                        field,
+                        _case_payload(row, field, artifact.get("payloads") == "complete"),
                     )
-                item.input = row["input"]
-                item.output = row["output"]
-                item.expected = row["expected"]
         if remaining:
-            raise ValueError(f"Missing case payloads in {cases_path}: {', '.join(remaining)}")
+            raise ValueError(f"Missing case payloads in {sidecar}: {', '.join(remaining)}")
         return result
 
     def upload(self, transport: Any = None) -> EvalRunResult:
