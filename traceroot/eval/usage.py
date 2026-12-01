@@ -221,12 +221,12 @@ class CaseUsage:
 
     def borrow(self, call: dict[str, Any], wrapper: Mapping[str, Any]) -> None:
         """Complete ``call``, one added to this case, from ``wrapper``, its sole LLM wrapper's
-        reading: the tokens when the call reported no usage, and the cost when it has no price.
-        What the call reported itself stands."""
+        reading: the tokens, all together, when the call reported no usage and the wrapper did,
+        and the cost when the call has no price. What the call reported itself stands."""
         with self._lock:
             if self._closed:
                 return
-            if not _has_usage(call):
+            if not _has_usage(call) and _has_usage(wrapper):
                 for field in _TOKEN_FIELDS:
                     call[field] = wrapper[field]
             if call["cost"] is None:
