@@ -389,6 +389,19 @@ class TestCollector:
             **_covered(2, input_tokens=16, output_tokens=4, total_tokens=20, cost=0.75),
         )
 
+    def test_a_wrapper_that_reported_no_tokens_lends_none(self, tracer):
+        # The call's own cache count stands; only the price, which it lacks, comes from the wrapper.
+        case = usage.CaseUsage("c")
+        with (
+            usage.scope(case, usage.TASK),
+            _llm(tracer, "framework", **{COST: 0.5}),
+            _llm(tracer, "provider", **{"llm.token_count.prompt_details.cache_read": 7}),
+        ):
+            pass
+        assert case.take()["task"] == _bucket(
+            llm_calls=1, currency="USD", **_covered(1, cache_read_tokens=7, cost=0.5)
+        )
+
     def test_a_zero_cost_without_usage_is_no_price(self, tracer):
         case = usage.CaseUsage("c")
         with usage.scope(case, usage.TASK):
