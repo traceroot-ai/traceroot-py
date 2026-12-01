@@ -44,6 +44,7 @@ from traceroot.transport.span_processor import (
 KIND = "openinference.span.kind"
 PROMPT = "llm.token_count.prompt"
 COMPLETION = "llm.token_count.completion"
+COST = "llm.cost.total"
 
 
 def _bucket(**fields):
@@ -323,6 +324,104 @@ class TestCollector:
         assert case.take()["task"] == _bucket(
             llm_calls=2, **_covered(2, input_tokens=13, output_tokens=4, total_tokens=17)
         )
+
+    @pytest.mark.parametrize(("role", "bucket"), [(usage.TASK, "task"), (usage.SCORER, "scorers")])
+    @pytest.mark.parametrize("between", [False, True], ids=["direct", "under-a-chain"])
+    def test_a_call_that_reported_no_usage_takes_its_sole_wrappers(
+        self, tracer, role, bucket, between
+    ):
+        # A streamed provider call can report nothing while the framework span around it has the
+        # usage and the price: one call, with the wrapper's figures, in the call's own bucket.
+        case = usage.CaseUsage("c")
+        with (
+            usage.scope(case, role),
+            _llm(tracer, "framework", **{PROMPT: 11, COMPLETION: 7, COST: 0.001}),
+            tracer.start_as_current_span("chain", attributes={KIND: "CHAIN"})
+            if between
+            else contextlib.nullcontext(),
+            _llm(tracer, "provider"),
+        ):
+            pass
+        assert case.take() == {
+            "task": usage.empty_bucket(),
+            "scorers": usage.empty_bucket(),
+            bucket: _bucket(
+                llm_calls=1,
+                currency="USD",
+                **_covered(1, input_tokens=11, output_tokens=7, total_tokens=18, cost=0.001),
+            ),
+        }
+
+    def test_a_wrapper_around_several_calls_lends_nothing(self, tracer):
+        # Its figures are a total for both calls, so neither takes them, although one reported
+        # nothing and the other no price.
+        case = usage.CaseUsage("c")
+        with (
+            usage.scope(case, usage.TASK),
+            _llm(tracer, "agent_step", **{PROMPT: 50, COMPLETION: 20, COST: 0.5}),
+        ):
+            with _llm(tracer, "first", **{PROMPT: 5, COMPLETION: 1}):
+                pass
+            with _llm(tracer, "second"):
+                pass
+        assert case.take()["task"] == _bucket(
+            llm_calls=2, **_covered(1, input_tokens=5, output_tokens=1, total_tokens=6)
+        )
+
+    def test_a_call_keeps_what_it_reported_and_takes_only_what_it_did_not(self, tracer):
+        case = usage.CaseUsage("c")
+        with usage.scope(case, usage.TASK):
+            # Its own tokens and price stand.
+            with (
+                _llm(tracer, "framework", **{PROMPT: 100, COMPLETION: 100, COST: 0.5}),
+                _llm(tracer, "provider", **{PROMPT: 12, COMPLETION: 3, COST: 0.25}),
+            ):
+                pass
+            # Its own tokens stand, and it takes the wrapper's price, having none.
+            with (
+                _llm(tracer, "framework", **{PROMPT: 100, COMPLETION: 100, COST: 0.5}),
+                _llm(tracer, "provider", **{PROMPT: 4, COMPLETION: 1}),
+            ):
+                pass
+        assert case.take()["task"] == _bucket(
+            llm_calls=2,
+            currency="USD",
+            **_covered(2, input_tokens=16, output_tokens=4, total_tokens=20, cost=0.75),
+        )
+
+    def test_a_zero_cost_without_usage_is_no_price(self, tracer):
+        case = usage.CaseUsage("c")
+        with usage.scope(case, usage.TASK):
+            # Missing telemetry, not a free call: it takes its sole wrapper's price ...
+            with (
+                _llm(tracer, "framework", **{PROMPT: 3, COMPLETION: 2, COST: 0.5}),
+                _llm(tracer, "provider", **{COST: 0}),
+            ):
+                pass
+            # ... or, with no wrapper, stays unpriced.
+            with _llm(tracer, "alone", **{COST: 0}):
+                pass
+        assert case.take()["task"] == _bucket(
+            llm_calls=2,
+            currency="USD",
+            **_covered(1, input_tokens=3, output_tokens=2, total_tokens=5, cost=0.5),
+        )
+        # A 0 on a call that reported usage is a real price.
+        free = usage.CaseUsage("c")
+        with usage.scope(free, usage.TASK), _llm(tracer, **{PROMPT: 2, COST: 0}):
+            pass
+        assert free.take()["task"]["cost"] == 0
+
+    def test_a_scorer_call_takes_nothing_from_a_task_span_around_it(self, tracer):
+        case = usage.CaseUsage("c")
+        with (
+            usage.scope(case, usage.TASK),
+            _llm(tracer, "task_llm", **{PROMPT: 9, COMPLETION: 9, COST: 0.5}),
+            usage.scope(case, usage.SCORER),
+            _llm(tracer, "judge"),
+        ):
+            pass
+        assert case.take()["scorers"] == _bucket(llm_calls=1)
 
     def test_agent_span_with_aggregate_tokens_is_not_counted(self, tracer):
         case = usage.CaseUsage("c")
