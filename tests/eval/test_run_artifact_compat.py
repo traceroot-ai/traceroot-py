@@ -1,7 +1,13 @@
 """One canonical run-artifact reader. EvalRunResult.load understands BOTH the
 save() shape and the runner's run.json, so a loaded run reconstructs cases + scores."""
 
+import json
+from unittest.mock import Mock
+
+import pytest
+
 from traceroot.eval import Dataset, EvalCase, EvalRunResult, evaluate
+from traceroot.eval.results import EvalItemResult, UploadState
 from traceroot.eval.runner import write_artifacts
 
 
@@ -38,6 +44,38 @@ def _write_runner_artifact(result, tmp_path):
 
 
 class TestRunArtifactReader:
+    def test_upload_replays_case_payloads_after_moving_artifact(self, tmp_path):
+        items = [
+            EvalItemResult("a", {"q": 1}, ["first"], None, [], {}, None, None),
+            EvalItemResult("b", "", False, 0, [], {}, None, None),
+        ]
+        run = EvalRunResult("r", items, {}, UploadState(), local_run_id="local")
+        path = _write_runner_artifact(run, tmp_path)
+        moved = tmp_path / "download"
+        moved.mkdir()
+        path.rename(moved / path.name)
+        cases = path.with_suffix(".cases.jsonl")
+        # Payloads are associated by case ID, even if rows arrive in a different order.
+        rows = cases.read_text().splitlines()
+        cases.unlink()
+        (moved / cases.name).write_text("\n".join(reversed(rows)), encoding="utf-8")
+        transport = Mock()
+        EvalRunResult.load(str(moved / path.name)).upload(transport)
+        assert [call.args[1] for call in transport.record_item_result.call_args_list] == items
+
+    def test_summary_without_sidecar_and_mismatched_sidecar(self, tmp_path):
+        item = EvalItemResult("a", "q", "answer", None, [], {}, None, None)
+        path = _write_runner_artifact(EvalRunResult("r", [item], {}, UploadState()), tmp_path)
+        cases = path.with_suffix(".cases.jsonl")
+        cases.unlink()
+        assert EvalRunResult.load(str(path)).results[0].case_id == "a"
+        cases.write_text("", encoding="utf-8")
+        with pytest.raises(ValueError, match="Missing case payloads"):
+            EvalRunResult.load(str(path))
+        cases.write_text(json.dumps({"case_id": "different"}), encoding="utf-8")
+        with pytest.raises(ValueError, match="Unexpected or repeated case ID"):
+            EvalRunResult.load(str(path))
+
     def test_native_save_load_round_trip(self, tmp_path):
         run = evaluate(name="r", dataset=_ds(2), task=echo, scorers=[acc])
         p = tmp_path / "native.json"

@@ -369,7 +369,39 @@ class EvalRunResult:
 
     @classmethod
     def load(cls, path: str) -> EvalRunResult:
-        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+        """Load a saved result or a runner summary and its adjacent case payloads.
+
+        Keep the runner's .json and .cases.jsonl files together to inspect or re-upload
+        case inputs and outputs. A standalone summary can still be used for comparison.
+        """
+        run_path = Path(path)
+        doc = json.loads(run_path.read_text(encoding="utf-8"))
+        result = cls.from_dict(doc)
+        if doc.get("kind") != "eval_run":
+            return result
+
+        # Resolve relative to the file being loaded: an artifact pair can be copied from CI.
+        cases_path = run_path.with_suffix(".cases.jsonl")
+        try:
+            case_file = cases_path.open(encoding="utf-8")
+        except FileNotFoundError:
+            return result
+
+        remaining = {item.case_id: item for item in result.item_results}
+        with case_file:
+            for line in case_file:
+                row = json.loads(line)
+                item = remaining.pop(row["case_id"], None)
+                if item is None:
+                    raise ValueError(
+                        f"Unexpected or repeated case ID in {cases_path}: {row['case_id']}"
+                    )
+                item.input = row["input"]
+                item.output = row["output"]
+                item.expected = row["expected"]
+        if remaining:
+            raise ValueError(f"Missing case payloads in {cases_path}: {', '.join(remaining)}")
+        return result
 
     def upload(self, transport: Any = None) -> EvalRunResult:
         """Explicitly upload this retained run's results/scores (idempotent).
