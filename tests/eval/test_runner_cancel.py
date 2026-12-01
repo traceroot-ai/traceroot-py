@@ -6,8 +6,10 @@ that case, reported once and counted as unconfirmed when no reply came.
 
 Closing the run on TraceRoot is the last step before a cancelled run is saved. It gets what is left
 of ``_CANCEL_SAVE_S`` after the cancellation; a close TraceRoot hasn't acknowledged by then is left
-behind, and the run is saved with ``close_confirmed`` false. Either way the run file is written
-within traceroot-cli's 10 s grace.
+behind, and the run is saved with ``close_confirmed`` false. A close already under way when the run
+is stopped gets the same budget, counted from the signal; that run had run every case, so it keeps
+its status, and the suite stops after it. Either way the run file is written within traceroot-cli's
+10 s grace.
 
 These tests interrupt a run with SIGINT, as the terminal does, while a fake TraceRoot holds the
 reply to one saved result or to closing the run. SIGTERM and SIGHUP, which traceroot-cli forwards
@@ -62,8 +64,9 @@ class _HeldReply(FakeTransport):
     ``failing`` is rejected instead.
 
     ``close`` is how it answers closing the run: at once (None), ``"silent"`` (it takes the close
-    but replies only once ``close_reply`` is set, for up to ``_HOLD_S``) or ``"failing"`` (it
-    rejects the close)."""
+    but replies only once ``close_reply`` is set, for up to ``_HOLD_S``), ``"failing"`` (it
+    rejects the close) or ``"failing-late"`` (it takes the close and rejects it once
+    ``close_reply`` is set). ``closing`` is set once it has taken the close."""
 
     def __init__(
         self, held: str | None = None, failing: str | None = None, close: str | None = None
@@ -77,6 +80,7 @@ class _HeldReply(FakeTransport):
         self.replied = threading.Event()
         self.close_reply = threading.Event()
         self.close_replied = threading.Event()
+        self.closing = threading.Event()
 
     def record_item_result(self, run, item_result):
         if item_result.case_id == self.failing:
@@ -89,11 +93,15 @@ class _HeldReply(FakeTransport):
 
     def finish_run(self, run, status=None, emitted_metrics=None):
         state = super().finish_run(run, status, emitted_metrics)
+        self.closing.set()
         if self.close == "failing":
             raise RuntimeError("HTTP 503: unavailable")
         if self.close == "silent":
             self.close_reply.wait(_HOLD_S)
             self.close_replied.set()
+        if self.close == "failing-late":
+            self.close_reply.wait(_HOLD_S)
+            raise RuntimeError("HTTP 503: unavailable")
         return state
 
     def saved(self) -> list[str]:
@@ -428,6 +436,64 @@ class TestSlowClose:
         assert case_ids == ["a"]
         assert run_doc["upload"]["close_confirmed"] is False
 
+    def test_a_run_stopped_while_it_closes_keeps_its_status_within_the_budget(
+        self, tmp_path, monkeypatch
+    ):
+        # Every case finished and the run was closing as usual, unbounded, when Ctrl+C came. From
+        # then on the close gets the budget a cancelled run's close does, counted from the signal,
+        # and the run keeps the status the close sent.
+        monkeypatch.setattr(engine, "_CANCEL_SAVE_S", 1.0)
+        thread_errors = []
+        monkeypatch.setattr(threading, "excepthook", thread_errors.append)
+        t = _HeldReplyTakingTimeout(close="silent")
+        try:
+            events, run_doc, case_ids, written_after = _interrupted_run(
+                t, ["a", "b"], lambda events: t.closing.is_set(), tmp_path
+            )
+        finally:
+            t.close_reply.set()  # TraceRoot answers only after the run was saved
+
+        # The close was the ordinary one, sent before the signal: no status and no bound.
+        assert ("finish_run", None) in t.calls
+        assert t.offered is None
+        assert 0.9 <= written_after < 1.5, f"run file written {written_after:.1f}s after"
+        assert case_ids == ["a", "b"]
+        assert sorted(_completed(events)) == ["a", "b"]
+        done = next(e for e in events if e["type"] == "evaluation_completed")
+        assert done["status"] == "completed"
+        assert run_doc["status"] == "completed"
+        assert run_doc["is_final"] is True
+        assert run_doc["upload"]["close_confirmed"] is False
+
+        # The late answer, after the run was saved, changes nothing and raises nowhere.
+        assert t.close_replied.wait(5)
+        time.sleep(0.2)  # let the close thread finish with it
+        assert thread_errors == []
+
+    def test_a_run_stopped_while_it_closes_is_saved_when_the_close_then_fails(
+        self, tmp_path, monkeypatch
+    ):
+        # TraceRoot rejects the close shortly after Ctrl+C. The run is saved all the same, with
+        # the status the close sent and an unconfirmed close.
+        monkeypatch.setattr(engine, "_CANCEL_SAVE_S", 3.0)
+        t = _HeldReply(close="failing-late")
+
+        def reject_soon() -> None:
+            time.sleep(0.3)
+            t.close_reply.set()
+
+        events, run_doc, case_ids, written_after = _interrupted_run(
+            t, ["a", "b"], lambda events: t.closing.is_set(), tmp_path, then=reject_soon
+        )
+        # Saved once the close failed, not at the end of the budget.
+        assert written_after < 1.5, f"run file written {written_after:.1f}s after"
+        assert case_ids == ["a", "b"]
+        done = next(e for e in events if e["type"] == "evaluation_completed")
+        assert done["status"] == "completed"
+        assert run_doc["status"] == "completed"
+        assert run_doc["upload"]["close_confirmed"] is False
+        assert ("finish_run", None) in t.calls
+
     def test_a_close_traceroot_rejects_is_recorded_with_the_counts(self, tmp_path):
         t = _HeldReply(failing="bad", close="failing")
         _events, run_doc, case_ids, _ = _interrupted_run(
@@ -551,6 +617,31 @@ held_reply = Evaluation(
     scorers=[scored],
     dataset_id="ds_held",
     max_concurrency=4,
+)
+"""
+
+# Two evaluations in one file, run in turn.
+_TWO_EVALS_SRC = """
+from traceroot import Dataset, Evaluation
+
+def task(x):
+    return x
+
+def scored(ctx):
+    return 1.0
+
+first_ds = Dataset("first")
+for case_id in ("a", "b"):
+    first_ds.add(input=case_id, id=case_id, expected=case_id)
+
+second_ds = Dataset("second")
+second_ds.add(input="z", id="z", expected="z")
+
+first = Evaluation(
+    name="first", dataset=first_ds, task=task, scorers=[scored], dataset_id="ds_first"
+)
+second = Evaluation(
+    name="second", dataset=second_ds, task=task, scorers=[scored], dataset_id="ds_second"
 )
 """
 
@@ -846,6 +937,59 @@ def test_ctrl_c_saves_the_run_when_traceroot_never_answers_closing_it(tmp_path, 
     if held is None:
         # No thread outlived the run, so the process exited the ordinary way.
         assert (tmp_path / "atexit-ran").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups and SIGINT are POSIX")
+def test_ctrl_c_while_the_run_closes_keeps_its_status_within_the_budget(tmp_path):
+    # Every case finished and the run was closing as usual when Ctrl+C came. TraceRoot never
+    # answers the close.
+    with _FakeTraceRoot(silent_close=True) as host:
+        status, events, log, sent_at, exited_after = _stopped_runner(
+            tmp_path, host, _EVAL_SRC, lambda events: host.close_requests == 1
+        )
+
+    assert status is not None, f"the runner was still running {_CLI_GRACE_S}s after SIGINT\n{log}"
+    assert status == 130, log
+    # The close got the budget from the signal, as a cancelled run's close does.
+    written_after = _written_at(events) - sent_at
+    assert _CANCEL_SAVE_S - 1 <= written_after < _CANCEL_SAVE_S + 0.5, f"{written_after:.1f}s"
+    assert exited_after < _CANCEL_SAVE_S + 1.5, f"exited {exited_after:.1f}s after SIGINT\n{log}"
+
+    assert events[-1] == {"type": "suite_completed", "evaluations": 1, "cancelled": True}
+    run_doc, case_ids = _saved(events)
+    # The status the close sent, once, before the signal.
+    assert host.completed_as == "completed"
+    assert host.close_requests == 1
+    assert run_doc["status"] == "completed"
+    assert run_doc["is_final"] is True
+    assert case_ids == ["a", "b", "c", "slow"]
+    assert run_doc["upload"]["close_confirmed"] is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups and SIGINT are POSIX")
+def test_ctrl_c_while_the_first_evaluation_closes_stops_the_second(tmp_path):
+    # Two evaluations in one file. Ctrl+C comes while the first, every case run, is closing.
+    with _FakeTraceRoot(silent_close=True) as host:
+        status, events, log, sent_at, _ = _stopped_runner(
+            tmp_path, host, _TWO_EVALS_SRC, lambda events: host.close_requests == 1
+        )
+
+    assert status is not None, f"the runner was still running {_CLI_GRACE_S}s after SIGINT\n{log}"
+    assert status == 130, log
+    written_after = _written_at(events) - sent_at
+    assert _CANCEL_SAVE_S - 1 <= written_after < _CANCEL_SAVE_S + 0.5, f"{written_after:.1f}s"
+
+    # The first is saved as it finished; the second never starts, and the suite is cancelled.
+    assert [e["name"] for e in events if e["type"] == "evaluation_started"] == ["first"]
+    assert [(e["name"], e["status"]) for e in events if e["type"] == "evaluation_completed"] == [
+        ("first", "completed")
+    ]
+    assert events[-1] == {"type": "suite_completed", "evaluations": 1, "cancelled": True}
+    run_doc, case_ids = _saved(events)
+    assert run_doc["status"] == "completed"
+    assert case_ids == ["a", "b"]
+    assert run_doc["upload"]["close_confirmed"] is False
+    assert host.close_requests == 1
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="process groups and SIGINT are POSIX")

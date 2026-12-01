@@ -269,8 +269,8 @@ _CANCEL_SAVE_S = 8.0
 
 
 def _start_upload(call: Callable[[], Any]) -> asyncio.Future:
-    """Run one BLOCKING upload request (a result, or closing a cancelled run) on a daemon thread;
-    the returned future settles with it.
+    """Run one BLOCKING upload request (a result, or closing the run) on a daemon thread; the
+    returned future settles with it.
 
     Not ``_off_loop``: a cancelled run stops waiting for an upload after ``_CANCEL_DRAIN_S``, and
     for closing the run at ``_CANCEL_SAVE_S``, but ``asyncio.run`` waits for the default executor's
@@ -314,12 +314,8 @@ async def _close_cancelled_run(
     ``cancelled_at`` (a ``time.monotonic()`` mark) and no longer.
 
     A transport whose ``finish_run`` takes a ``timeout``, as PlatformTransport's does, is given the
-    time left, so it neither waits on a reply nor retries past it. The run's own wait ends at the same moment either way, for a transport
-    that can't bound itself. Returns what ``close`` returns, or
-    ``UploadState(close_confirmed=False)`` when TraceRoot hasn't answered by then. The close runs on
-    a daemon thread (see ``_start_upload``), so one left waiting holds up neither saving the run
-    nor the process exit; when it ends, only its outcome is retrieved. A close that fails raises,
-    as on any run.
+    time left, so it neither waits on a reply nor retries past it. The run's own wait ends at the
+    same moment either way, for a transport that can't bound itself (see ``_close_outcome``).
     """
     deadline = cancelled_at + _CANCEL_SAVE_S
     bound = (
@@ -327,7 +323,17 @@ async def _close_cancelled_run(
         if _takes_parameter(transport.finish_run, "timeout")
         else {}
     )
-    closing = _start_upload(lambda: close(**bound))
+    return await _close_outcome(_start_upload(lambda: close(**bound)), deadline)
+
+
+async def _close_outcome(closing: asyncio.Future, deadline: float) -> Any:
+    """What a close started with ``_start_upload`` returns, waiting for it until ``deadline`` (a
+    ``time.monotonic()`` mark) and no longer.
+
+    Returns ``UploadState(close_confirmed=False)`` when TraceRoot hasn't answered by then. The close
+    runs on a daemon thread, so one left waiting holds up neither saving the run nor the process
+    exit; when it ends, only its outcome is retrieved. A close that fails raises, as on any run.
+    """
     try:
         await asyncio.wait({closing}, timeout=max(0.0, deadline - time.monotonic()))
     finally:
@@ -896,6 +902,7 @@ async def _run_async_inner(
     on_case_complete: Callable[[EvalItemResult, float], None] | None = None,
     on_run_start: Callable[[str, str | None], None] | None = None,
     on_run_finish: Callable[[UploadState], None] | None = None,
+    on_run_result: Callable[[EvalRunResult], None] | None = None,
 ) -> EvalRunResult:
     """Core async runner body. Public entry is ``evaluate``/``Evaluation`` (evaluation.py).
 
@@ -906,6 +913,9 @@ async def _run_async_inner(
     ``on_run_finish(upload_state)`` is called once the run is finalized on the platform, also
     when it was cancelled and so returns no result. A cancelled run is finalized also when
     TraceRoot didn't acknowledge closing it, with ``close_confirmed=False``.
+    ``on_run_result(result)`` gets the result of a run that ran every case and was cancelled only
+    while it was closing. That run keeps the status its close sent, and the cancellation is raised
+    all the same.
     """
     if local and transport is not None:
         raise ValueError(_LOCAL_AND_TRANSPORT)
@@ -1096,6 +1106,9 @@ async def _run_async_inner(
     # _CANCEL_DRAIN_S), surfaced the same way: TraceRoot may or may not have them.
     unconfirmed_results: list[str] = []
     body_error: BaseException | None = None
+    # A cancellation that arrived while the run was closing as usual. A run that ran every case is
+    # handed to on_run_result first, with the status its close sent.
+    cancelled_while_closing: asyncio.CancelledError | None = None
     case_tasks = [
         asyncio.ensure_future(
             _run_case(
@@ -1170,9 +1183,24 @@ async def _run_async_inner(
                 # saved (see _CANCEL_SAVE_S).
                 upload = await _close_cancelled_run(active_transport, close, min(cancelled_at))
             else:
-                upload = await _off_loop(close)
+                # Waited for as long as it takes, unless the run is cancelled meanwhile. The close
+                # already sent can't be stopped, so from then on it gets what is left of
+                # _CANCEL_SAVE_S, as a cancelled run's close does, and the run keeps the status
+                # the close sent. On a daemon thread (see _start_upload), so a close left waiting
+                # holds up neither saving the run nor the exit.
+                closing = _start_upload(close)
+                try:
+                    await asyncio.wait({closing})
+                except asyncio.CancelledError as cancel:
+                    cancelled_at.append(time.monotonic())
+                    cancelled_while_closing = cancel
+                    upload = await _close_outcome(closing, cancelled_at[0] + _CANCEL_SAVE_S)
+                else:
+                    upload = closing.result()
         except BaseException as completion_exc:
-            if body_error is None:
+            # What already stops the run: its body's error, or a cancellation while it closed.
+            stopping = body_error if body_error is not None else cancelled_while_closing
+            if stopping is None:
                 # The run itself succeeded: one clear error naming the completion failure, with
                 # the transport exception carried as data (`from None`) rather than chained into
                 # a double traceback.
@@ -1182,19 +1210,19 @@ async def _run_async_inner(
                     "completes it.",
                     completion_exc,
                 ) from None
-            body_error.add_note(
+            stopping.add_note(
                 f"run completion also failed: {_fmt_error(completion_exc)} "
                 "(the run may stay 'running' on the platform)"
             )
-            if cancelled_at and on_run_finish is not None:
+            if cancelled_at:
                 # The cancelled run is saved all the same, as one TraceRoot didn't close.
-                on_run_finish(
-                    UploadState(
-                        failed_result_count=len(dropped_results),
-                        unconfirmed_result_count=len(unconfirmed_results),
-                        close_confirmed=False,
-                    )
+                upload = UploadState(
+                    failed_result_count=len(dropped_results),
+                    unconfirmed_result_count=len(unconfirmed_results),
+                    close_confirmed=False,
                 )
+                if on_run_finish is not None:
+                    on_run_finish(upload)
         else:
             if (dropped_results or unconfirmed_results) and isinstance(upload, UploadState):
                 upload = dataclasses.replace(
@@ -1228,6 +1256,14 @@ async def _run_async_inner(
         # on finish_run (the same manifest this run sent below). None when nothing was emitted.
         emitted_metrics={k: sorted(v) for k, v in emitted_ownership.items()} or None,
     )
+
+    if cancelled_while_closing is not None:
+        # Every case ran and the close told TraceRoot the run finished; only the wait for its reply
+        # was cut short. The caller gets the finished run, and the cancellation, since it was asked
+        # to stop.
+        if on_run_result is not None:
+            on_run_result(result)
+        raise cancelled_while_closing
 
     # When the bar was shown (interactive), print the run's summary too — so calling evaluate() on
     # a terminal SHOWS its result (metric means + counts) without the caller writing

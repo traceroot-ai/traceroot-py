@@ -64,8 +64,8 @@ _DEFAULT_RUN_DIR = ".traceroot/eval/runs"
 
 
 class _CancelledError(Exception):
-    """Internal: an evaluation was interrupted (SIGINT, SIGTERM or SIGHUP) and finalized as
-    incomplete."""
+    """Internal: an evaluation was interrupted (SIGINT, SIGTERM or SIGHUP) and saved: as
+    incomplete, unless it had run every case and only its close was cut short."""
 
 
 # =============================================================================
@@ -559,7 +559,7 @@ def run_suite(paths: list[str], options: dict[str, Any], emitter: Emitter) -> bo
         try:
             _run_one(evaluation, options, emitter)
             completed += 1
-        except _CancelledError:  # SIGINT: this eval was finalized as incomplete; stop the suite
+        except _CancelledError:  # SIGINT: this eval was saved; stop the suite
             completed += 1
             cancelled = True
             break
@@ -631,6 +631,11 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
     def on_run_finish(upload_state: UploadState) -> None:
         registered["upload_state"] = upload_state
 
+    # A run interrupted while it was closing, after every case ran, is handed over finished.
+    @_isolated
+    def on_run_result(result: EvalRunResult) -> None:
+        registered["result"] = result
+
     # The engine calls these hooks UNGUARDED, so anything they raise would abort the remaining
     # cases. Reporting a case must never cost us the run: isolate both bodies.
     @_isolated
@@ -651,6 +656,7 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
         "on_case_complete": on_complete,
         "on_run_start": on_run_start,
         "on_run_finish": on_run_finish,
+        "on_run_result": on_run_result,
         # The runner speaks NDJSON on its own channel; never draw a progress bar.
         "progress": False,
     }
@@ -668,20 +674,25 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
         run_kwargs["timeout"] = options["timeout"]
 
     cancelled = False
+    interrupted = False  # the suite stops after this evaluation
     try:
         result = evaluation.run(**run_kwargs)
     except KeyboardInterrupt:
-        # Finalize the in-flight run as incomplete from the cases that finished.
-        cancelled = True
-        is_final = False
-        result = _partial_result(
-            evaluation,
-            collected,
-            candidate_version,
-            registered.get("local_run_id"),
-            registered.get("run_id"),
-            registered.get("upload_state"),
-        )
+        interrupted = True
+        # A run that had run every case keeps the status its close sent. Any other is finalized
+        # as incomplete from the cases that finished.
+        result = registered.get("result")
+        if result is None:
+            cancelled = True
+            is_final = False
+            result = _partial_result(
+                evaluation,
+                collected,
+                candidate_version,
+                registered.get("local_run_id"),
+                registered.get("run_id"),
+                registered.get("upload_state"),
+            )
 
     status = _run_status(result, cancelled=cancelled)
     artifact = None
@@ -719,7 +730,7 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
             "artifact": artifact,
         }
     )
-    if cancelled:
+    if interrupted:
         raise _CancelledError()
 
 
@@ -837,8 +848,8 @@ def main(argv: list[str] | None = None) -> int:
       The presence of the ``fatal`` event -- not a nonzero code -- is what marks a run a
       harness failure, so the caller reads the stream as authoritative.
     - Cancellation (SIGINT, or SIGTERM / SIGHUP, which are handled the same way): finalize a
-      partial ``incomplete`` artifact and exit 130 (the one code that corroborates the
-      ``fatal``/cancelled signal).
+      partial ``incomplete`` artifact, or the finished run's own when only its close was cut
+      short, and exit 130 (the one code that corroborates the ``fatal``/cancelled signal).
 
     Every return path flushes first: each result carries a ``trace_id``, so a span left
     unbatched at exit is a run whose trace drill-down is permanently empty.
