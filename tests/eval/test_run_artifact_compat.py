@@ -109,7 +109,10 @@ class TestRunArtifactReader:
         (tmp_path / "examples.jsonl").rename(moved / "examples.jsonl")
         assert EvalRunResult.load(str(moved / path.name)).results == [item]
 
-    def test_lossy_fields_do_not_replace_case_data_with_marker_objects(self, tmp_path):
+    @pytest.mark.parametrize("max_payload_bytes", [None, 128])
+    def test_lossy_fields_do_not_replace_case_data_with_marker_objects(
+        self, tmp_path, max_payload_bytes
+    ):
         class UnreadableDict(dict):
             def items(self):
                 raise ValueError("cannot serialize contents")
@@ -120,10 +123,14 @@ class TestRunArtifactReader:
             EvalItemResult("b", None, UnreadableDict(), literal, [], {}, None, None),
         ]
         path = _write_runner_artifact(
-            EvalRunResult("r", items, {}, UploadState()), tmp_path, max_payload_bytes=128
+            EvalRunResult("r", items, {}, UploadState()),
+            tmp_path,
+            max_payload_bytes=max_payload_bytes,
         )
+        assert json.loads(path.read_text())["artifact"]["payloads"] == "truncated"
         a, b = EvalRunResult.load(str(path)).results
-        assert (a.input, a.output, a.expected) == (None, False, 0)
+        assert a.input == (None if max_payload_bytes else items[0].input)
+        assert (a.output, a.expected) == (False, 0)
         assert (b.input, b.output, b.expected) == (None, None, literal)
 
     def test_older_sidecar_markers_and_explicit_path(self, tmp_path):

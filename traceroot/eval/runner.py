@@ -449,7 +449,7 @@ def write_artifacts(
 ) -> dict[str, Any]:
     """Write the two-file artifact. Returns the artifact descriptor."""
     policy = policy or ScorePolicy(None)
-    truncated_any = False
+    payloads_complete = True
     case_lines: list[str] = []
     for item in result.item_results:
         payloads = {}
@@ -459,7 +459,7 @@ def write_artifacts(
             payloads[field], truncated = _truncate(value, max_payload_bytes)
             if not serialized or truncated:
                 unavailable.append(field)
-            truncated_any = truncated_any or truncated
+                payloads_complete = False
         record = {
             "schema_version": "1",
             "case_id": item.case_id,
@@ -479,7 +479,7 @@ def write_artifacts(
     artifact = {
         "run": str(run_path),
         "cases": str(cases_path),
-        "payloads": "truncated" if truncated_any else "complete",
+        "payloads": "complete" if payloads_complete else "truncated",
     }
     run_doc = {
         "schema_version": "1",
