@@ -405,8 +405,8 @@ def _atomic_write(path: Path, text: str) -> None:
         pass
 
 
-def _safe_payload(value: Any) -> Any:
-    """A case payload reduced to something JSON can hold.
+def _safe_payload(value: Any) -> tuple[Any, bool]:
+    """Return a JSON-compatible payload and whether serialization succeeded.
 
     Task output is arbitrary user data: a reference cycle (or anything else the serializer
     chokes on) would otherwise raise while writing the artifact and take the WHOLE run down
@@ -415,9 +415,9 @@ def _safe_payload(value: Any) -> Any:
     marker for real data.
     """
     try:
-        return serialize_value(value)
+        return serialize_value(value), True
     except Exception as exc:
-        return {"unserializable": True, "reason": _fmt(exc)}
+        return {"unserializable": True, "reason": _fmt(exc)}, False
 
 
 def _truncate(value: Any, limit: int | None) -> tuple[Any, bool]:
@@ -449,20 +449,24 @@ def write_artifacts(
 ) -> dict[str, Any]:
     """Write the two-file artifact. Returns the artifact descriptor."""
     policy = policy or ScorePolicy(None)
-    truncated_any = False
+    payloads_complete = True
     case_lines: list[str] = []
     for item in result.item_results:
-        inp, t1 = _truncate(_safe_payload(item.input), max_payload_bytes)
-        out, t2 = _truncate(_safe_payload(item.output), max_payload_bytes)
-        exp, t3 = _truncate(_safe_payload(item.expected), max_payload_bytes)
-        truncated_any = truncated_any or t1 or t2 or t3
+        payloads = {}
+        unavailable = []
+        for field in ("input", "output", "expected"):
+            value, serialized = _safe_payload(getattr(item, field))
+            payloads[field], truncated = _truncate(value, max_payload_bytes)
+            if not serialized or truncated:
+                unavailable.append(field)
+                payloads_complete = False
         record = {
             "schema_version": "1",
             "case_id": item.case_id,
             "status": case_status(item),
-            "input": inp,
-            "output": out,
-            "expected": exp,
+            **payloads,
+            # A user's JSON can look exactly like a truncation or serialization marker.
+            "unavailable_payloads": unavailable,
             "scores": _score_events(item, policy),
             "scorer_errors": _scorer_error_events(item),
             "task_error": item.error,
@@ -472,8 +476,11 @@ def write_artifacts(
         case_lines.append(json.dumps(serialize_value(record), ensure_ascii=False))
     _atomic_write(cases_path, "\n".join(case_lines) + ("\n" if case_lines else ""))
 
-    payloads = "truncated" if truncated_any else "complete"
-    artifact = {"run": str(run_path), "cases": str(cases_path), "payloads": payloads}
+    artifact = {
+        "run": str(run_path),
+        "cases": str(cases_path),
+        "payloads": "complete" if payloads_complete else "truncated",
+    }
     run_doc = {
         "schema_version": "1",
         "kind": "eval_run",
