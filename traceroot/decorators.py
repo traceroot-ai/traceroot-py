@@ -178,34 +178,41 @@ def observe(
         elif inspect.iscoroutinefunction(func):
 
             @functools.wraps(func)
-            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                _ensure_initialized()
-                tracer = trace.get_tracer(TRACEROOT_TRACER_NAME, SDK_VERSION)
-                with tracer.start_as_current_span(span_name) as span:
-                    _set_span_attributes(
-                        span,
-                        validated_kind,
-                        metadata,
-                        tags,
-                        args,
-                        kwargs,
-                        func,
-                        capture_input,
-                        session_id,
-                        user_id,
-                    )
-                    _set_source_context(span)
+            def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                source = capture_source_location()
 
-                    try:
-                        result = await func(*args, **kwargs)
-                        if capture_output and result is not None:
-                            _set_output(span, result)
-                        return result
-                    except Exception as e:
-                        span.set_status(Status(StatusCode.ERROR, str(e)))
-                        span.record_exception(e)
-                        raise
+                async def _coro() -> Any:
+                    _ensure_initialized()
+                    tracer = trace.get_tracer(TRACEROOT_TRACER_NAME, SDK_VERSION)
+                    with tracer.start_as_current_span(span_name) as span:
+                        _set_span_attributes(
+                            span,
+                            validated_kind,
+                            metadata,
+                            tags,
+                            args,
+                            kwargs,
+                            func,
+                            capture_input,
+                            session_id,
+                            user_id,
+                        )
+                        _set_source_context(span, source)
 
+                        try:
+                            result = await func(*args, **kwargs)
+                            if capture_output and result is not None:
+                                _set_output(span, result)
+                            return result
+                        except Exception as e:
+                            span.set_status(Status(StatusCode.ERROR, str(e)))
+                            span.record_exception(e)
+                            raise
+
+                return _coro()
+
+            if hasattr(inspect, "markcoroutinefunction"):
+                inspect.markcoroutinefunction(async_wrapper)
             return async_wrapper  # type: ignore[return-value]
 
         else:
@@ -288,14 +295,18 @@ async def _wrap_async_generator(
         span.end()
 
 
-def _set_source_context(span: trace.Span) -> None:
+def _set_source_context(
+    span: trace.Span,
+    source: dict[str, str | int | None] | None = None,
+) -> None:
     """Set source location attributes on span.
 
     Git repo/ref are now stamped on every recording span by the
     TracerootSpanProcessor (constructor-injected), so this function only
     handles the per-call source file/line/function context.
     """
-    source = capture_source_location()
+    if source is None:
+        source = capture_source_location()
     if source.get("git_source_file"):
         span.set_attribute(SpanAttributes.GIT_SOURCE_FILE, source["git_source_file"])
     if source.get("git_source_line"):
