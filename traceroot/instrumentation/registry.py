@@ -36,7 +36,7 @@ class Integration(StrEnum):
     PYDANTIC_AI = "pydantic_ai"
     BEDROCK = "bedrock"
     AGENT_FRAMEWORK = "agent_framework"
-
+    OLLAMA = "ollama"
 
 @dataclass
 class InstrumentorEntry:
@@ -144,6 +144,11 @@ _BUILTIN_REGISTRY: dict[Integration, InstrumentorEntry] = {
         package="boto3",
         module_path="openinference.instrumentation.bedrock",
         class_name="BedrockInstrumentor",
+    ),
+    Integration.OLLAMA: InstrumentorEntry(
+        package="ollama",
+        module_path="openinference.instrumentation.ollama",
+        class_name="OllamaInstrumentor",
     ),
     Integration.AGENT_FRAMEWORK: InstrumentorEntry(
         package="agent-framework-core",
