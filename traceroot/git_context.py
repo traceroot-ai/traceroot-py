@@ -92,15 +92,19 @@ def capture_source_location() -> dict[str, str | int | None]:
 
 def _relative_path(filepath: str) -> str:
     """Convert absolute path to relative (from git root, fallback to cwd)."""
-    # Try git root first for correct GitHub links
-    git_root = _get_git_root()
-    if git_root and filepath.startswith(git_root):
-        return filepath[len(git_root) :].lstrip(os.sep)
+    if not os.path.isabs(filepath):
+        return filepath
 
-    # Fallback to cwd
-    cwd = os.getcwd()
-    if filepath.startswith(cwd):
-        return filepath[len(cwd) :].lstrip(os.sep)
+    for root in (_get_git_root(), os.getcwd()):
+        if not root:
+            continue
+        try:
+            relative = os.path.relpath(filepath, root)
+        except ValueError:
+            # Windows paths can be on different drives.
+            continue
+        if relative != os.pardir and not relative.startswith(os.pardir + os.sep):
+            return relative
     return filepath
 
 
