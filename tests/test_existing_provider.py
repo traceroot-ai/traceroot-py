@@ -208,3 +208,27 @@ def test_own_provider_honours_otel_attribute_count_limit_env(traceroot_exported,
 
     assert traceroot_exported[0].dropped_attributes > 0
     reset_traceroot()
+
+
+@pytest.mark.parametrize(
+    "empty_vars",
+    [
+        ["OTEL_ATTRIBUTE_COUNT_LIMIT"],
+        ["OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT"],
+        ["OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"],
+    ],
+)
+def test_own_provider_treats_empty_otel_limit_env_as_unset(
+    traceroot_exported, monkeypatch, empty_vars
+):
+    monkeypatch.delenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", raising=False)
+    monkeypatch.delenv("OTEL_ATTRIBUTE_COUNT_LIMIT", raising=False)
+    for var in empty_vars:
+        monkeypatch.setenv(var, "")  # e.g. `OTEL_ATTRIBUTE_COUNT_LIMIT=` in a Docker .env
+    client = _init_own_provider()
+    _llm_span_with_long_history(client, 100)
+
+    span = traceroot_exported[0]
+    assert span.attributes["output.value"] == "final answer"
+    assert client._provider._span_limits.max_span_attributes == 1024
+    reset_traceroot()

@@ -200,9 +200,9 @@ class TracerootClient:
             )
         else:
             # None lets SpanLimits read OTEL_[SPAN_]ATTRIBUTE_COUNT_LIMIT when the user set one.
-            env_limit = (
-                OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT in os.environ
-                or OTEL_ATTRIBUTE_COUNT_LIMIT in os.environ
+            env_limit = any(
+                os.environ.get(var, "").strip()
+                for var in (OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT, OTEL_ATTRIBUTE_COUNT_LIMIT)
             )
             limit = None if env_limit else DEFAULT_SPAN_ATTRIBUTE_COUNT_LIMIT
             self._provider = TracerProvider(span_limits=SpanLimits(max_span_attributes=limit))
