@@ -39,7 +39,6 @@ class Integration(StrEnum):
     OLLAMA = "ollama"
 
 
-
 @dataclass
 class InstrumentorEntry:
     """Registry entry: import module_path, get class_name, call .instrument()."""
