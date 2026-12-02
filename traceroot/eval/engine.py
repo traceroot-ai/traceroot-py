@@ -177,7 +177,7 @@ async def _await_or_run(
     sync callable creates.
     """
     kwargs = kwargs or {}
-    if inspect.iscoroutinefunction(fn):
+    if inspect.iscoroutinefunction(fn) or getattr(fn, "_traceroot_is_coroutine", False):
         return await fn(*args, **kwargs)
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()

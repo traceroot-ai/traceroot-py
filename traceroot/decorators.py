@@ -211,6 +211,7 @@ def observe(
 
                 return _coro()
 
+            async_wrapper._traceroot_is_coroutine = True  # type: ignore[attr-defined]
             if hasattr(inspect, "markcoroutinefunction"):
                 inspect.markcoroutinefunction(async_wrapper)
             return async_wrapper  # type: ignore[return-value]
