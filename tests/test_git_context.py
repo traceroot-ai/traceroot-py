@@ -129,3 +129,42 @@ def test_client_treats_empty_git_env_as_unset(monkeypatch, caplog):
         c = client_mod.TracerootClient(api_key="test", git_repo=None, git_ref=None)
     assert c.git_repo is None and c.git_ref is None
     assert any("git context incomplete" in r.message for r in caplog.records)
+
+
+def test_observe_async_records_call_site_not_asyncio_events():
+    import asyncio
+    from unittest.mock import MagicMock, patch
+
+    from traceroot.decorators import observe
+
+    recorded_sources: list[dict[str, object]] = []
+
+    def fake_set_source_context(span, source=None):
+        if source is not None:
+            recorded_sources.append(source)
+
+    @observe(type="tool")
+    async def my_tool():
+        return "ok"
+
+    @observe(type="agent")
+    async def my_agent():
+        await asyncio.create_task(my_tool())
+        await asyncio.gather(my_tool())
+
+    mock_tracer = MagicMock()
+    mock_span = MagicMock()
+    mock_tracer.start_as_current_span.return_value.__enter__.return_value = mock_span
+
+    with (
+        patch("traceroot.decorators._ensure_initialized"),
+        patch("traceroot.decorators.trace.get_tracer", return_value=mock_tracer),
+        patch("traceroot.decorators._set_source_context", side_effect=fake_set_source_context),
+    ):
+        asyncio.run(my_agent())
+
+    assert len(recorded_sources) == 3
+    for src in recorded_sources:
+        source_file = str(src.get("git_source_file", ""))
+        assert "asyncio" not in source_file, f"unexpected asyncio frame: {source_file}"
+        assert "test_git_context.py" in source_file, f"expected caller file, got: {source_file}"
