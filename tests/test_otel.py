@@ -4,7 +4,7 @@ Tests the full trace structure using InMemorySpanExporter.
 Verifies span names, types, nesting, input/output capture, and error handling.
 
 Note: These tests verify span attributes are set correctly. The actual
-HTTP transport to Traceroot is handled by TracerootJSONExporter.
+HTTP transport to traceroot is handled by TracerootJSONExporter.
 """
 
 import pytest
@@ -314,6 +314,23 @@ def test_update_current_span_metadata(memory_exporter):
     metadata = json.loads(metadata_raw)
     assert metadata["custom_key"] == "custom_value"
     assert metadata["score"] == 0.95
+
+
+def test_update_current_span_cost(memory_exporter):
+    """Test update_current_span sets the caller-reported total cost on the active span."""
+
+    @observe(name="span-with-cost", type="llm")
+    def func_with_cost():
+        traceroot.update_current_span(cost=0.0123)
+        return "done"
+
+    func_with_cost()
+
+    spans = memory_exporter.get_finished_spans()
+    assert len(spans) == 1
+
+    span = spans[0]
+    assert get_span_attribute(span, "llm.cost.total") == 0.0123
 
 
 def test_update_current_trace_metadata(memory_exporter):
