@@ -33,6 +33,7 @@ import os
 import random
 import sys
 import threading
+import time
 import traceback
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -61,7 +62,8 @@ _DEFAULT_RUN_DIR = ".traceroot/eval/runs"
 
 
 class _CancelledError(Exception):
-    """Internal: an evaluation was interrupted (SIGINT) and finalized as incomplete."""
+    """Internal: an evaluation was interrupted (SIGINT) and saved: as incomplete, unless it had run
+    every case and only its close was cut short."""
 
 
 # =============================================================================
@@ -555,7 +557,7 @@ def run_suite(paths: list[str], options: dict[str, Any], emitter: Emitter) -> bo
         try:
             _run_one(evaluation, options, emitter)
             completed += 1
-        except _CancelledError:  # SIGINT: this eval was finalized as incomplete; stop the suite
+        except _CancelledError:  # SIGINT: this eval was saved; stop the suite
             completed += 1
             cancelled = True
             break
@@ -627,6 +629,11 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
     def on_run_finish(upload_state: UploadState) -> None:
         registered["upload_state"] = upload_state
 
+    # A run interrupted while it was closing, after every case ran, is handed over finished.
+    @_isolated
+    def on_run_result(result: EvalRunResult) -> None:
+        registered["result"] = result
+
     # The engine calls these hooks UNGUARDED, so anything they raise would abort the remaining
     # cases. Reporting a case must never cost us the run: isolate both bodies.
     @_isolated
@@ -647,6 +654,7 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
         "on_case_complete": on_complete,
         "on_run_start": on_run_start,
         "on_run_finish": on_run_finish,
+        "on_run_result": on_run_result,
         # The runner speaks NDJSON on its own channel; never draw a progress bar.
         "progress": False,
     }
@@ -664,20 +672,25 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
         run_kwargs["timeout"] = options["timeout"]
 
     cancelled = False
+    interrupted = False  # the suite stops after this evaluation
     try:
         result = evaluation.run(**run_kwargs)
     except KeyboardInterrupt:
-        # Finalize the in-flight run as incomplete from the cases that finished.
-        cancelled = True
-        is_final = False
-        result = _partial_result(
-            evaluation,
-            collected,
-            candidate_version,
-            registered.get("local_run_id"),
-            registered.get("run_id"),
-            registered.get("upload_state"),
-        )
+        interrupted = True
+        # A run that had run every case keeps the status its close sent. Any other is finalized
+        # as incomplete from the cases that finished.
+        result = registered.get("result")
+        if result is None:
+            cancelled = True
+            is_final = False
+            result = _partial_result(
+                evaluation,
+                collected,
+                candidate_version,
+                registered.get("local_run_id"),
+                registered.get("run_id"),
+                registered.get("upload_state"),
+            )
 
     status = _run_status(result, cancelled=cancelled)
     artifact = None
@@ -715,7 +728,7 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
             "artifact": artifact,
         }
     )
-    if cancelled:
+    if interrupted:
         raise _CancelledError()
 
 
@@ -733,7 +746,7 @@ def _partial_result(
     reconciles with the cloud run; falls back to a fresh local id only if the run was cancelled
     before it ever registered. Likewise ``upload_state`` is the one the run was finalized with,
     so the artifact keeps its failed and unconfirmed result counts, or a blank one if the run
-    never got that far.
+    never got that far. A registered run that never got that far wasn't closed on TraceRoot.
     """
     data = evaluation.dataset
     if isinstance(data, DatasetSnapshot):
@@ -747,7 +760,7 @@ def _partial_result(
         name=evaluation.name,
         item_results=list(collected),
         score_summary=aggregate_scores(list(collected)),
-        upload_state=upload_state or UploadState(),
+        upload_state=upload_state or UploadState(close_confirmed=run_id is None),
         local_run_id=local_run_id or new_run_id(),
         run_id=run_id,
         candidate_version=candidate_version,
@@ -789,8 +802,9 @@ def main(argv: list[str] | None = None) -> int:
     - Unrecoverable harness failure: emit a structured ``fatal`` event and STILL exit 0.
       The presence of the ``fatal`` event -- not a nonzero code -- is what marks a run a
       harness failure, so the caller reads the stream as authoritative.
-    - Cancellation (SIGINT): finalize a partial ``incomplete`` artifact and exit 130
-      (the one code that corroborates the ``fatal``/cancelled signal).
+    - Cancellation (SIGINT): finalize a partial ``incomplete`` artifact, or the finished run's
+      own when only its close was cut short, and exit 130 (the one code that corroborates the
+      ``fatal``/cancelled signal).
 
     Every return path flushes first: each result carries a ``trace_id``, so a span left
     unbatched at exit is a run whose trace drill-down is permanently empty.
@@ -821,5 +835,42 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+# How long a cancelled runner's ordinary exit may take before the process ends anyway. Exiting
+# joins every non-daemon thread, including a task's worker thread still blocked in a call the
+# cancellation can't interrupt (a sync task reading a provider's stream, say), which would hold
+# the exit until traceroot-cli kills the runner 10 s after the signal. By then the run file is
+# written and the spans are flushed, so only the exit is bounded.
+_CANCELLED_EXIT_GRACE_S = 1.0
+
+
+def _exit_cancelled_within_grace(code: int) -> None:
+    """Start a daemon thread that ends the process with ``code`` if its ordinary exit hasn't
+    finished within ``_CANCELLED_EXIT_GRACE_S``, then flush stdout and stderr.
+
+    An exit that finishes in time runs its atexit handlers as usual, and the thread ends with the
+    process. One held up by a thread that won't finish skips them. The thread ends the process
+    without flushing anything: a flush can block for good (stdout a full pipe nobody reads, or held
+    by a thread stuck writing to it), and the deadline must hold regardless. So stdout and stderr
+    are flushed here, once the deadline is set. The run file and the event channel need nothing:
+    each is flushed as it is written.
+    """
+
+    def end() -> None:
+        time.sleep(_CANCELLED_EXIT_GRACE_S)
+        os._exit(code)
+
+    threading.Thread(target=end, name="traceroot-eval-exit", daemon=True).start()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    exit_code = main()
+    if exit_code == 130:
+        # Cancelled: saved and flushed, so a thread the cancellation couldn't stop mustn't hold
+        # the exit. Any other run exits as it always has.
+        _exit_cancelled_within_grace(exit_code)
+    sys.exit(exit_code)
