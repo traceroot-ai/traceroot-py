@@ -30,7 +30,7 @@ from pathlib import Path
 import pytest
 
 import traceroot
-from traceroot.eval import Dataset, Evaluation, engine
+from traceroot.eval import Dataset, Evaluation, engine, runner
 from traceroot.eval.engine import _CANCEL_SAVE_S
 from traceroot.eval.runner import Emitter, _CancelledError, _partial_result, _run_one
 from traceroot.eval.transport import FakeTransport
@@ -618,6 +618,7 @@ for case_id in ("a", "b", "c", "stuck"):
 
 def task(x):
     if x == "stuck":
+        print("stuck-task-output")
         time.sleep(60)
     return x
 
@@ -630,6 +631,36 @@ stuck = Evaluation(
     task=task,
     scorers=[scored],
     dataset_id="ds_stuck",
+    max_concurrency=4,
+)
+"""
+
+# As above, but the stuck case's thread is blocked writing to stdout, a pipe nobody reads: the pipe
+# is full and the thread holds the stream with output it can't write.
+_STUCK_WRITING_EVAL_SRC = """
+import sys
+
+from traceroot import Dataset, Evaluation
+
+ds = Dataset("stuck-writing")
+for case_id in ("a", "b", "c", "stuck"):
+    ds.add(input=case_id, id=case_id, expected=case_id)
+
+def task(x):
+    if x == "stuck":
+        sys.stdout.write("x" * (1 << 20))  # more than any pipe holds
+        sys.stdout.flush()
+    return x
+
+def scored(ctx):
+    return 1.0
+
+stuck_writing = Evaluation(
+    name="stuck-writing",
+    dataset=ds,
+    task=task,
+    scorers=[scored],
+    dataset_id="ds_stuck_writing",
     max_concurrency=4,
 )
 """
@@ -722,10 +753,11 @@ def _read_events(path) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
-def _stopped_runner(tmp_path, host, src, ready, signum=signal.SIGINT):
+def _stopped_runner(tmp_path, host, src, ready, signum=signal.SIGINT, unread_stdout=False):
     """Run the evaluation in ``src`` through the runner as traceroot-cli does for an uploaded run:
     in a process group of its own, ``signum`` sent to the group once ``ready(events)`` holds, and
-    the group killed if it is still running ``_CLI_GRACE_S`` later.
+    the group killed if it is still running ``_CLI_GRACE_S`` later. With ``unread_stdout`` the
+    runner's stdout is a pipe nobody reads until it has exited; its stderr is still logged.
 
     Returns (exit status, or None when it had to be killed; events; runner output; wall-clock time
     the signal was sent; seconds from the signal until the runner exited)."""
@@ -748,8 +780,8 @@ def _stopped_runner(tmp_path, host, src, ready, signum=signal.SIGINT):
             [sys.executable, "-m", "traceroot.eval.runner", str(evals)],
             env=env,
             cwd=tmp_path,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
+            stdout=subprocess.PIPE if unread_stdout else log_file,
+            stderr=log_file,
             start_new_session=True,  # a process group of its own, as the CLI spawns it
         )
         try:
@@ -771,6 +803,8 @@ def _stopped_runner(tmp_path, host, src, ready, signum=signal.SIGINT):
             if child.poll() is None:
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
+            if child.stdout is not None:
+                child.stdout.close()
     return status, _read_events(event_file), log_path.read_text(), sent_at, exited_after
 
 
@@ -955,9 +989,37 @@ def test_ctrl_c_exits_although_a_task_thread_cannot_be_stopped(tmp_path):
     assert exited_after < _CLI_GRACE_S - 0.5, f"exited {exited_after:.1f}s after SIGINT\n{log}"
     # ... which skips the process's atexit handlers: the run was saved and its spans flushed.
     assert not (tmp_path / "atexit-ran").exists()
+    # What the task printed was still written out.
+    assert "stuck-task-output" in log
 
     assert events[-1] == {"type": "suite_completed", "evaluations": 1, "cancelled": True}
     run_doc, case_ids = _saved(events)
     assert run_doc["status"] == "incomplete"
     assert case_ids == ["a", "b", "c"]
     assert run_doc["upload"]["close_confirmed"] is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups and SIGINT are POSIX")
+def test_ctrl_c_exits_although_stdout_is_a_full_pipe_nobody_reads(tmp_path):
+    # The stuck case's thread is blocked writing to stdout, which nobody reads, so flushing stdout
+    # would block as well. The runner must still end once the exit grace runs out.
+    with _FakeTraceRoot() as host:
+        status, events, log, _, exited_after = _stopped_runner(
+            tmp_path,
+            host,
+            _STUCK_WRITING_EVAL_SRC,
+            lambda events: len(_completed(events)) == 3 and _started(events, "stuck"),
+            unread_stdout=True,
+        )
+
+    assert status is not None, f"the runner was still running {_CLI_GRACE_S}s after SIGINT\n{log}"
+    assert status == 130, log
+    limit = runner._CANCELLED_EXIT_GRACE_S + 2
+    assert exited_after < limit, f"exited {exited_after:.1f}s after SIGINT\n{log}"
+
+    # The run file and the events were written before the grace began.
+    assert events[-1] == {"type": "suite_completed", "evaluations": 1, "cancelled": True}
+    run_doc, case_ids = _saved(events)
+    assert run_doc["status"] == "incomplete"
+    assert case_ids == ["a", "b", "c"]
+    assert host.completed_as == "incomplete"
