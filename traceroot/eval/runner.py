@@ -891,23 +891,26 @@ _CANCELLED_EXIT_GRACE_S = 1.0
 
 def _exit_cancelled_within_grace(code: int) -> None:
     """Start a daemon thread that ends the process with ``code`` if its ordinary exit hasn't
-    finished within ``_CANCELLED_EXIT_GRACE_S``.
+    finished within ``_CANCELLED_EXIT_GRACE_S``, then flush stdout and stderr.
 
     An exit that finishes in time runs its atexit handlers as usual, and the thread ends with the
-    process. One held up by a thread that won't finish skips them. stdout and stderr are flushed
-    first; the event channel needs nothing, since every event is flushed as it is written.
+    process. One held up by a thread that won't finish skips them. The thread ends the process
+    without flushing anything: a flush can block for good (stdout a full pipe nobody reads, or held
+    by a thread stuck writing to it), and the deadline must hold regardless. So stdout and stderr
+    are flushed here, once the deadline is set. The run file and the event channel need nothing:
+    each is flushed as it is written.
     """
 
     def end() -> None:
         time.sleep(_CANCELLED_EXIT_GRACE_S)
-        for stream in (sys.stdout, sys.stderr):
-            try:
-                stream.flush()
-            except Exception:
-                pass
         os._exit(code)
 
     threading.Thread(target=end, name="traceroot-eval-exit", daemon=True).start()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
