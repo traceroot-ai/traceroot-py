@@ -202,10 +202,13 @@ def _serialize_object(value: Any, _seen: set[int]) -> Any:
             return f"<circular ref: {type(value).__name__}>"
         _seen.add(obj_id)
         try:
-            slots = value.__slots__
-            if isinstance(slots, str):
-                slots = (slots,)
-            attrs = {slot: getattr(value, slot, None) for slot in slots}
+            attrs: dict[str, Any] = {}
+            # Each class declares only its own slots, not those inherited from bases.
+            for cls in reversed(type(value).__mro__):
+                slots = vars(cls).get("__slots__", ())
+                if isinstance(slots, str):
+                    slots = (slots,)
+                attrs.update({slot: getattr(value, slot, None) for slot in slots})
             return _serialize(attrs, _seen)
         finally:
             _seen.discard(obj_id)

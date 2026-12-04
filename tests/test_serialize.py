@@ -275,6 +275,41 @@ class TestCustomObjects:
         result = serialize_value(Point(1, 2))
         assert result == {"x": 1, "y": 2}
 
+    def test_inherited_slots(self):
+        class Base:
+            __slots__ = "name"
+
+        class Child(Base):
+            __slots__ = ("count",)
+
+        obj = Child()
+        obj.name = "sample"
+        obj.count = 3
+        assert serialize_value(obj) == {"name": "sample", "count": 3}
+
+    def test_empty_subclass_slots(self):
+        class Base:
+            __slots__ = ("value",)
+
+        class Child(Base):
+            __slots__ = ()
+
+        obj = Child()
+        obj.value = 42
+        assert serialize_value(obj) == {"value": 42}
+
+    def test_cycle_through_inherited_slot(self):
+        class Base:
+            __slots__ = "child"
+
+        class Node(Base):
+            __slots__ = ("name",)
+
+        node = Node()
+        node.name = "root"
+        node.child = node
+        assert serialize_value(node) == {"child": "<circular ref: Node>", "name": "root"}
+
     def test_single_string_slot(self):
         class Node:
             __slots__ = "child"
