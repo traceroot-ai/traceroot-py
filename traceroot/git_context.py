@@ -107,15 +107,37 @@ def _relative_path(filepath: str) -> str:
 def git_context_from_files(cwd: str | None = None) -> dict[str, str | None]:
     """Read git context directly from ``.git`` files (no ``git`` subprocess).
 
-    Works in containers that ship a ``.git`` dir but no ``git`` binary.
-    Only inspects ``<cwd>/.git`` (does not walk parent directories).
+    Works without a ``git`` binary, including linked worktrees and submodules.
+    Starts at ``<cwd>/.git`` and follows Git metadata pointers without walking
+    parent directories.
     """
     base = cwd if cwd is not None else os.getcwd()
     git_dir = os.path.join(base, ".git")
     result: dict[str, str | None] = {"git_repo": None, "git_ref": None}
 
+    # A linked worktree or submodule has a gitfile pointing to its metadata.
+    if os.path.isfile(git_dir):
+        try:
+            with open(git_dir, encoding="utf-8") as f:
+                pointer = f.read().strip()
+            if not pointer.startswith("gitdir: ") or not pointer[8:].strip():
+                return result
+            git_dir = os.path.normpath(os.path.join(base, pointer[8:]))
+        except (OSError, UnicodeError):
+            return result
+
+    # HEAD is worktree-specific; config and branch refs live in the common dir.
+    common_dir = git_dir
     try:
-        with open(os.path.join(git_dir, "config"), encoding="utf-8") as f:
+        with open(os.path.join(git_dir, "commondir"), encoding="utf-8") as f:
+            common = f.read().strip()
+        if common:
+            common_dir = os.path.normpath(os.path.join(git_dir, common))
+    except (OSError, UnicodeError):
+        pass
+
+    try:
+        with open(os.path.join(common_dir, "config"), encoding="utf-8") as f:
             config = f.read()
         seen_origin = False
         for line in config.splitlines():
@@ -144,7 +166,7 @@ def git_context_from_files(cwd: str | None = None) -> dict[str, str | None]:
             if rm:
                 ref_path = rm.group(1)  # e.g. refs/heads/main
                 try:
-                    with open(os.path.join(git_dir, ref_path), encoding="utf-8") as f:
+                    with open(os.path.join(common_dir, ref_path), encoding="utf-8") as f:
                         loose = f.read().strip()
                     if _SHA_RE.match(loose):
                         result["git_ref"] = loose
@@ -153,7 +175,7 @@ def git_context_from_files(cwd: str | None = None) -> dict[str, str | None]:
                 if result["git_ref"] is None:
                     try:
                         # Packed refs (after `git gc` / fresh clone).
-                        with open(os.path.join(git_dir, "packed-refs"), encoding="utf-8") as f:
+                        with open(os.path.join(common_dir, "packed-refs"), encoding="utf-8") as f:
                             packed = f.read()
                         for line in packed.splitlines():
                             if not line or line[0] in "#^":
