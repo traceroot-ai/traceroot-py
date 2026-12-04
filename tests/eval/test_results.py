@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from traceroot.eval import EvalRunResult, Score
 from traceroot.eval.results import (
     EvalItemResult,
@@ -72,6 +74,32 @@ class TestAggregateScores:
         summ = aggregate_scores(items)
         assert summ["x"].mean == 1.0  # huge int excluded from the mean
         assert summ["x"].count == 2  # still counted as a produced score
+
+    @pytest.mark.parametrize(
+        ("values", "expected"),
+        [
+            ([1e308, 1e308], 1e308),
+            ([-1e308, -1e308], -1e308),
+            ([1e308, 1e308, -1e308, -1e308], 0.0),
+            ([1e308, 1e308, "skip", float("inf"), 10**400], 1e308),
+        ],
+    )
+    def test_finite_scores_with_overflowing_sum(self, values, expected):
+        items = [_item(str(i), [Score("x", value)]) for i, value in enumerate(values)]
+        summary = aggregate_scores(items)["x"]
+        assert summary.mean == expected
+        assert summary.count == len(values)
+        json.dumps(summary.to_dict(), allow_nan=False)
+
+    def test_overflow_fallback_preserves_other_metrics(self):
+        items = [
+            _item("a", [Score("large", 1e308), Score("ordinary", 1.0)]),
+            _item("b", [Score("large", 1e308), Score("ordinary", 0.0)]),
+        ]
+        summary = aggregate_scores(items)
+        assert list(summary) == ["large", "ordinary"]
+        assert summary["large"].mean == 1e308
+        assert summary["ordinary"].mean == 0.5
 
     def test_empty(self):
         assert aggregate_scores([]) == {}
