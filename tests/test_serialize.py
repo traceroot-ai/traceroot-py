@@ -7,6 +7,7 @@ circular references and class-level attributes.
 
 import enum
 import json
+import weakref
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from uuid import UUID
@@ -274,6 +275,106 @@ class TestCustomObjects:
 
         result = serialize_value(Point(1, 2))
         assert result == {"x": 1, "y": 2}
+
+    def test_slotted_subclass_with_instance_dict(self):
+        class Base:
+            __slots__ = ("value",)
+
+        class Child(Base):
+            pass
+
+        obj = Child()
+        obj.value = 42
+        obj.extra = "sample"
+        assert serialize_value(obj) == {"value": 42, "extra": "sample"}
+
+    def test_explicit_dict_slot_with_cycle(self):
+        class Node:
+            __slots__ = ("name", "__dict__")
+
+        node = Node()
+        node.name = "root"
+        node.child = node
+        assert serialize_value(node) == {"name": "root", "child": "<circular ref: Node>"}
+
+    def test_weakref_slot_is_not_data(self):
+        class Node:
+            __slots__ = ("name", "__weakref__")
+
+        node = Node()
+        node.name = "root"
+        ref = weakref.ref(node)
+        assert serialize_value(node) == {"name": "root"}
+        assert ref() is node
+
+    def test_inherited_slots(self):
+        class Base:
+            __slots__ = "name"
+
+        class Child(Base):
+            __slots__ = ("count",)
+
+        obj = Child()
+        obj.name = "sample"
+        obj.count = 3
+        assert serialize_value(obj) == {"name": "sample", "count": 3}
+
+    def test_empty_subclass_slots(self):
+        class Base:
+            __slots__ = ("value",)
+
+        class Child(Base):
+            __slots__ = ()
+
+        obj = Child()
+        obj.value = 42
+        assert serialize_value(obj) == {"value": 42}
+
+    def test_cycle_through_inherited_slot(self):
+        class Base:
+            __slots__ = "child"
+
+        class Node(Base):
+            __slots__ = ("name",)
+
+        node = Node()
+        node.name = "root"
+        node.child = node
+        assert serialize_value(node) == {"child": "<circular ref: Node>", "name": "root"}
+
+    def test_single_string_slot(self):
+        class Node:
+            __slots__ = "child"
+
+        node = Node()
+        node.child = 42
+        assert serialize_value(node) == {"child": 42}
+
+    def test_slotted_object_cycle(self):
+        class Node:
+            __slots__ = ("child",)
+
+        node = Node()
+        node.child = node
+        assert serialize_value(node) == {"child": "<circular ref: Node>"}
+
+    def test_mutual_slotted_object_cycle(self):
+        class Node:
+            __slots__ = "child"
+
+        first = Node()
+        second = Node()
+        first.child = second
+        second.child = first
+        assert serialize_value(first) == {"child": {"child": "<circular ref: Node>"}}
+
+    def test_shared_slotted_object_is_not_a_cycle(self):
+        class Node:
+            __slots__ = "child"
+
+        node = Node()
+        node.child = 42
+        assert serialize_value([node, node]) == [{"child": 42}, {"child": 42}]
 
 
 # ---- MockMessage (the actual bug scenario) ----
