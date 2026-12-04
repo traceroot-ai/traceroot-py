@@ -96,7 +96,11 @@ def _relative_path(filepath: str) -> str:
         return filepath
 
     for get_root in (_get_git_root, os.getcwd):
-        root = get_root()
+        try:
+            root = get_root()
+        except OSError:
+            # Source capture must still work when the cwd is gone or inaccessible.
+            continue
         if not root:
             continue
         try:

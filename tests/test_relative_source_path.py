@@ -45,3 +45,29 @@ def test_relative_path_does_not_read_cwd_when_git_root_matches(tmp_path, monkeyp
         patch.setattr(git_context.os, "getcwd", unavailable_cwd)
         result = git_context._relative_path(str(tmp_path / "main.py"))
     assert result == "main.py"
+
+
+def test_relative_path_preserves_absolute_when_cwd_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(git_context, "_get_git_root", lambda: None)
+
+    def unavailable_cwd():
+        raise FileNotFoundError("working directory no longer exists")
+
+    filepath = str(tmp_path / "main.py")
+    with monkeypatch.context() as patch:
+        patch.setattr(git_context.os, "getcwd", unavailable_cwd)
+        result = git_context._relative_path(filepath)
+    assert result == filepath
+
+
+def test_relative_path_outside_git_root_when_cwd_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(git_context, "_get_git_root", lambda: str(tmp_path / "project"))
+
+    def unavailable_cwd():
+        raise PermissionError("working directory is inaccessible")
+
+    filepath = str(tmp_path / "external" / "main.py")
+    with monkeypatch.context() as patch:
+        patch.setattr(git_context.os, "getcwd", unavailable_cwd)
+        result = git_context._relative_path(filepath)
+    assert result == filepath
