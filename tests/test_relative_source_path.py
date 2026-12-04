@@ -33,3 +33,15 @@ def test_relative_path_preserves_relative_input(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(git_context, "_get_git_root", lambda: str(tmp_path))
     assert git_context._relative_path("main.py") == "main.py"
+
+
+def test_relative_path_does_not_read_cwd_when_git_root_matches(tmp_path, monkeypatch):
+    monkeypatch.setattr(git_context, "_get_git_root", lambda: str(tmp_path))
+
+    def unavailable_cwd():
+        raise FileNotFoundError("working directory no longer exists")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(git_context.os, "getcwd", unavailable_cwd)
+        result = git_context._relative_path(str(tmp_path / "main.py"))
+    assert result == "main.py"

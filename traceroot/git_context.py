@@ -95,7 +95,8 @@ def _relative_path(filepath: str) -> str:
     if not os.path.isabs(filepath):
         return filepath
 
-    for root in (_get_git_root(), os.getcwd()):
+    for get_root in (_get_git_root, os.getcwd):
+        root = get_root()
         if not root:
             continue
         try:
