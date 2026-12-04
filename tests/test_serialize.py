@@ -275,7 +275,6 @@ class TestCustomObjects:
         result = serialize_value(Point(1, 2))
         assert result == {"x": 1, "y": 2}
 
-
     def test_single_string_slot(self):
         class Node:
             __slots__ = "child"
@@ -300,9 +299,7 @@ class TestCustomObjects:
         second = Node()
         first.child = second
         second.child = first
-        assert serialize_value(first) == {
-            "child": {"child": "<circular ref: Node>"}
-        }
+        assert serialize_value(first) == {"child": {"child": "<circular ref: Node>"}}
 
     def test_shared_slotted_object_is_not_a_cycle(self):
         class Node:
