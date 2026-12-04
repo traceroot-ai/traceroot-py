@@ -276,6 +276,43 @@ class TestCustomObjects:
         assert result == {"x": 1, "y": 2}
 
 
+    def test_single_string_slot(self):
+        class Node:
+            __slots__ = "child"
+
+        node = Node()
+        node.child = 42
+        assert serialize_value(node) == {"child": 42}
+
+    def test_slotted_object_cycle(self):
+        class Node:
+            __slots__ = ("child",)
+
+        node = Node()
+        node.child = node
+        assert serialize_value(node) == {"child": "<circular ref: Node>"}
+
+    def test_mutual_slotted_object_cycle(self):
+        class Node:
+            __slots__ = "child"
+
+        first = Node()
+        second = Node()
+        first.child = second
+        second.child = first
+        assert serialize_value(first) == {
+            "child": {"child": "<circular ref: Node>"}
+        }
+
+    def test_shared_slotted_object_is_not_a_cycle(self):
+        class Node:
+            __slots__ = "child"
+
+        node = Node()
+        node.child = 42
+        assert serialize_value([node, node]) == [{"child": 42}, {"child": 42}]
+
+
 # ---- MockMessage (the actual bug scenario) ----
 
 
