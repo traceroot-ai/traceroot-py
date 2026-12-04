@@ -202,13 +202,16 @@ def _serialize_object(value: Any, _seen: set[int]) -> Any:
             return f"<circular ref: {type(value).__name__}>"
         _seen.add(obj_id)
         try:
-            attrs: dict[str, Any] = {}
+            # Slotted subclasses can also have ordinary instance attributes.
+            attrs: dict[str, Any] = dict(getattr(value, "__dict__", {}))
             # Each class declares only its own slots, not those inherited from bases.
             for cls in reversed(type(value).__mro__):
                 slots = vars(cls).get("__slots__", ())
                 if isinstance(slots, str):
                     slots = (slots,)
-                attrs.update({slot: getattr(value, slot, None) for slot in slots})
+                for slot in slots:
+                    if slot not in ("__dict__", "__weakref__"):
+                        attrs[slot] = getattr(value, slot, None)
             return _serialize(attrs, _seen)
         finally:
             _seen.discard(obj_id)

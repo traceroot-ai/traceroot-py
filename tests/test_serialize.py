@@ -7,6 +7,7 @@ circular references and class-level attributes.
 
 import enum
 import json
+import weakref
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from uuid import UUID
@@ -274,6 +275,37 @@ class TestCustomObjects:
 
         result = serialize_value(Point(1, 2))
         assert result == {"x": 1, "y": 2}
+
+    def test_slotted_subclass_with_instance_dict(self):
+        class Base:
+            __slots__ = ("value",)
+
+        class Child(Base):
+            pass
+
+        obj = Child()
+        obj.value = 42
+        obj.extra = "sample"
+        assert serialize_value(obj) == {"value": 42, "extra": "sample"}
+
+    def test_explicit_dict_slot_with_cycle(self):
+        class Node:
+            __slots__ = ("name", "__dict__")
+
+        node = Node()
+        node.name = "root"
+        node.child = node
+        assert serialize_value(node) == {"name": "root", "child": "<circular ref: Node>"}
+
+    def test_weakref_slot_is_not_data(self):
+        class Node:
+            __slots__ = ("name", "__weakref__")
+
+        node = Node()
+        node.name = "root"
+        ref = weakref.ref(node)
+        assert serialize_value(node) == {"name": "root"}
+        assert ref() is node
 
     def test_inherited_slots(self):
         class Base:
