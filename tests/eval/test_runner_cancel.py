@@ -2,7 +2,8 @@
 
 A result upload is a blocking call on a worker thread. Cancelling the run can't stop it, and
 TraceRoot may already have saved the result when only its reply is late. A cancelled run keeps
-that case, reported once and counted as unconfirmed when no reply came.
+that case, reported once and counted as unconfirmed when no reply came. A second Ctrl+C ends the
+wait for the reply at once, and the case is kept and counted the same way.
 
 Closing the run on TraceRoot is the last step before a cancelled run is saved. It gets what is left
 of ``_CANCEL_SAVE_S`` after the cancellation; a close TraceRoot hasn't acknowledged by then is left
@@ -32,6 +33,7 @@ import pytest
 import traceroot
 from traceroot.eval import Dataset, Evaluation, engine, runner
 from traceroot.eval.engine import _CANCEL_SAVE_S
+from traceroot.eval.platform import PlatformTransport
 from traceroot.eval.runner import Emitter, _CancelledError, _partial_result, _run_one
 from traceroot.eval.transport import FakeTransport
 
@@ -110,6 +112,29 @@ class _HeldReplyTakingTimeout(_HeldReply):
     def finish_run(self, run, status=None, emitted_metrics=None, timeout=None):
         self.offered = timeout
         return super().finish_run(run, status, emitted_metrics)
+
+
+class _HeldPlatformReply(PlatformTransport):
+    """TraceRoot behind PlatformTransport's request seam: it saves each result as it arrives but
+    holds its reply to ``held``'s until ``release`` is set, for up to ``_HOLD_S``. ``completed``
+    is the body that closed the run."""
+
+    def __init__(self, held: str) -> None:
+        super().__init__("ds_held", api_key="tr-test-key", host_url="http://127.0.0.1:9")
+        self.held = held
+        self.held_saved = threading.Event()
+        self.release = threading.Event()
+        self.completed: dict | None = None
+
+    def _request(self, method, path, body=None):
+        if path == "/api/v1/public/evaluation-runs":
+            return {"evaluation_run_id": "run_1"}
+        if path.endswith("/results") and body["test_case_id"] == self.held:
+            self.held_saved.set()
+            self.release.wait(_HOLD_S)
+        if path.endswith("/complete"):
+            self.completed = body
+        return {}
 
 
 async def _task(x):
@@ -268,6 +293,44 @@ class TestHeldReply:
         assert run_doc["upload"]["failed_result_count"] == 0
         assert run_doc["upload"]["close_confirmed"] is True
         assert t.saved() == case_ids
+
+    def test_a_second_ctrl_c_while_a_reply_is_held_keeps_the_case_unconfirmed(self, tmp_path):
+        # Ctrl+C again 1 s after the first ends the wait for the held reply at once. The case is
+        # kept all the same and counted as unconfirmed, and closing the run doesn't count it as
+        # scored, since TraceRoot never acknowledged it.
+        t = _HeldPlatformReply(held="slow")
+        main = threading.main_thread().ident
+
+        def ctrl_c_again() -> None:
+            time.sleep(1.0)
+            signal.pthread_kill(main, signal.SIGINT)
+
+        try:
+            events, run_doc, case_ids, written_after = _interrupted_run(
+                t,
+                ["a", "b", "slow", "stalled"],
+                lambda events: (
+                    t.held_saved.is_set()
+                    and len(_completed(events)) == 2
+                    and _started(events, "stalled")
+                ),
+                tmp_path,
+                then=ctrl_c_again,
+            )
+        finally:
+            t.release.set()
+
+        # Saved right after the second Ctrl+C, not at the end of the drain.
+        assert written_after < 2.5, f"run file written {written_after:.1f}s after"
+        assert sorted(_completed(events)) == ["a", "b", "slow"]
+        assert case_ids == ["a", "b", "slow"]
+        assert sorted(c["case_id"] for c in run_doc["cases"]) == ["a", "b", "slow"]
+        assert run_doc["status"] == "incomplete"
+        assert run_doc["upload"]["unconfirmed_result_count"] == 1
+        assert run_doc["upload"]["failed_result_count"] == 0
+        assert t.completed is not None
+        assert t.completed["status"] == "incomplete"
+        assert t.completed["scored_count"] == 2
 
     def test_an_interrupted_run_keeps_its_failed_result_count(self, tmp_path):
         t = _HeldReply(failing="bad")
