@@ -9,7 +9,9 @@ of ``_CANCEL_SAVE_S`` after the cancellation; a close TraceRoot hasn't acknowled
 behind, and the run is saved with ``close_confirmed`` false. A close already under way when the run
 is stopped gets the same budget, counted from the signal; that run had run every case, so it keeps
 its status, and the suite stops after it. Either way the run file is written within traceroot-cli's
-10 s grace.
+10 s grace. A second signal means "save now": the run stops waiting for result replies, and the
+close gets at most ``_SAVE_NOW_CLOSE_S``, so the run file is written within the 2 s the CLI
+leaves after a second Ctrl+C.
 
 These tests interrupt a run with SIGINT, as the terminal does, while a fake TraceRoot holds the
 reply to one saved result or to closing the run. SIGTERM and SIGHUP, which traceroot-cli forwards
@@ -32,7 +34,7 @@ import pytest
 
 import traceroot
 from traceroot.eval import Dataset, Evaluation, engine, runner
-from traceroot.eval.engine import _CANCEL_SAVE_S
+from traceroot.eval.engine import _CANCEL_SAVE_S, _SAVE_NOW_CLOSE_S
 from traceroot.eval.runner import (
     Emitter,
     _CancelledError,
@@ -42,8 +44,10 @@ from traceroot.eval.runner import (
 )
 from traceroot.eval.transport import FakeTransport
 
-# traceroot-cli sends SIGTERM to the runner this long after Ctrl+C, and SIGKILL 2 s later.
+# traceroot-cli sends SIGTERM to the runner this long after Ctrl+C, or at once on a second Ctrl+C,
+# and SIGKILL _CLI_KILL_S later.
 _CLI_GRACE_S = 10.0
+_CLI_KILL_S = 2.0
 # The result POST's socket timeout: the longest TraceRoot can hold a reply.
 _HOLD_S = 30.0
 
@@ -419,6 +423,93 @@ class TestSlowClose:
         assert run_doc["upload"]["unconfirmed_result_count"] == 1
         assert run_doc["upload"]["close_confirmed"] is False
 
+    def test_a_second_ctrl_c_while_a_result_drains_gives_the_close_only_what_is_left(
+        self, tmp_path
+    ):
+        # Ctrl+C again 1 s after the first, while a held result's reply is awaited: the run stops
+        # waiting for it, and closing the run is offered at most _SAVE_NOW_CLOSE_S.
+        t = _HeldReplyTakingTimeout(held="slow", close="silent")
+        main = threading.main_thread().ident
+
+        def ctrl_c_again() -> None:
+            time.sleep(1.0)
+            signal.pthread_kill(main, signal.SIGINT)
+
+        try:
+            _events, run_doc, case_ids, written_after = _interrupted_run(
+                t,
+                ["a", "b", "slow", "stalled"],
+                lambda events: (
+                    t.held_saved.is_set()
+                    and len(_completed(events)) == 2
+                    and _started(events, "stalled")
+                ),
+                tmp_path,
+                then=ctrl_c_again,
+            )
+        finally:
+            t.reply.set()
+            t.close_reply.set()
+
+        assert t.offered is not None and 0.75 < t.offered <= _SAVE_NOW_CLOSE_S, t.offered
+        assert 1.75 <= written_after < 2.5, f"run file written {written_after:.1f}s after"
+        # The finished cases are saved. What happens to the held result's case is the subject of
+        # the held-reply tests.
+        assert {"a", "b"} <= set(case_ids)
+        assert run_doc["status"] == "incomplete"
+        assert run_doc["upload"]["close_confirmed"] is False
+        assert ("finish_run", "incomplete") in t.calls
+
+    @pytest.mark.parametrize("answer_s", [None, 0.5], ids=["never-answered", "answered-in-time"])
+    @pytest.mark.parametrize("stalled", [True, False], ids=["cancelled-close", "ordinary-close"])
+    def test_a_second_ctrl_c_while_the_close_waits_gives_it_at_most_a_second_more(
+        self, tmp_path, stalled, answer_s
+    ):
+        # Ctrl+C, then Ctrl+C again while TraceRoot holds the reply to closing the run: the close
+        # the cancelled run sent, or the ordinary one a run that ran every case was waiting on.
+        # From the second Ctrl+C the close gets _SAVE_NOW_CLOSE_S, and a reply within it counts.
+        t = _HeldReply(close="silent")
+        main = threading.main_thread().ident
+        second: dict[str, float] = {}
+
+        def ctrl_c_again() -> None:
+            t.closing.wait(5)
+            time.sleep(0.2)
+            second["at"] = time.monotonic()
+            signal.pthread_kill(main, signal.SIGINT)
+            if answer_s is not None:
+                time.sleep(answer_s)
+                t.close_reply.set()
+
+        if stalled:
+            case_ids, status = ["a", "stalled"], "incomplete"
+
+            def ready(events):
+                return len(_completed(events)) == 1 and _started(events, "stalled")
+
+        else:
+            case_ids, status = ["a", "b"], "completed"
+
+            def ready(events):
+                return t.closing.is_set()
+
+        try:
+            _events, run_doc, saved_ids, _ = _interrupted_run(
+                t, case_ids, ready, tmp_path, then=ctrl_c_again
+            )
+            saved_after = time.monotonic() - second["at"]
+        finally:
+            t.close_reply.set()
+
+        if answer_s is None:
+            assert 0.9 <= saved_after < 1.5, f"run file written {saved_after:.1f}s after the second"
+            assert run_doc["upload"]["close_confirmed"] is False
+        else:
+            assert answer_s <= saved_after < 0.9, f"run file written {saved_after:.1f}s after"
+            assert run_doc["upload"]["close_confirmed"] is True
+        assert saved_ids == [c for c in case_ids if c != "stalled"]
+        assert run_doc["status"] == status
+
     def test_a_close_that_takes_no_timeout_is_still_bounded(self, tmp_path, monkeypatch):
         # A transport whose finish_run has no timeout parameter isn't offered one.
         monkeypatch.setattr(engine, "_CANCEL_SAVE_S", 1.0)
@@ -749,8 +840,9 @@ _NEVER_S = 120.0
 class _FakeTraceRoot(http.server.ThreadingHTTPServer):
     """Just the endpoints an uploaded run calls. Saves each case result as it arrives, but holds
     its reply to ``held``'s for ``hold_s``. With ``silent_close`` it takes the request closing the
-    run and never answers it. It answers the run's registration ``register_s`` after it arrives
-    (at ``registered_at``). Serves while used as a context manager."""
+    run and never answers it, and with ``silent_traces`` each span export, the first arriving at
+    ``traces_at`` (wall-clock time). It answers the run's registration ``register_s`` after it arrives (at
+    ``registered_at``). Serves while used as a context manager."""
 
     def __init__(
         self,
@@ -758,12 +850,15 @@ class _FakeTraceRoot(http.server.ThreadingHTTPServer):
         hold_s: float = 0.0,
         silent_close: bool = False,
         register_s: float = 0.0,
+        silent_traces: bool = False,
     ) -> None:
         self.held = held
         self.hold_s = hold_s
         self.silent_close = silent_close
         self.register_s = register_s
+        self.silent_traces = silent_traces
         self.registered_at: float | None = None
+        self.traces_at: float | None = None
         self.results: list[str] = []
         self.completed_as: str | None = None
         self.close_requests = 0
@@ -813,6 +908,11 @@ class _FakeTraceRootHandler(http.server.BaseHTTPRequestHandler):
             if self.server.silent_close:
                 self.server.release.wait(_NEVER_S)
                 return None  # the runner is gone by now
+        if self.path.endswith("/traces") and self.server.silent_traces:
+            if self.server.traces_at is None:
+                self.server.traces_at = time.time()
+            self.server.release.wait(_NEVER_S)
+            return None
         return self._reply({})  # completion, span export
 
     def _reply(self, payload: dict) -> None:
@@ -830,14 +930,19 @@ def _read_events(path) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
-def _stopped_runner(tmp_path, host, src, ready, signum=signal.SIGINT, unread_stdout=False):
+def _stopped_runner(
+    tmp_path, host, src, ready, signum=signal.SIGINT, unread_stdout=False, again_after=None
+):
     """Run the evaluation in ``src`` through the runner as traceroot-cli does for an uploaded run:
     in a process group of its own, ``signum`` sent to the group once ``ready(events)`` holds, and
-    the group killed if it is still running ``_CLI_GRACE_S`` later. With ``unread_stdout`` the
-    runner's stdout is a pipe nobody reads until it has exited; its stderr is still logged.
+    the group killed if it is still running ``_CLI_GRACE_S`` later. With ``again_after``, SIGTERM
+    follows that many seconds after the first signal, as traceroot-cli sends it on a second
+    Ctrl+C, and the group is killed if it is still running ``_CLI_KILL_S`` after that. With
+    ``unread_stdout`` the runner's stdout is a pipe nobody reads until it has exited; its stderr is
+    still logged.
 
     Returns (exit status, or None when it had to be killed; events; runner output; wall-clock time
-    the signal was sent; seconds from the signal until the runner exited)."""
+    the last signal was sent; seconds from the last signal until the runner exited)."""
     evals = tmp_path / "evals"
     evals.mkdir()
     (evals / "stopped_eval.py").write_text(src)
@@ -871,8 +976,16 @@ def _stopped_runner(tmp_path, host, src, ready, signum=signal.SIGINT, unread_std
             sent_at = time.time()
             sent = time.monotonic()
             os.killpg(child.pid, signum)
+            grace = _CLI_GRACE_S
+            if again_after is not None:
+                time.sleep(again_after)
+                assert child.poll() is None, log_path.read_text()
+                sent_at = time.time()
+                sent = time.monotonic()
+                os.killpg(child.pid, signal.SIGTERM)
+                grace = _CLI_KILL_S
             try:
-                status = child.wait(_CLI_GRACE_S)
+                status = child.wait(grace)
             except subprocess.TimeoutExpired:
                 pass
             exited_after = time.monotonic() - sent
@@ -971,6 +1084,73 @@ def test_ctrl_c_saves_the_run_when_traceroot_never_answers_closing_it(tmp_path, 
     if held is None:
         # No thread outlived the run, so the process exited the ordinary way.
         assert (tmp_path / "atexit-ran").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups and these signals are POSIX")
+@pytest.mark.parametrize("held", [None, "slow"], ids=["while-it-closes", "while-a-reply-is-held"])
+def test_a_second_signal_saves_the_run_when_traceroot_never_answers_closing_it(tmp_path, held):
+    # Ctrl+C, then 1 s later the SIGTERM traceroot-cli sends on a second Ctrl+C, while TraceRoot
+    # never answers closing the run. The CLI kills the runner 2 s after the second signal, so the
+    # second means "save now": the close gets _SAVE_NOW_CLOSE_S from it, whether the run was
+    # already closing or still waiting for the reply to a held result.
+    with _FakeTraceRoot(held=held, hold_s=_NEVER_S, silent_close=True) as host:
+        if held is None:
+            src = _STALLED_EVAL_SRC
+
+            def ready(events):
+                return len(_completed(events)) == 3 and _started(events, "stalled")
+
+        else:
+            src = _EVAL_SRC
+
+            def ready(events):
+                return host.held_saved.is_set() and len(_completed(events)) == 3
+
+        status, events, log, sent_at, _ = _stopped_runner(
+            tmp_path, host, src, ready, again_after=1.0
+        )
+
+    assert status is not None, f"still running {_CLI_KILL_S}s after the second signal\n{log}"
+    assert status == 130, log
+    written_after = _written_at(events) - sent_at
+    limits = (_SAVE_NOW_CLOSE_S - 0.25, _SAVE_NOW_CLOSE_S + 0.5)
+    assert limits[0] <= written_after < limits[1], f"{written_after:.1f}s after the second"
+
+    assert events[-1] == {"type": "suite_completed", "evaluations": 1, "cancelled": True}
+    run_doc, case_ids = _saved(events)
+    assert run_doc["status"] == "incomplete"
+    # The finished cases are saved. What happens to the held result's case is the subject of the
+    # held-reply tests.
+    assert {"a", "b", "c"} <= set(case_ids)
+    assert run_doc["upload"]["close_confirmed"] is False
+    # The close was sent, as incomplete, once.
+    assert host.completed_as == "incomplete"
+    assert host.close_requests == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups and these signals are POSIX")
+def test_a_signal_during_a_cancelled_runs_span_flush_ends_it_without_a_traceback(tmp_path):
+    # The cancelled run is saved, and its span flush then waits on a TraceRoot that never answers,
+    # until traceroot-cli's SIGTERM.
+    with _FakeTraceRoot(silent_traces=True) as host:
+        status, events, log, sent_at, exited_after = _stopped_runner(
+            tmp_path,
+            host,
+            _STALLED_EVAL_SRC,
+            lambda events: len(_completed(events)) == 3 and _started(events, "stalled"),
+            again_after=1.0,
+        )
+        flush_at = host.traces_at
+
+    assert flush_at is not None and flush_at < sent_at, "the flush hadn't started"
+    assert status == 130, log
+    assert exited_after < _CLI_KILL_S, f"exited {exited_after:.1f}s after SIGTERM\n{log}"
+    assert "Traceback" not in log, log
+    assert "span flush stopped" in log, log
+
+    run_doc, case_ids = _saved(events)
+    assert run_doc["status"] == "incomplete"
+    assert case_ids == ["a", "b", "c"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="process groups and these signals are POSIX")

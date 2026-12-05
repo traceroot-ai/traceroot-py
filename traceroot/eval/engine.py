@@ -267,6 +267,14 @@ _CANCEL_DRAIN_S = 5.0
 # CANCEL_SAVE_MS is the same bound.
 _CANCEL_SAVE_S = 8.0
 
+# How long a run cancelled a second time still waits for TraceRoot to acknowledge closing it,
+# counted from the second cancellation, whether the close had started by then or not. A second
+# Ctrl+C, or a SIGTERM or SIGHUP after one, means "save now": traceroot-cli kills the runner 2 s
+# after a second signal, so the run stops waiting for result replies at once, and is saved with
+# close_confirmed=False if TraceRoot hasn't answered the close by then. The TypeScript SDK's
+# SAVE_NOW_CLOSE_MS is the same bound.
+_SAVE_NOW_CLOSE_S = 1.0
+
 
 def _start_upload(call: Callable[[], Any]) -> asyncio.Future:
     """Run one BLOCKING upload request (a result, or closing the run) on a daemon thread; the
@@ -308,16 +316,15 @@ def _start_upload(call: Callable[[], Any]) -> asyncio.Future:
 
 
 async def _close_cancelled_run(
-    transport: EvalTransport, close: Callable[..., Any], cancelled_at: float
+    transport: EvalTransport, close: Callable[..., Any], deadline: float
 ) -> Any:
-    """Close a cancelled run on TraceRoot, waiting for its answer until ``_CANCEL_SAVE_S`` after
-    ``cancelled_at`` (a ``time.monotonic()`` mark) and no longer.
+    """Close a cancelled run on TraceRoot, waiting for its answer until ``deadline`` (a
+    ``time.monotonic()`` mark) and no longer.
 
     A transport whose ``finish_run`` takes a ``timeout``, as PlatformTransport's does, is given the
     time left, so it neither waits on a reply nor retries past it. The run's own wait ends at the
     same moment either way, for a transport that can't bound itself (see ``_close_outcome``).
     """
-    deadline = cancelled_at + _CANCEL_SAVE_S
     bound = (
         {"timeout": max(0.0, deadline - time.monotonic())}
         if _takes_parameter(transport.finish_run, "timeout")
@@ -333,9 +340,17 @@ async def _close_outcome(closing: asyncio.Future, deadline: float) -> Any:
     Returns ``UploadState(close_confirmed=False)`` when TraceRoot hasn't answered by then. The close
     runs on a daemon thread, so one left waiting holds up neither saving the run nor the process
     exit; when it ends, only its outcome is retrieved. A close that fails raises, as on any run.
+
+    The run was cancelled before this wait began, so a cancellation during it is a second one:
+    the wait then ends ``_SAVE_NOW_CLOSE_S`` later at most, and the close's outcome is returned as
+    usual. One more cancellation ends it at once.
     """
     try:
-        await asyncio.wait({closing}, timeout=max(0.0, deadline - time.monotonic()))
+        try:
+            await asyncio.wait({closing}, timeout=max(0.0, deadline - time.monotonic()))
+        except asyncio.CancelledError:
+            deadline = min(deadline, time.monotonic() + _SAVE_NOW_CLOSE_S)
+            await asyncio.wait({closing}, timeout=max(0.0, deadline - time.monotonic()))
     finally:
         left_running = not closing.done()
         if left_running:
@@ -1023,6 +1038,8 @@ async def _run_async_inner(
     # whose result was uploading, which holds the cancellation back for up to _CANCEL_DRAIN_S, or
     # by the gather. The earliest is when the run was cancelled; _CANCEL_SAVE_S counts from it.
     cancelled_at: list[float] = []
+    # The deadline a second cancellation sets for saving the run (see _SAVE_NOW_CLOSE_S).
+    save_now_by: float | None = None
     # A cancellation that arrived while the dataset was publishing, which blocks this thread, is
     # delivered here: a run cancelled before it registers is never registered.
     await asyncio.sleep(0)
@@ -1148,8 +1165,20 @@ async def _run_async_inner(
             # settled, so the run is closed after their results and its counts include them.
             # _CANCEL_GRACE_S only bounds a case whose own code ignores its cancellation.
             reached = [t for t in case_tasks if not t.done() and t.cancelling()]
-            if reached:
-                await asyncio.wait(reached, timeout=_CANCEL_DRAIN_S + _CANCEL_GRACE_S)
+            # Cancelled again, while the gather waited for a case's reply (the task counts each
+            # cancellation) or while waiting for the cases below: save now (see
+            # _SAVE_NOW_CLOSE_S). The cases stop waiting for their result replies, and one
+            # still without a reply is kept, counted as unconfirmed.
+            again = asyncio.current_task().cancelling() > 1
+            if reached and not again:
+                try:
+                    await asyncio.wait(reached, timeout=_CANCEL_DRAIN_S + _CANCEL_GRACE_S)
+                except asyncio.CancelledError:
+                    again = True
+            if again:
+                save_now_by = time.monotonic() + _SAVE_NOW_CLOSE_S
+                for t in reached:
+                    t.cancel()
         raise
     finally:
         # The shared executor is intentionally NOT shut down here — it's reused across runs so
@@ -1180,8 +1209,11 @@ async def _run_async_inner(
 
             if cancelled_at:
                 # Bounded, so a TraceRoot slow to answer can't keep the cancelled run from being
-                # saved (see _CANCEL_SAVE_S).
-                upload = await _close_cancelled_run(active_transport, close, min(cancelled_at))
+                # saved (see _CANCEL_SAVE_S), and sooner once the run was cancelled again.
+                deadline = min(cancelled_at) + _CANCEL_SAVE_S
+                if save_now_by is not None:
+                    deadline = min(deadline, save_now_by)
+                upload = await _close_cancelled_run(active_transport, close, deadline)
             else:
                 # Waited for as long as it takes, unless the run is cancelled meanwhile. The close
                 # already sent can't be stopped, so from then on it gets what is left of

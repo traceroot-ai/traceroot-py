@@ -829,12 +829,21 @@ def _stop_signals_as_ctrl_c():
                 signal.signal(signum, signal.SIG_DFL)
 
 
-def _flush_spans() -> None:
+def _flush_spans(cancelled: bool = False) -> None:
     """Drain the span exporter before the process goes away. A no-op in local-only mode (no
     client, export disabled); best-effort otherwise - a flush that fails is a lost trace, not
-    a failed run."""
+    a failed run. A cancelled run is already saved, so a signal that stops its flush (the
+    SIGTERM traceroot-cli sends a runner still running at the end of its grace, say) ends only
+    the flush."""
     try:
         traceroot.flush()
+    except KeyboardInterrupt:
+        if not cancelled:
+            raise
+        print(
+            "traceroot-eval: span flush stopped; some spans may not have been sent",
+            file=sys.stderr,
+        )
     except Exception as exc:
         print(f"traceroot-eval: span flush failed: {_fmt(exc)}", file=sys.stderr)
 
@@ -857,6 +866,7 @@ def main(argv: list[str] | None = None) -> int:
     paths = list(argv if argv is not None else sys.argv[1:])
     emitter = Emitter(_open_channel())
     with _stop_signals_as_ctrl_c():
+        cancelled = False
         try:
             # Parse options INSIDE the error boundary so malformed TRACEROOT_EVAL_OPTIONS produces
             # a structured `fatal` event (and the exit-0 contract) instead of an uncaught traceback.
@@ -865,6 +875,7 @@ def main(argv: list[str] | None = None) -> int:
             if cancelled:
                 return 130  # SIGINT: run was finalized as incomplete; the caller maps 130
         except KeyboardInterrupt:  # safety net if SIGINT lands outside an in-flight case
+            cancelled = True
             emitter.emit({"type": "fatal", "kind": "cancelled", "message": "interrupted"})
             return 130
         except Exception as exc:  # last-resort harness failure
@@ -877,7 +888,7 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
         finally:
-            _flush_spans()
+            _flush_spans(cancelled=cancelled)
     return 0
 
 
