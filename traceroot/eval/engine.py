@@ -645,9 +645,13 @@ async def _run_case(
         except asyncio.CancelledError as cancel:
             # The run was cancelled while this result was uploading. TraceRoot may already have
             # saved it, so the case is kept rather than dropped; its reply gets until the drain
-            # bound to arrive.
+            # bound to arrive. A second cancellation ends that wait at once, and the case is kept
+            # all the same.
             interrupted = cancel
-            await asyncio.wait({uploading}, timeout=_CANCEL_DRAIN_S)
+            try:
+                await asyncio.wait({uploading}, timeout=_CANCEL_DRAIN_S)
+            except asyncio.CancelledError as again:
+                interrupted = again
         if not uploading.done():
             # Kept without a reply: counted as unconfirmed. When the upload settles later it only
             # has its outcome retrieved, so the case is never reported a second time.
