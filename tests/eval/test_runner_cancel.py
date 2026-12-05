@@ -287,16 +287,19 @@ class TestHeldReply:
 
 class _SlowRegistration(_HeldReply):
     """A ``_HeldReply`` that takes ``register_s`` to register the run (``registering`` is set as
-    it starts) and gives it an id, as TraceRoot does."""
+    it starts) and gives it an id, as TraceRoot does, or rejects it when ``rejected``."""
 
-    def __init__(self, register_s: float, **kwargs) -> None:
+    def __init__(self, register_s: float, rejected: bool = False, **kwargs) -> None:
         super().__init__(**kwargs)
         self.register_s = register_s
+        self.rejected = rejected
         self.registering = threading.Event()
 
     def create_run(self, *args, **kwargs):
         self.registering.set()
         time.sleep(self.register_s)
+        if self.rejected:
+            raise RuntimeError("HTTP 400: rejected")
         handle = super().create_run(*args, **kwargs)
         self.run_id = "run_1"
         return handle
@@ -324,6 +327,40 @@ class TestCancelledWhileRegistering:
         assert run_doc["run_id"] == "run_1"
         assert run_doc["upload"]["close_confirmed"] is False
         assert ("finish_run", "incomplete") in t.calls
+
+    def test_a_run_stopped_again_before_traceroot_answers_its_registration_is_unconfirmed(
+        self, tmp_path
+    ):
+        # Ctrl+C during the registration, then Ctrl+C again before TraceRoot answers it. The run is
+        # saved without the answer. TraceRoot may still create a run that nothing closes, so the run
+        # file can't say the close was confirmed.
+        t = _SlowRegistration(register_s=1.5)
+        main = threading.main_thread().ident
+
+        def ctrl_c_again() -> None:
+            time.sleep(0.3)
+            signal.pthread_kill(main, signal.SIGINT)
+
+        events, run_doc, case_ids, _ = _interrupted_run(
+            t, ["a", "b"], lambda events: t.registering.is_set(), tmp_path, then=ctrl_c_again
+        )
+        assert case_ids == []
+        assert _completed(events) == []
+        assert run_doc["status"] == "incomplete"
+        assert run_doc["run_id"] is None
+        assert run_doc["upload"]["close_confirmed"] is False
+        assert not any(c[0] == "finish_run" for c in t.calls)
+
+    def test_a_registration_traceroot_rejects_leaves_no_run_to_close(self, tmp_path):
+        # A registration that fails created no run, so a run saved after it has nothing unclosed.
+        t = _SlowRegistration(register_s=0.3, rejected=True)
+        _events, run_doc, case_ids, _ = _interrupted_run(
+            t, ["a", "b"], lambda events: t.registering.is_set(), tmp_path
+        )
+        assert case_ids == []
+        assert run_doc["run_id"] is None
+        assert run_doc["upload"]["close_confirmed"] is True
+        assert not any(c[0] == "finish_run" for c in t.calls)
 
     def test_a_run_cancelled_before_it_registers_is_not_registered(
         self, monkeypatch, memory_exporter

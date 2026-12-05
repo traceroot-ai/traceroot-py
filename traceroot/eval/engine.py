@@ -912,7 +912,8 @@ async def _run_async_inner(
     stream per-case events; ``on_case_complete(item, duration_ms)``.
     ``on_run_finish(upload_state)`` is called once the run is finalized on the platform, also
     when it was cancelled and so returns no result. A cancelled run is finalized also when
-    TraceRoot didn't acknowledge closing it, with ``close_confirmed=False``.
+    TraceRoot didn't acknowledge closing it, with ``close_confirmed=False``, and so is one
+    cancelled again before TraceRoot answered its registration.
     ``on_run_result(result)`` gets the result of a run that ran every case and was cancelled only
     while it was closing. That run keeps the status its close sent, and the cancellation is raised
     all the same.
@@ -1047,7 +1048,14 @@ async def _run_async_inner(
         # may already have created the run), but the budget counts from now. A run that registered
         # runs no case and is closed as incomplete below, within what is left of it.
         cancelled_at.append(time.monotonic())
-        await asyncio.wait({registering})
+        try:
+            await asyncio.wait({registering})
+        except asyncio.CancelledError:
+            # Cancelled again before TraceRoot answered: the run is given up without its answer.
+            # TraceRoot may still create a run that nothing closes, so the close is unconfirmed.
+            if on_run_finish is not None:
+                on_run_finish(UploadState(close_confirmed=False))
+            raise
         if registering.cancelled() or registering.exception() is not None:
             raise  # never registered: nothing to close
         interrupted = cancel
