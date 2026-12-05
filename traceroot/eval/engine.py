@@ -714,11 +714,15 @@ async def _run_case(
         except asyncio.CancelledError as cancel:
             # The run was cancelled while this result was uploading. TraceRoot may already have
             # saved it, so the case is kept rather than dropped; its reply gets until the drain
-            # bound to arrive.
+            # bound to arrive. A second cancellation ends that wait at once, and the case is kept
+            # all the same.
             interrupted = cancel
             if cancelled_at is not None:
                 cancelled_at.append(time.monotonic())
-            await asyncio.wait({uploading}, timeout=_CANCEL_DRAIN_S)
+            try:
+                await asyncio.wait({uploading}, timeout=_CANCEL_DRAIN_S)
+            except asyncio.CancelledError as again:
+                interrupted = again
         if not uploading.done():
             # Kept without a reply: counted as unconfirmed. When the upload settles later it only
             # has its outcome retrieved, so the case is never reported a second time.
@@ -927,7 +931,8 @@ async def _run_async_inner(
     stream per-case events; ``on_case_complete(item, duration_ms)``.
     ``on_run_finish(upload_state)`` is called once the run is finalized on the platform, also
     when it was cancelled and so returns no result. A cancelled run is finalized also when
-    TraceRoot didn't acknowledge closing it, with ``close_confirmed=False``.
+    TraceRoot didn't acknowledge closing it, with ``close_confirmed=False``, and so is one
+    cancelled again before TraceRoot answered its registration.
     ``on_run_result(result)`` gets the result of a run that ran every case and was cancelled only
     while it was closing. That run keeps the status its close sent, and the cancellation is raised
     all the same.
@@ -1064,7 +1069,14 @@ async def _run_async_inner(
         # may already have created the run), but the budget counts from now. A run that registered
         # runs no case and is closed as incomplete below, within what is left of it.
         cancelled_at.append(time.monotonic())
-        await asyncio.wait({registering})
+        try:
+            await asyncio.wait({registering})
+        except asyncio.CancelledError:
+            # Cancelled again before TraceRoot answered: the run is given up without its answer.
+            # TraceRoot may still create a run that nothing closes, so the close is unconfirmed.
+            if on_run_finish is not None:
+                on_run_finish(UploadState(close_confirmed=False))
+            raise
         if registering.cancelled() or registering.exception() is not None:
             raise  # never registered: nothing to close
         interrupted = cancel
