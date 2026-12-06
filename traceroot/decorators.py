@@ -253,7 +253,12 @@ def _wrap_sync_generator(
     collected: list[Any] = []
     try:
         while True:
-            with trace.use_span(span, end_on_exit=False):
+            with trace.use_span(
+                span,
+                end_on_exit=False,
+                record_exception=False,
+                set_status_on_exception=False,
+            ):
                 try:
                     item = next(gen)
                 except StopIteration:
@@ -281,7 +286,12 @@ async def _wrap_async_generator(
     collected: list[Any] = []
     try:
         while True:
-            with trace.use_span(span, end_on_exit=False):
+            with trace.use_span(
+                span,
+                end_on_exit=False,
+                record_exception=False,
+                set_status_on_exception=False,
+            ):
                 try:
                     item = await gen.__anext__()
                 except StopAsyncIteration:

@@ -3,6 +3,7 @@
 import asyncio
 from unittest.mock import patch
 
+from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -34,7 +35,18 @@ def test_sync_generator_makes_span_current_for_children():
         patch("traceroot.decorators._ensure_initialized"),
         patch("traceroot.decorators.trace.get_tracer", return_value=tracer),
     ):
-        results = list(stream())
+        iterator = stream()
+        assert next(iterator) == 0
+        assert not trace.get_current_span().get_span_context().is_valid
+        assert next(iterator) == 1
+        assert not trace.get_current_span().get_span_context().is_valid
+        try:
+            next(iterator)
+        except StopIteration:
+            pass
+        else:
+            raise AssertionError("generator should be exhausted")
+        results = [0, 1]
 
     assert results == [0, 1]
     spans = exporter.get_finished_spans()
@@ -64,8 +76,17 @@ def test_async_generator_makes_span_current_for_children():
 
     async def run():
         out = []
-        async for item in astream():
-            out.append(item)
+        iterator = astream()
+        out.append(await iterator.__anext__())
+        assert not trace.get_current_span().get_span_context().is_valid
+        out.append(await iterator.__anext__())
+        assert not trace.get_current_span().get_span_context().is_valid
+        try:
+            await iterator.__anext__()
+        except StopAsyncIteration:
+            pass
+        else:
+            raise AssertionError("async generator should be exhausted")
         return out
 
     with (
