@@ -154,6 +154,32 @@ class TestEvalRunResult:
         assert loaded.upload_state.status == r.upload_state.status
         assert not (tmp_path / "run.json.tmp").exists()  # atomic save leaves no temp file behind
 
+    def test_evaluation_identity_round_trips(self, tmp_path):
+        # evaluation_key/environment ride the artifact so a re-upload registers under the identity
+        # the run was created with (the platform resolves the key before client_run_id).
+        r = EvalRunResult(
+            name="City lookup",
+            item_results=[],
+            score_summary={},
+            upload_state=UploadState(),
+            evaluation_key="capitals-ci",
+            environment="staging",
+        )
+        p = tmp_path / "run.json"
+        r.save(str(p))
+        loaded = EvalRunResult.load(str(p))
+        assert loaded.evaluation_key == "capitals-ci"
+        assert loaded.environment == "staging"
+
+    def test_an_artifact_without_identity_loads_none(self):
+        # An artifact written before these fields existed must still load; upload() then keeps
+        # the pre-existing fallback (name as key, "evaluation" environment).
+        d = self._run().to_dict()
+        del d["evaluation_key"], d["environment"]
+        loaded = EvalRunResult.from_dict(d)
+        assert loaded.evaluation_key is None
+        assert loaded.environment is None
+
     def test_nonfinite_score_round_trips_as_nonfinite_not_categorical(self, tmp_path):
         # serialize_value() stringifies NaN/inf to the JSON tokens "NaN"/"Infinity"; on load they
         # must restore to non-finite FLOATS, not become categorical string scores that would read

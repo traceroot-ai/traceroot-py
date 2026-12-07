@@ -485,6 +485,10 @@ def write_artifacts(
         "run_id": result.run_id,
         "created_at": created_at or _now_iso(),
         "evaluation_name": result.name,
+        # The identity the run registered under: a result loaded back from this artifact must
+        # re-upload under the same key/environment, or the retry lands in a different evaluation.
+        "evaluation_key": result.evaluation_key,
+        "environment": result.environment,
         "status": status,
         "candidate_version": candidate_version,
         "run_mode": run_mode,
@@ -772,6 +776,12 @@ def _partial_result(
             dataset_version_id=version_id,
             case_count=len(collected),
         ),
+        # The identity the run registered under: a key set on an explicit transport wins over the
+        # definition's, as it does in the engine's registration seam.
+        evaluation_key=(
+            getattr(evaluation.report_to, "evaluation_key", None) or evaluation.evaluation_key
+        ),
+        environment=getattr(evaluation.report_to, "environment", None) or evaluation.environment,
     )
 
 
