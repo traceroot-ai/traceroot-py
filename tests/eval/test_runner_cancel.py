@@ -714,6 +714,40 @@ class TestRunSavedBeforeItWasFinalized:
         assert _partial_result(evaluation, [], None).upload_state.close_confirmed is True
 
 
+class TestPartialResultIdentity:
+    """A cancelled run's saved artifact records the identity of the transport the run actually
+    used — not the definition's ``report_to`` when the runner ran the evaluation without it."""
+
+    def _keyed_transport(self) -> PlatformTransport:
+        return PlatformTransport(
+            "ds_1",
+            api_key="tr-test-key",
+            host_url="http://127.0.0.1:9",
+            evaluation_key="transport-key",
+            environment="prod",
+        )
+
+    def _keyed_evaluation(self, transport) -> Evaluation:
+        evaluation = _evaluation(FakeTransport(), ["a"])
+        evaluation.report_to = transport
+        evaluation.evaluation_key = "def-key"
+        evaluation.environment = "staging"
+        return evaluation
+
+    def test_the_effective_transports_identity_wins(self):
+        t = self._keyed_transport()
+        partial = _partial_result(self._keyed_evaluation(t), [], None, transport=t)
+        assert (partial.evaluation_key, partial.environment) == ("transport-key", "prod")
+
+    def test_a_cleared_transport_leaves_the_definitions_identity(self):
+        # A non-reporting run clears the definition's report_to; a partial artifact that took the
+        # transport's key anyway would re-upload under an identity the run never used — and a
+        # different one than a completed local run records.
+        t = self._keyed_transport()
+        partial = _partial_result(self._keyed_evaluation(t), [], None, transport=None)
+        assert (partial.evaluation_key, partial.environment) == ("def-key", "staging")
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGHUP and raise_signal semantics are POSIX")
 class TestStopSignals:
     """SIGTERM and SIGHUP are handled exactly as SIGINT is at that moment."""

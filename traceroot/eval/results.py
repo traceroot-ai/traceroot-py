@@ -241,6 +241,13 @@ class EvalRunResult:
     # which metric name). Retained so an explicit upload() re-declares it on finish_run; without it a
     # re-upload omits the manifest the platform keys each emitted metric's owner on.
     emitted_metrics: dict[str, list[str]] | None = None
+    # The evaluation identity the run registered under, captured at run time. The platform resolves
+    # ``evaluation_key`` BEFORE looking up ``client_run_id`` within that evaluation, so a re-upload
+    # that fell back to the display name + default environment would put the retry into a DIFFERENT
+    # evaluation history. ``None`` on an older artifact falls back to the pre-existing behavior
+    # (name as key, the "evaluation" environment).
+    evaluation_key: str | None = None
+    environment: str | None = None
 
     # --- inspection ---
     @property
@@ -294,6 +301,8 @@ class EvalRunResult:
             "metadata": self.metadata,
             "scorer_specs": self.scorer_specs,
             "emitted_metrics": self.emitted_metrics,
+            "evaluation_key": self.evaluation_key,
+            "environment": self.environment,
             "upload": self.upload_state.to_dict(),
         }
 
@@ -323,6 +332,8 @@ class EvalRunResult:
             metadata=d.get("metadata"),
             scorer_specs=d.get("scorer_specs"),
             emitted_metrics=d.get("emitted_metrics"),
+            evaluation_key=d.get("evaluation_key"),
+            environment=d.get("environment"),
         )
 
     @classmethod
@@ -373,6 +384,8 @@ class EvalRunResult:
             # the thresholds it was scored with (older artifacts have none -> falls back to names).
             scorer_specs=d.get("scorer_specs"),
             emitted_metrics=d.get("emitted_metrics"),
+            evaluation_key=d.get("evaluation_key"),
+            environment=d.get("environment"),
         )
 
     def save(self, path: str) -> None:
@@ -429,6 +442,12 @@ class EvalRunResult:
                 # re-upload's per-score `passed` matches the original run instead of registering
                 # policy-less. None (an older/loaded run without specs) falls back to names.
                 scorer_specs=self.scorer_specs,
+                # Re-register under the identity the run was created with (captured at run time):
+                # the platform resolves evaluation_key before the client_run_id lookup, so falling
+                # back to the display name + default environment would file the retry under a
+                # different evaluation. None (an older artifact) keeps the prior fallback.
+                evaluation_key=self.evaluation_key,
+                environment=self.environment or "evaluation",
             )
         dataset_name = self.dataset.dataset_id if self.dataset else "<inline>"
         run = active.create_run(
