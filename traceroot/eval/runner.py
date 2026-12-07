@@ -26,13 +26,16 @@ The event stream is the authoritative interface.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import importlib.util
 import json
 import os
 import random
+import signal
 import sys
 import threading
+import time
 import traceback
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -61,7 +64,8 @@ _DEFAULT_RUN_DIR = ".traceroot/eval/runs"
 
 
 class _CancelledError(Exception):
-    """Internal: an evaluation was interrupted (SIGINT) and finalized as incomplete."""
+    """Internal: an evaluation was interrupted (SIGINT, SIGTERM or SIGHUP) and saved: as
+    incomplete, unless it had run every case and only its close was cut short."""
 
 
 # =============================================================================
@@ -555,7 +559,7 @@ def run_suite(paths: list[str], options: dict[str, Any], emitter: Emitter) -> bo
         try:
             _run_one(evaluation, options, emitter)
             completed += 1
-        except _CancelledError:  # SIGINT: this eval was finalized as incomplete; stop the suite
+        except _CancelledError:  # SIGINT: this eval was saved; stop the suite
             completed += 1
             cancelled = True
             break
@@ -614,12 +618,23 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
     collected: list[EvalItemResult] = []
     # Capture the registered run ids so a cancel finalizes the partial artifact under the SAME
     # ids the run registered with (reconcilable with the cloud run), not a fresh local id.
-    registered: dict[str, str | None] = {}
+    registered: dict[str, Any] = {}
 
     @_isolated
     def on_run_start(local_run_id: str, run_id: str | None) -> None:
         registered["local_run_id"] = local_run_id
         registered["run_id"] = run_id
+
+    # A cancelled run returns no result: keep the upload state it was finalized with (its link and
+    # its failed and unconfirmed result counts) for the partial artifact.
+    @_isolated
+    def on_run_finish(upload_state: UploadState) -> None:
+        registered["upload_state"] = upload_state
+
+    # A run interrupted while it was closing, after every case ran, is handed over finished.
+    @_isolated
+    def on_run_result(result: EvalRunResult) -> None:
+        registered["result"] = result
 
     # The engine calls these hooks UNGUARDED, so anything they raise would abort the remaining
     # cases. Reporting a case must never cost us the run: isolate both bodies.
@@ -640,6 +655,8 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
         "on_case_start": on_start,
         "on_case_complete": on_complete,
         "on_run_start": on_run_start,
+        "on_run_finish": on_run_finish,
+        "on_run_result": on_run_result,
         # The runner speaks NDJSON on its own channel; never draw a progress bar.
         "progress": False,
     }
@@ -657,19 +674,25 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
         run_kwargs["timeout"] = options["timeout"]
 
     cancelled = False
+    interrupted = False  # the suite stops after this evaluation
     try:
         result = evaluation.run(**run_kwargs)
     except KeyboardInterrupt:
-        # Finalize the in-flight run as incomplete from the cases that finished.
-        cancelled = True
-        is_final = False
-        result = _partial_result(
-            evaluation,
-            collected,
-            candidate_version,
-            registered.get("local_run_id"),
-            registered.get("run_id"),
-        )
+        interrupted = True
+        # A run that had run every case keeps the status its close sent. Any other is finalized
+        # as incomplete from the cases that finished.
+        result = registered.get("result")
+        if result is None:
+            cancelled = True
+            is_final = False
+            result = _partial_result(
+                evaluation,
+                collected,
+                candidate_version,
+                registered.get("local_run_id"),
+                registered.get("run_id"),
+                registered.get("upload_state"),
+            )
 
     status = _run_status(result, cancelled=cancelled)
     artifact = None
@@ -707,7 +730,7 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
             "artifact": artifact,
         }
     )
-    if cancelled:
+    if interrupted:
         raise _CancelledError()
 
 
@@ -717,12 +740,15 @@ def _partial_result(
     candidate_version: str | None,
     local_run_id: str | None = None,
     run_id: str | None = None,
+    upload_state: UploadState | None = None,
 ) -> EvalRunResult:
     """Build an incomplete EvalRunResult from the cases that finished before cancel.
 
     Reuses the ids the run registered with (``local_run_id``/``run_id``) so the partial artifact
     reconciles with the cloud run; falls back to a fresh local id only if the run was cancelled
-    before it ever registered.
+    before it ever registered. Likewise ``upload_state`` is the one the run was finalized with,
+    so the artifact keeps its failed and unconfirmed result counts, or a blank one if the run
+    never got that far. A registered run that never got that far wasn't closed on TraceRoot.
     """
     data = evaluation.dataset
     if isinstance(data, DatasetSnapshot):
@@ -736,7 +762,7 @@ def _partial_result(
         name=evaluation.name,
         item_results=list(collected),
         score_summary=aggregate_scores(list(collected)),
-        upload_state=UploadState(),
+        upload_state=upload_state or UploadState(close_confirmed=run_id is None),
         local_run_id=local_run_id or new_run_id(),
         run_id=run_id,
         candidate_version=candidate_version,
@@ -760,12 +786,64 @@ def _fmt(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
-def _flush_spans() -> None:
+# Signals that stop a run as Ctrl+C does. traceroot-cli forwards both to the runner along with
+# SIGINT: SIGTERM comes from `kill`, a cancelled CI job or a stopped container, SIGHUP from a
+# closed terminal. Windows has no SIGHUP.
+_STOP_SIGNALS = tuple(
+    getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)
+)
+
+
+def _as_ctrl_c(signum: int, frame: Any) -> None:
+    """Handle a stop signal exactly as SIGINT is handled at this moment. During a run that is
+    ``asyncio.run``'s handler, which cancels the run on the first signal and raises
+    KeyboardInterrupt on the next, so a SIGTERM after a Ctrl+C is a second Ctrl+C. Otherwise it
+    raises KeyboardInterrupt."""
+    handler = signal.getsignal(signal.SIGINT)
+    if not callable(handler):
+        handler = signal.default_int_handler
+    handler(signal.SIGINT, frame)
+
+
+@contextlib.contextmanager
+def _stop_signals_as_ctrl_c():
+    """Make SIGTERM and SIGHUP stop the runner as Ctrl+C does, for the duration.
+
+    Only where Ctrl+C is handled in Python: on the main thread, the only one that may set
+    handlers, and while SIGINT is neither ignored nor left to the system. A stop signal that is
+    already ignored or handled keeps its handling.
+    """
+    if threading.current_thread() is not threading.main_thread() or not callable(
+        signal.getsignal(signal.SIGINT)
+    ):
+        yield
+        return
+    installed = [s for s in _STOP_SIGNALS if signal.getsignal(s) is signal.SIG_DFL]
+    for signum in installed:
+        signal.signal(signum, _as_ctrl_c)
+    try:
+        yield
+    finally:
+        for signum in installed:
+            if signal.getsignal(signum) is _as_ctrl_c:  # not one the evaluation set since
+                signal.signal(signum, signal.SIG_DFL)
+
+
+def _flush_spans(cancelled: bool = False) -> None:
     """Drain the span exporter before the process goes away. A no-op in local-only mode (no
     client, export disabled); best-effort otherwise - a flush that fails is a lost trace, not
-    a failed run."""
+    a failed run. A cancelled run is already saved, so a signal that stops its flush (the
+    SIGTERM traceroot-cli sends a runner still running at the end of its grace, say) ends only
+    the flush."""
     try:
         traceroot.flush()
+    except KeyboardInterrupt:
+        if not cancelled:
+            raise
+        print(
+            "traceroot-eval: span flush stopped; some spans may not have been sent",
+            file=sys.stderr,
+        )
     except Exception as exc:
         print(f"traceroot-eval: span flush failed: {_fmt(exc)}", file=sys.stderr)
 
@@ -778,37 +856,78 @@ def main(argv: list[str] | None = None) -> int:
     - Unrecoverable harness failure: emit a structured ``fatal`` event and STILL exit 0.
       The presence of the ``fatal`` event -- not a nonzero code -- is what marks a run a
       harness failure, so the caller reads the stream as authoritative.
-    - Cancellation (SIGINT): finalize a partial ``incomplete`` artifact and exit 130
-      (the one code that corroborates the ``fatal``/cancelled signal).
+    - Cancellation (SIGINT, or SIGTERM / SIGHUP, which are handled the same way): finalize a
+      partial ``incomplete`` artifact, or the finished run's own when only its close was cut
+      short, and exit 130 (the one code that corroborates the ``fatal``/cancelled signal).
 
     Every return path flushes first: each result carries a ``trace_id``, so a span left
     unbatched at exit is a run whose trace drill-down is permanently empty.
     """
     paths = list(argv if argv is not None else sys.argv[1:])
     emitter = Emitter(_open_channel())
-    try:
-        # Parse options INSIDE the error boundary so malformed TRACEROOT_EVAL_OPTIONS produces a
-        # structured `fatal` event (and the exit-0 contract) instead of an uncaught traceback.
-        options = _load_options()
-        cancelled = run_suite(paths, options, emitter)
-        if cancelled:
-            return 130  # SIGINT: run was finalized as incomplete; the caller maps 130
-    except KeyboardInterrupt:  # safety net if SIGINT lands outside an in-flight case
-        emitter.emit({"type": "fatal", "kind": "cancelled", "message": "interrupted"})
-        return 130
-    except Exception as exc:  # last-resort harness failure
-        emitter.emit(
-            {
-                "type": "fatal",
-                "kind": "harness_error",
-                "message": _fmt(exc),
-                "traceback": traceback.format_exc(),
-            }
-        )
-    finally:
-        _flush_spans()
+    with _stop_signals_as_ctrl_c():
+        cancelled = False
+        try:
+            # Parse options INSIDE the error boundary so malformed TRACEROOT_EVAL_OPTIONS produces
+            # a structured `fatal` event (and the exit-0 contract) instead of an uncaught traceback.
+            options = _load_options()
+            cancelled = run_suite(paths, options, emitter)
+            if cancelled:
+                return 130  # SIGINT: run was finalized as incomplete; the caller maps 130
+        except KeyboardInterrupt:  # safety net if SIGINT lands outside an in-flight case
+            cancelled = True
+            emitter.emit({"type": "fatal", "kind": "cancelled", "message": "interrupted"})
+            return 130
+        except Exception as exc:  # last-resort harness failure
+            emitter.emit(
+                {
+                    "type": "fatal",
+                    "kind": "harness_error",
+                    "message": _fmt(exc),
+                    "traceback": traceback.format_exc(),
+                }
+            )
+        finally:
+            _flush_spans(cancelled=cancelled)
     return 0
 
 
+# How long a cancelled runner's ordinary exit may take before the process ends anyway. Exiting
+# joins every non-daemon thread, including a task's worker thread still blocked in a call the
+# cancellation can't interrupt (a sync task reading a provider's stream, say), which would hold
+# the exit until traceroot-cli kills the runner 10 s after the signal. By then the run file is
+# written and the spans are flushed, so only the exit is bounded.
+_CANCELLED_EXIT_GRACE_S = 1.0
+
+
+def _exit_cancelled_within_grace(code: int) -> None:
+    """Start a daemon thread that ends the process with ``code`` if its ordinary exit hasn't
+    finished within ``_CANCELLED_EXIT_GRACE_S``, then flush stdout and stderr.
+
+    An exit that finishes in time runs its atexit handlers as usual, and the thread ends with the
+    process. One held up by a thread that won't finish skips them. The thread ends the process
+    without flushing anything: a flush can block for good (stdout a full pipe nobody reads, or held
+    by a thread stuck writing to it), and the deadline must hold regardless. So stdout and stderr
+    are flushed here, once the deadline is set. The run file and the event channel need nothing:
+    each is flushed as it is written.
+    """
+
+    def end() -> None:
+        time.sleep(_CANCELLED_EXIT_GRACE_S)
+        os._exit(code)
+
+    threading.Thread(target=end, name="traceroot-eval-exit", daemon=True).start()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    exit_code = main()
+    if exit_code == 130:
+        # Cancelled: saved and flushed, so a thread the cancellation couldn't stop mustn't hold
+        # the exit. Any other run exits as it always has.
+        _exit_cancelled_within_grace(exit_code)
+    sys.exit(exit_code)
