@@ -57,6 +57,7 @@ from traceroot.eval.results import (
     case_status,
 )
 from traceroot.eval.scorers import describe_scorers
+from traceroot.eval.transport import EvalTransport
 from traceroot.eval.types import Dataset, DatasetSnapshot, EvalCase
 from traceroot.utils import serialize_value
 
@@ -696,6 +697,10 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
                 registered.get("local_run_id"),
                 registered.get("run_id"),
                 registered.get("upload_state"),
+                # The transport the run actually used: a non-reporting run clears the
+                # definition's report_to, so preferring it here would record an identity the
+                # run never registered under.
+                transport=run_kwargs.get("transport", evaluation.report_to),
             )
 
     status = _run_status(result, cancelled=cancelled)
@@ -745,6 +750,7 @@ def _partial_result(
     local_run_id: str | None = None,
     run_id: str | None = None,
     upload_state: UploadState | None = None,
+    transport: EvalTransport | None = None,
 ) -> EvalRunResult:
     """Build an incomplete EvalRunResult from the cases that finished before cancel.
 
@@ -776,12 +782,10 @@ def _partial_result(
             dataset_version_id=version_id,
             case_count=len(collected),
         ),
-        # The identity the run registered under: a key set on an explicit transport wins over the
-        # definition's, as it does in the engine's registration seam.
-        evaluation_key=(
-            getattr(evaluation.report_to, "evaluation_key", None) or evaluation.evaluation_key
-        ),
-        environment=getattr(evaluation.report_to, "environment", None) or evaluation.environment,
+        # The identity the run registered under: a key set on the transport the run actually used
+        # wins over the definition's, as it does in the engine's registration seam.
+        evaluation_key=getattr(transport, "evaluation_key", None) or evaluation.evaluation_key,
+        environment=getattr(transport, "environment", None) or evaluation.environment,
     )
 
 
