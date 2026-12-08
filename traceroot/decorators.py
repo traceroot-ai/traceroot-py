@@ -249,10 +249,20 @@ def _wrap_sync_generator(
     span: trace.Span,
     capture_output: bool,
 ) -> Any:
-    """Yield items from a sync generator, keeping the span open until exhausted."""
+    """Yield items from a sync generator, keeping the span current and open until exhausted."""
     collected: list[Any] = []
     try:
-        for item in gen:
+        while True:
+            with trace.use_span(
+                span,
+                end_on_exit=False,
+                record_exception=False,
+                set_status_on_exception=False,
+            ):
+                try:
+                    item = next(gen)
+                except StopIteration:
+                    break
             collected.append(item)
             yield item
         if capture_output and collected:
@@ -272,10 +282,20 @@ async def _wrap_async_generator(
     span: trace.Span,
     capture_output: bool,
 ) -> Any:
-    """Yield items from an async generator, keeping the span open until exhausted."""
+    """Yield items from an async generator, keeping the span current and open until exhausted."""
     collected: list[Any] = []
     try:
-        async for item in gen:
+        while True:
+            with trace.use_span(
+                span,
+                end_on_exit=False,
+                record_exception=False,
+                set_status_on_exception=False,
+            ):
+                try:
+                    item = await gen.__anext__()
+                except StopAsyncIteration:
+                    break
             collected.append(item)
             yield item
         if capture_output and collected:
