@@ -43,6 +43,7 @@ dependencies = [
     "openinference-instrumentation-google-adk>=0.1.28,<1.0",
     "openinference-instrumentation-pydantic-ai>=0.1.15,<1.0",
     "openinference-instrumentation-bedrock>=0.1.41,<1.0",
+    "openinference-instrumentation-ollama>=0.1.23,<1.0",
 ]
 
 [project.optional-dependencies]
