@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from typing import Any, TypeVar
 
 from openinference.instrumentation import get_attributes_from_context
+from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 
@@ -95,6 +96,12 @@ def observe(
         session_id: Session identifier attached to the trace.
         user_id: User identifier attached to the trace.
 
+    Note:
+        For async generator functions, breaking out of a bare ``async for``
+        loop in Python does not immediately run generator cleanup or end the
+        span until ``await gen.aclose()``, ``contextlib.aclosing(...)``, or
+        event-loop shutdown closes the generator.
+
     Returns:
         Decorated function.
 
@@ -128,11 +135,8 @@ def observe(
 
             @functools.wraps(func)
             async def async_gen_wrapper(*args: Any, **kwargs: Any) -> Any:
-                _ensure_initialized()
-                tracer = trace.get_tracer(TRACEROOT_TRACER_NAME, SDK_VERSION)
-                span = tracer.start_span(span_name)
-                _set_span_attributes(
-                    span,
+                span, span_ctx, gen = _start_generator_span(
+                    span_name,
                     validated_kind,
                     metadata,
                     tags,
@@ -143,10 +147,53 @@ def observe(
                     session_id,
                     user_id,
                 )
-                _set_source_context(span)
-                gen = func(*args, **kwargs)
-                async for item in _wrap_async_generator(gen, span, capture_output):
-                    yield item
+                collected: list[Any] = []
+                try:
+                    sent: Any = None
+                    pending_exc: BaseException | None = None
+                    while True:
+                        token = otel_context.attach(span_ctx)
+                        try:
+                            if pending_exc is not None:
+                                exc = pending_exc
+                                pending_exc = None
+                                item = await gen.athrow(exc)
+                            else:
+                                item = await gen.asend(sent)
+                        except StopAsyncIteration:
+                            break
+                        finally:
+                            otel_context.detach(token)
+
+                        collected.append(item)
+                        try:
+                            sent = yield item
+                        except GeneratorExit:
+                            raise
+                        except BaseException as exc:
+                            pending_exc = exc
+
+                    if capture_output and collected:
+                        _set_output(span, collected)
+                except GeneratorExit:
+                    raise
+                except Exception as e:
+                    _record_span_error(span, e)
+                    raise
+                finally:
+                    try:
+                        aclose_fn = getattr(gen, "aclose", None)
+                        if callable(aclose_fn):
+                            token = otel_context.attach(span_ctx)
+                            try:
+                                await aclose_fn()
+                            except Exception as e:
+                                _record_span_error(span, e)
+                                raise
+                            finally:
+                                otel_context.detach(token)
+                    finally:
+                        span.end()
 
             return async_gen_wrapper  # type: ignore[return-value]
 
@@ -154,11 +201,8 @@ def observe(
 
             @functools.wraps(func)
             def sync_gen_wrapper(*args: Any, **kwargs: Any) -> Any:
-                _ensure_initialized()
-                tracer = trace.get_tracer(TRACEROOT_TRACER_NAME, SDK_VERSION)
-                span = tracer.start_span(span_name)
-                _set_span_attributes(
-                    span,
+                span, _, gen = _start_generator_span(
+                    span_name,
                     validated_kind,
                     metadata,
                     tags,
@@ -169,8 +213,6 @@ def observe(
                     session_id,
                     user_id,
                 )
-                _set_source_context(span)
-                gen = func(*args, **kwargs)
                 yield from _wrap_sync_generator(gen, span, capture_output)
 
             return sync_gen_wrapper  # type: ignore[return-value]
@@ -249,43 +291,104 @@ def _wrap_sync_generator(
     span: trace.Span,
     capture_output: bool,
 ) -> Any:
-    """Yield items from a sync generator, keeping the span open until exhausted."""
+    """Yield items from a sync generator, keeping the span open and active per step."""
     collected: list[Any] = []
+    span_ctx = trace.set_span_in_context(span)
     try:
-        for item in gen:
+        sent: Any = None
+        pending_exc: BaseException | None = None
+        while True:
+            token = otel_context.attach(span_ctx)
+            try:
+                if pending_exc is not None:
+                    exc = pending_exc
+                    pending_exc = None
+                    item = gen.throw(exc)
+                else:
+                    item = gen.send(sent)
+            except StopIteration:
+                break
+            finally:
+                otel_context.detach(token)
+
             collected.append(item)
-            yield item
+            try:
+                sent = yield item
+            except GeneratorExit:
+                raise
+            except BaseException as exc:
+                pending_exc = exc
+
         if capture_output and collected:
             _set_output(span, collected)
     except GeneratorExit:
         raise
     except Exception as e:
-        span.set_status(Status(StatusCode.ERROR, str(e)))
-        span.record_exception(e)
+        _record_span_error(span, e)
         raise
     finally:
-        span.end()
+        try:
+            close_fn = getattr(gen, "close", None)
+            if callable(close_fn):
+                token = otel_context.attach(span_ctx)
+                try:
+                    close_fn()
+                except Exception as e:
+                    _record_span_error(span, e)
+                    raise
+                finally:
+                    otel_context.detach(token)
+        finally:
+            span.end()
 
 
-async def _wrap_async_generator(
-    gen: Any,
-    span: trace.Span,
-    capture_output: bool,
-) -> Any:
-    """Yield items from an async generator, keeping the span open until exhausted."""
-    collected: list[Any] = []
+def _record_span_error(span: trace.Span, exc: Exception) -> None:
+    """Mark a span as errored and attach the exception event."""
+    span.set_status(Status(StatusCode.ERROR, str(exc)))
+    span.record_exception(exc)
+
+
+def _start_generator_span(
+    span_name: str,
+    validated_kind: SpanKind,
+    metadata: dict[str, Any] | None,
+    tags: list[str] | None,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    func: Callable[..., Any],
+    capture_input: bool,
+    session_id: str | None,
+    user_id: str | None,
+) -> tuple[trace.Span, otel_context.Context, Any]:
+    """Start a generator span, populate attributes, and instantiate the inner generator."""
+    _ensure_initialized()
+    tracer = trace.get_tracer(TRACEROOT_TRACER_NAME, SDK_VERSION)
+    span = tracer.start_span(span_name)
+    span_ctx = trace.set_span_in_context(span)
     try:
-        async for item in gen:
-            collected.append(item)
-            yield item
-        if capture_output and collected:
-            _set_output(span, collected)
+        _set_span_attributes(
+            span,
+            validated_kind,
+            metadata,
+            tags,
+            args,
+            kwargs,
+            func,
+            capture_input,
+            session_id,
+            user_id,
+        )
+        _set_source_context(span)
+        token = otel_context.attach(span_ctx)
+        try:
+            gen = func(*args, **kwargs)
+        finally:
+            otel_context.detach(token)
     except Exception as e:
-        span.set_status(Status(StatusCode.ERROR, str(e)))
-        span.record_exception(e)
-        raise
-    finally:
+        _record_span_error(span, e)
         span.end()
+        raise
+    return span, span_ctx, gen
 
 
 def _set_source_context(span: trace.Span) -> None:
