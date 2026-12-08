@@ -1,5 +1,6 @@
 """Regression tests for @observe generator context propagation and lifecycle."""
 
+import contextlib
 import inspect
 
 import pytest
@@ -116,7 +117,7 @@ def test_sync_generators_do_not_leak_context_across_yield(memory_exporter):
 
 @pytest.mark.asyncio
 async def test_async_generator_aclose_closes_span_and_inner_finally(memory_exporter):
-    """Breaking or calling aclose() on an async @observe generator ends the span and inner generator."""
+    """Calling aclose() on an async @observe generator ends the span and inner generator."""
     inner_closed = False
     finally_span_id: str | None = None
 
@@ -252,3 +253,76 @@ async def test_generator_setup_error_still_ends_span(memory_exporter):
     assert len(finished) == 2
     for span in finished:
         assert span.status.status_code == StatusCode.ERROR
+
+
+@pytest.mark.asyncio
+async def test_async_generator_aclosing_on_break_ends_span(memory_exporter):
+    """Breaking out of async for under contextlib.aclosing() closes span and inner finally."""
+    inner_closed = False
+
+    @observe(name="aclosing-async")
+    async def astream():
+        nonlocal inner_closed
+        try:
+            yield 1
+            yield 2
+        finally:
+            inner_closed = True
+
+    seen: list[int] = []
+    async with contextlib.aclosing(astream()) as agen:
+        async for item in agen:
+            seen.append(item)
+            break
+
+    assert seen == [1]
+    assert inner_closed is True
+    finished = memory_exporter.get_finished_spans()
+    assert len(finished) == 1
+    assert finished[0].name == "aclosing-async"
+    assert finished[0].status.status_code != StatusCode.ERROR
+
+
+def test_sync_generator_close_error_records_span_error(memory_exporter):
+    """An exception raised inside a sync generator finally block during close() marks the span."""
+
+    @observe(name="sync-close-error")
+    def stream():
+        try:
+            yield "first"
+        finally:
+            raise RuntimeError("sync cleanup failed")
+
+    gen = stream()
+    assert next(gen) == "first"
+    with pytest.raises(RuntimeError, match="sync cleanup failed"):
+        gen.close()
+
+    finished = memory_exporter.get_finished_spans()
+    assert len(finished) == 1
+    span = finished[0]
+    assert span.status.status_code == StatusCode.ERROR
+    assert any(e.name == "exception" for e in span.events)
+
+
+@pytest.mark.asyncio
+async def test_async_generator_aclose_error_records_span_error(memory_exporter):
+    """An exception raised inside an async generator finally block during aclose() marks the span."""
+
+    @observe(name="async-aclose-error")
+    async def astream():
+        try:
+            yield "first"
+        finally:
+            raise RuntimeError("async cleanup failed")
+
+    agen = astream()
+    assert await anext(agen) == "first"
+    with pytest.raises(RuntimeError, match="async cleanup failed"):
+        await agen.aclose()
+
+    finished = memory_exporter.get_finished_spans()
+    assert len(finished) == 1
+    span = finished[0]
+    assert span.status.status_code == StatusCode.ERROR
+    assert any(e.name == "exception" for e in span.events)

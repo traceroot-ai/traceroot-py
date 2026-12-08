@@ -96,6 +96,12 @@ def observe(
         session_id: Session identifier attached to the trace.
         user_id: User identifier attached to the trace.
 
+    Note:
+        For async generator functions, breaking out of a bare ``async for``
+        loop in Python does not immediately run generator cleanup or end the
+        span until ``await gen.aclose()``, ``contextlib.aclosing(...)``, or
+        event-loop shutdown closes the generator.
+
     Returns:
         Decorated function.
 
@@ -181,6 +187,9 @@ def observe(
                             token = otel_context.attach(span_ctx)
                             try:
                                 await aclose_fn()
+                            except Exception as e:
+                                _record_span_error(span, e)
+                                raise
                             finally:
                                 otel_context.detach(token)
                     finally:
@@ -324,6 +333,9 @@ def _wrap_sync_generator(
                 token = otel_context.attach(span_ctx)
                 try:
                     close_fn()
+                except Exception as e:
+                    _record_span_error(span, e)
+                    raise
                 finally:
                     otel_context.detach(token)
         finally:
