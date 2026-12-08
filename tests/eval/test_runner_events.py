@@ -80,6 +80,21 @@ class TestSeededSamplingReproducible:
         assert inputs1 == inputs2  # same content selected despite different ids
 
 
+@pytest.mark.parametrize(
+    ("first", "sample", "message"),
+    [
+        (-1, None, "first must be non-negative"),
+        (None, -1, "sample must be non-negative"),
+    ],
+)
+def test_negative_subset_limits_are_rejected(first, sample, message):
+    data = Dataset("d")
+    data.add(input=0, id="a")
+    data.add(input=1, id="b")
+    with pytest.raises(ValueError, match=message):
+        _subset(data, first, sample, 0)
+
+
 class TestEventEnrichment:
     def test_started_event_reports_full_case_count_and_identity(self, tmp_path):
         d = _write(tmp_path, "simple_eval.py", SIMPLE_EVAL)
