@@ -81,6 +81,24 @@ def _fmt_error(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+def _capture(span, key: str, value: Any) -> None:
+    """Record ``value`` as a span attribute without letting a capture failure reach the case.
+
+    Serializing a value for a span runs user code (``__dict__``, properties,
+    ``model_dump``) and can raise. ``@observe`` already swallows that. The engine did
+    not, so a task that returned normally was reported as a task error and its scorers
+    never ran. The span records why the value is missing instead.
+    """
+    try:
+        set_span_attribute(span, key, serialize_value(value))
+    except Exception as exc:
+        try:
+            reason = _fmt_error(exc)
+        except Exception:  # an exception whose __str__ raises
+            reason = type(exc).__name__
+        set_span_attribute(span, key, f"<value not captured: {reason}>")
+
+
 def _coerce_case(item: Any) -> EvalCase:
     """Coerce a list item into an EvalCase. Dicts must contain 'input' and only
     known EvalCase fields; anything else is a configuration error."""
@@ -593,14 +611,15 @@ async def _run_case(
                     output = await _bounded(
                         _await_or_run(task, (case.input,), executor=executor), deadline, timeout
                     )
-                    set_span_attribute(
-                        task_span, SpanAttributes.SPAN_OUTPUT, serialize_value(output)
-                    )
                 except Exception as exc:  # per-case isolation (incl. asyncio.TimeoutError)
                     error = _fmt_error(exc)
                     task_span.set_status(Status(StatusCode.ERROR, str(exc)))
                     task_span.record_exception(exc)
                     task_span.set_attribute(SpanAttributes.EVAL_ERROR, error)
+                else:
+                    # Outside the task's try: recording the output is not the task, so a value
+                    # that can't be serialized must not turn a successful case into an error.
+                    _capture(task_span, SpanAttributes.SPAN_OUTPUT, output)
 
             if error is not None:
                 root.set_status(Status(StatusCode.ERROR, error))
@@ -608,7 +627,7 @@ async def _run_case(
                 set_span_attribute(root, SpanAttributes.SPAN_OUTPUT, error)  # task error as output
             else:
                 # Root output = the candidate output (mirrors the task span's output).
-                set_span_attribute(root, SpanAttributes.SPAN_OUTPUT, serialize_value(output))
+                _capture(root, SpanAttributes.SPAN_OUTPUT, output)
                 # Scorer spans opened from the root (task 'with' has exited) -> siblings of task.
                 ctx = ScorerContext(
                     input=case.input, output=output, expected=case.expected, metadata=case.metadata
@@ -636,9 +655,7 @@ async def _run_case(
                         }
                         if case.score_target_span_id is not None:
                             scorer_input["target_span_id"] = case.score_target_span_id
-                        set_span_attribute(
-                            scorer_span, SpanAttributes.SPAN_INPUT, serialize_value(scorer_input)
-                        )
+                        _capture(scorer_span, SpanAttributes.SPAN_INPUT, scorer_input)
                         try:
                             s_args, s_kwargs = _bind_scorer_args(scorer, ctx)
                             raw = await _bounded(
@@ -652,10 +669,10 @@ async def _run_case(
                                 emitted_ownership[name].update(s.name for s in produced if s.name)
                             _record_scorer_span(scorer_span, produced)
                             if produced:  # span.output = the score value(s) + explanation
-                                set_span_attribute(
+                                _capture(
                                     scorer_span,
                                     SpanAttributes.SPAN_OUTPUT,
-                                    serialize_value(_scorer_output_repr(produced)),
+                                    _scorer_output_repr(produced),
                                 )
                         except _CaseTimeoutError as exc:
                             # A deadline hit is a case-level budget overrun, not an isolated
