@@ -168,3 +168,24 @@ def test_source_path_under_git_root_on_this_platform(tmp_path, monkeypatch):
     monkeypatch.setattr(git_context_mod, "_get_git_root", lambda: str(tmp_path))
     nested = tmp_path / "src" / "agent.py"
     assert git_context_mod._relative_path(str(nested)) == "src/agent.py"
+
+
+def test_source_path_falls_back_to_cwd_when_git_root_misses_on_windows(monkeypatch):
+    monkeypatch.setattr(git_context_mod, "os", _windows_os(r"C:\app"))
+    monkeypatch.setattr(git_context_mod, "_get_git_root", lambda: "C:/repo")
+    assert git_context_mod._relative_path(r"C:\app\src\agent.py") == "src/agent.py"
+
+
+def test_source_path_sibling_of_git_root_is_not_inside_it_on_windows(monkeypatch):
+    monkeypatch.setattr(git_context_mod, "os", _windows_os(r"D:\app"))
+    monkeypatch.setattr(git_context_mod, "_get_git_root", lambda: "C:/repo")
+    assert git_context_mod._relative_path(r"C:\repo-other\x.py") == r"C:\repo-other\x.py"
+
+
+def test_source_path_sibling_of_git_root_is_not_inside_it(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.chdir(root)  # cwd is the root too, so neither base may claim the sibling
+    sibling = str(tmp_path / "repo-other" / "x.py")
+    monkeypatch.setattr(git_context_mod, "_get_git_root", lambda: str(root))
+    assert git_context_mod._relative_path(sibling) == sibling
