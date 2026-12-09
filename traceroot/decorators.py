@@ -181,7 +181,10 @@ def observe(
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
                 _ensure_initialized()
                 tracer = trace.get_tracer(TRACEROOT_TRACER_NAME, SDK_VERSION)
-                with tracer.start_as_current_span(span_name) as span:
+                # The except below records the error; don't let OTel record it again.
+                with tracer.start_as_current_span(
+                    span_name, record_exception=False, set_status_on_exception=False
+                ) as span:
                     _set_span_attributes(
                         span,
                         validated_kind,
@@ -214,7 +217,10 @@ def observe(
             def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
                 _ensure_initialized()
                 tracer = trace.get_tracer(TRACEROOT_TRACER_NAME, SDK_VERSION)
-                with tracer.start_as_current_span(span_name) as span:
+                # The except below records the error; don't let OTel record it again.
+                with tracer.start_as_current_span(
+                    span_name, record_exception=False, set_status_on_exception=False
+                ) as span:
                     _set_span_attributes(
                         span,
                         validated_kind,
