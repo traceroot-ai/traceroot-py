@@ -718,20 +718,27 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
     artifact = None
     if not options.get("no_artifact"):
         run_path, cases_path = _artifact_paths(options, result.local_run_id)
-        artifact = write_artifacts(
-            result,
-            run_path,
-            cases_path,
-            status=status,
-            run_mode=run_mode,
-            is_final=is_final,
-            sample_count=len(chosen) if chosen is not None else None,
-            sample_seed=seed if chosen is not None else None,
-            candidate_version=candidate_version,
-            max_payload_bytes=options.get("max_payload_bytes"),
-            created_at=created_at,
-            policy=policy,
-        )
+        try:
+            artifact = write_artifacts(
+                result,
+                run_path,
+                cases_path,
+                status=status,
+                run_mode=run_mode,
+                is_final=is_final,
+                sample_count=len(chosen) if chosen is not None else None,
+                sample_seed=seed if chosen is not None else None,
+                candidate_version=candidate_version,
+                max_payload_bytes=options.get("max_payload_bytes"),
+                created_at=created_at,
+                policy=policy,
+            )
+        except Exception as write_error:
+            if unfinalized is None:
+                raise
+            # Not saved either. As for any run, the write's failure is the one reported; raised
+            # from the close's, it says that the run wasn't finalized on TraceRoot too (see main).
+            raise write_error from unfinalized
 
     emitter.emit(
         {
@@ -880,7 +887,8 @@ def main(argv: list[str] | None = None) -> int:
       The presence of the ``fatal`` event -- not a nonzero code -- is what marks a run a
       harness failure, so the caller reads the stream as authoritative. A run that ran every
       case but couldn't be finalized on TraceRoot is saved and reported first, with no
-      ``run_id``, and its ``fatal`` names it (``local_run_id``).
+      ``run_id``, and its ``fatal`` names it (``local_run_id``). If its run file can't be
+      written either, the ``fatal`` reports that failure, as for any run, and adds the close's.
     - Cancellation (SIGINT, or SIGTERM / SIGHUP, which are handled the same way): finalize a
       partial ``incomplete`` artifact, or the finished run's own when only its close was cut
       short, and exit 130 (the one code that corroborates the ``fatal``/cancelled signal).
@@ -903,25 +911,23 @@ def main(argv: list[str] | None = None) -> int:
             cancelled = True
             emitter.emit({"type": "fatal", "kind": "cancelled", "message": "interrupted"})
             return 130
-        except _UnfinalizedRunError as exc:  # the run was saved; TraceRoot didn't close it
-            emitter.emit(
-                {
-                    "type": "fatal",
-                    "kind": "harness_error",
-                    "message": _fmt(exc.error),
-                    "traceback": "".join(traceback.format_exception(exc.error)),
-                    "local_run_id": exc.local_run_id,
-                }
-            )
         except Exception as exc:  # last-resort harness failure
-            emitter.emit(
-                {
-                    "type": "fatal",
-                    "kind": "harness_error",
-                    "message": _fmt(exc),
-                    "traceback": traceback.format_exc(),
-                }
-            )
+            # A run saved although TraceRoot didn't close it is reported by its own error, and named.
+            error = exc.error if isinstance(exc, _UnfinalizedRunError) else exc
+            fatal = {
+                "type": "fatal",
+                "kind": "harness_error",
+                "message": _fmt(error),
+                "traceback": "".join(traceback.format_exception(error)),
+            }
+            if isinstance(exc, _UnfinalizedRunError):
+                fatal["local_run_id"] = exc.local_run_id
+            elif isinstance(exc.__cause__, EvalCompletionError):
+                # One that couldn't be saved either is reported by that failure, which says so.
+                fatal["message"] += (
+                    f"; the run also couldn't be finalized on TraceRoot: {exc.__cause__}"
+                )
+            emitter.emit(fatal)
         finally:
             _flush_spans(cancelled=cancelled)
     return 0

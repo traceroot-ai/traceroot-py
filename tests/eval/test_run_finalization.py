@@ -71,20 +71,24 @@ class TestCompletionNeverMasksTheRealError:
         def boom(item, duration_ms):
             raise RuntimeError("no running event loop")
 
+        handed = []
         with pytest.raises(RuntimeError) as excinfo:
             _run(
                 name="r",
                 data=_ds(1),
                 task=echo,
                 scorers=[ok],
-                transport=_BrokenFinish(),
+                transport=_RegisteredBrokenFinish(),
                 on_case_complete=boom,
+                on_run_result=handed.append,
             )
         assert "no running event loop" in str(excinfo.value)
         assert not isinstance(excinfo.value, EvalCompletionError)
         # The completion failure is not lost either -- it rides along as secondary context.
         notes = " ".join(getattr(excinfo.value, "__notes__", []))
         assert "/complete rejected the payload" in notes
+        # A run that failed before closing isn't a finished run, so none is handed over.
+        assert handed == []
 
     def test_completion_failure_alone_is_one_clear_error(self):
         with pytest.raises(EvalCompletionError) as excinfo:
@@ -155,24 +159,6 @@ class TestARunWhoseCloseFailsIsHandedOver:
             )
         assert handed[0].upload_state.failed_result_count == 2
         assert handed[0].upload_state.close_confirmed is False
-
-    def test_a_run_that_failed_before_closing_is_not_handed_over(self):
-        handed = []
-
-        def boom(item, duration_ms):
-            raise RuntimeError("no running event loop")
-
-        with pytest.raises(RuntimeError, match="no running event loop"):
-            _run(
-                name="r",
-                data=_ds(1),
-                task=echo,
-                scorers=[ok],
-                transport=_RegisteredBrokenFinish(),
-                on_case_complete=boom,
-                on_run_result=handed.append,
-            )
-        assert handed == []
 
 
 class TestDroppedResultsAreCounted:

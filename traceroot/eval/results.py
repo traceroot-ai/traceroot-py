@@ -88,7 +88,8 @@ class UploadState:
     unconfirmed_result_count: int = 0
     # False when the run was saved before TraceRoot acknowledged closing it: a cancelled run waits
     # for that only until it has to be saved, and is saved anyway when the close fails or takes
-    # longer. TraceRoot may then still show the run as running.
+    # longer, as is a finished run whose close failed. TraceRoot may then still show the run as
+    # running. ``status`` still reads "uploaded" next to it: the results were sent.
     close_confirmed: bool = True
 
     @property
