@@ -5,6 +5,7 @@ OpenTelemetry's BatchSpanProcessor with traceroot-specific configuration.
 """
 
 import logging
+import math
 import os
 import threading
 from collections import OrderedDict
@@ -303,11 +304,11 @@ class TracerootSpanProcessor(BatchSpanProcessor):
             env_timeout = os.environ.get(TRACEROOT_TIMEOUT)
             timeout = float(env_timeout) if env_timeout else DEFAULT_TIMEOUT
 
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError(f"export timeout must be positive and finite, got {timeout!r}")
+
         # Build endpoint URL
         endpoint = f"{host_url.rstrip('/')}/api/v1/public/traces"
-
-        if timeout <= 0:
-            raise ValueError(f"export timeout must be greater than zero, got {timeout!r}")
 
         # Create the standard OTLP exporter (protobuf format)
         exporter = OTLPSpanExporter(
@@ -317,7 +318,7 @@ class TracerootSpanProcessor(BatchSpanProcessor):
                 "x-traceroot-sdk-name": SDK_NAME,
                 "x-traceroot-sdk-version": SDK_VERSION,
             },
-            timeout=int(timeout),
+            timeout=timeout,
             compression=Compression.Gzip,
         )
 
