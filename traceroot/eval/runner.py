@@ -485,6 +485,8 @@ def write_artifacts(
         "run_id": result.run_id,
         "created_at": created_at or _now_iso(),
         "evaluation_name": result.name,
+        "evaluation_key": result.evaluation_key,
+        "environment": result.environment,
         "status": status,
         "candidate_version": candidate_version,
         "run_mode": run_mode,
@@ -692,6 +694,7 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
                 registered.get("local_run_id"),
                 registered.get("run_id"),
                 registered.get("upload_state"),
+                reporting=bool(options.get("reporting")),
             )
 
     status = _run_status(result, cancelled=cancelled)
@@ -741,6 +744,8 @@ def _partial_result(
     local_run_id: str | None = None,
     run_id: str | None = None,
     upload_state: UploadState | None = None,
+    *,
+    reporting: bool = False,
 ) -> EvalRunResult:
     """Build an incomplete EvalRunResult from the cases that finished before cancel.
 
@@ -758,8 +763,16 @@ def _partial_result(
         dataset_id, revision, version_id = snap.dataset_id, snap.revision, data.dataset_version_id
     else:
         dataset_id, revision, version_id = "ds_inline", "rev_partial", None
+    platform = evaluation.report_to if reporting else None
+    key = evaluation.evaluation_key
+    environment = evaluation.environment
+    if isinstance(platform, PlatformTransport):
+        key = platform.evaluation_key if platform.evaluation_key is not None else key
+        environment = platform.environment
     return EvalRunResult(
         name=evaluation.name,
+        evaluation_key=key,
+        environment=environment,
         item_results=list(collected),
         score_summary=aggregate_scores(list(collected)),
         upload_state=upload_state or UploadState(close_confirmed=run_id is None),
