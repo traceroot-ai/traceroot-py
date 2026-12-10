@@ -1031,13 +1031,21 @@ def _read_events(path) -> list[dict]:
 
 
 def _stopped_runner(
-    tmp_path, host, src, ready, signum=signal.SIGINT, unread_stdout=False, again_after=None
+    tmp_path,
+    host,
+    src,
+    ready,
+    signum=signal.SIGINT,
+    unread_stdout=False,
+    again_after=None,
+    again_signum=signal.SIGTERM,
 ):
     """Run the evaluation in ``src`` through the runner as traceroot-cli does for an uploaded run:
     in a process group of its own, ``signum`` sent to the group once ``ready(events)`` holds, and
     the group killed if it is still running ``_CLI_GRACE_S`` later. With ``again_after``, SIGTERM
     follows that many seconds after the first signal, as traceroot-cli sends it on a second
-    Ctrl+C, and the group is killed if it is still running ``_CLI_KILL_S`` after that. With
+    Ctrl+C (or ``again_signum``, the SIGINT a terminal sends the group on a second Ctrl+C), and the
+    group is killed if it is still running ``_CLI_KILL_S`` after that. With
     ``unread_stdout`` the runner's stdout is a pipe nobody reads until it has exited; its stderr is
     still logged.
 
@@ -1082,7 +1090,7 @@ def _stopped_runner(
                 assert child.poll() is None, log_path.read_text()
                 sent_at = time.time()
                 sent = time.monotonic()
-                os.killpg(child.pid, signal.SIGTERM)
+                os.killpg(child.pid, again_signum)
                 grace = _CLI_KILL_S
             try:
                 status = child.wait(grace)
@@ -1229,9 +1237,10 @@ def test_a_second_signal_saves_the_run_when_traceroot_never_answers_closing_it(t
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="process groups and these signals are POSIX")
-def test_a_signal_during_a_cancelled_runs_span_flush_ends_it_without_a_traceback(tmp_path):
+@pytest.mark.parametrize("again", ["SIGTERM", "SIGINT"])
+def test_a_signal_during_a_cancelled_runs_span_flush_ends_it_without_a_traceback(tmp_path, again):
     # The cancelled run is saved, and its span flush then waits on a TraceRoot that never answers,
-    # until traceroot-cli's SIGTERM.
+    # until a second signal: traceroot-cli's SIGTERM, or the terminal's SIGINT on a second Ctrl+C.
     with _FakeTraceRoot(silent_traces=True) as host:
         status, events, log, sent_at, exited_after = _stopped_runner(
             tmp_path,
@@ -1239,12 +1248,13 @@ def test_a_signal_during_a_cancelled_runs_span_flush_ends_it_without_a_traceback
             _STALLED_EVAL_SRC,
             lambda events: len(_completed(events)) == 3 and _started(events, "stalled"),
             again_after=1.0,
+            again_signum=getattr(signal, again),
         )
         flush_at = host.traces_at
 
     assert flush_at is not None and flush_at < sent_at, "the flush hadn't started"
     assert status == 130, log
-    assert exited_after < _CLI_KILL_S, f"exited {exited_after:.1f}s after SIGTERM\n{log}"
+    assert exited_after < _CLI_KILL_S, f"exited {exited_after:.1f}s after {again}\n{log}"
     assert "Traceback" not in log, log
     assert "span flush stopped" in log, log
 

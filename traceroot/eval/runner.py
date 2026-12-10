@@ -930,7 +930,7 @@ def _exit_cancelled_within_grace(code: int) -> None:
     """Start a daemon thread that ends the process with ``code`` if its ordinary exit hasn't
     finished within ``_CANCELLED_EXIT_GRACE_S``, then flush stdout and stderr.
 
-    SIGTERM and SIGHUP are ignored from here on. An exit that finishes in time runs its atexit
+    SIGINT, SIGTERM and SIGHUP are ignored from here on. An exit that finishes in time runs its atexit
     handlers as usual, and the thread ends with the process. One held up by a thread that won't finish skips them. The thread ends the process
     without flushing anything: a flush can block for good (stdout a full pipe nobody reads, or held
     by a thread stuck writing to it), and the deadline must hold regardless. So stdout and stderr
@@ -942,9 +942,10 @@ def _exit_cancelled_within_grace(code: int) -> None:
         time.sleep(_CANCELLED_EXIT_GRACE_S)
         os._exit(code)
 
-    # The process ends by the deadline regardless, so a stop signal now (the SIGTERM traceroot-cli
-    # sends on a second Ctrl+C, say) would only turn the 130 into a kill.
-    for signum in _STOP_SIGNALS:
+    # The process ends by the deadline regardless, so a stop signal now (a second Ctrl+C, as the
+    # terminal's SIGINT or the SIGTERM traceroot-cli sends, say) would only turn the 130 into a
+    # traceback or a kill.
+    for signum in (signal.SIGINT, *_STOP_SIGNALS):
         with contextlib.suppress(ValueError):  # not on the main thread
             signal.signal(signum, signal.SIG_IGN)
     threading.Thread(target=end, name="traceroot-eval-exit", daemon=True).start()
