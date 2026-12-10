@@ -86,11 +86,13 @@ class TestRunArtifactReader:
     def test_older_artifact_without_key_or_environment_reads_defaults(self, tmp_path):
         run = evaluate(name="billing", dataset=_ds(1), task=echo, scorers=[acc])
         native = run.to_dict()
-        native.pop("evaluation_key", None)
-        native.pop("environment", None)
-        loaded = EvalRunResult.from_dict(native)
-        assert loaded.evaluation_key is None
-        assert loaded.environment == "evaluation"
+        runner = json.loads(_write_runner_artifact(run, tmp_path).read_text())
+        for shape, payload in {"save": native, "runner": runner}.items():
+            payload.pop("evaluation_key", None)
+            payload.pop("environment", None)
+            loaded = EvalRunResult.from_dict(payload)
+            assert loaded.evaluation_key is None, shape
+            assert loaded.environment == "evaluation", shape
 
 
 class TestUploadBlock:

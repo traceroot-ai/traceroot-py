@@ -1290,11 +1290,12 @@ async def _run_async_inner(
     effective_evaluation_key = getattr(active_transport, "evaluation_key", None)
     if effective_evaluation_key is None:
         effective_evaluation_key = evaluation_key
+    transport_env = getattr(active_transport, "environment", None)
     effective_environment = (
         environment
         if environment != "evaluation"
         and not getattr(active_transport, "has_explicit_environment", False)
-        else getattr(active_transport, "environment", None) or environment
+        else (transport_env if transport_env is not None else environment)
     )
 
     result = EvalRunResult(

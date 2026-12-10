@@ -232,10 +232,6 @@ class EvalRunResult:
     dataset: RunDatasetRef | None = None
     run_id: str | None = None  # server-assigned id when uploaded
     metadata: dict[str, Any] | None = None  # run context (model, prompt, branch, CI, ...)
-    # Retained so an explicit upload() re-registers under the same stable evaluation identity and
-    # environment instead of falling back to the display name and "evaluation".
-    evaluation_key: str | None = None
-    environment: str = "evaluation"
     # Declared scorer policy (name/version/value_type/direction/threshold) captured at run time.
     # Retained so an explicit upload() re-declares each metric's threshold/direction to the platform
     # instead of re-registering policy-less -- otherwise a re-upload's per-score ``passed`` verdicts
@@ -245,6 +241,11 @@ class EvalRunResult:
     # which metric name). Retained so an explicit upload() re-declares it on finish_run; without it a
     # re-upload omits the manifest the platform keys each emitted metric's owner on.
     emitted_metrics: dict[str, list[str]] | None = None
+    # Retained so an explicit upload() re-registers under the same stable evaluation identity and
+    # environment instead of falling back to the display name and "evaluation" (appended after
+    # existing optional fields so positional construction stays backwards-compatible).
+    evaluation_key: str | None = None
+    environment: str = "evaluation"
 
     # --- inspection ---
     @property
@@ -328,7 +329,7 @@ class EvalRunResult:
             run_id=d.get("run_id"),
             metadata=d.get("metadata"),
             evaluation_key=d.get("evaluation_key"),
-            environment=d.get("environment") or "evaluation",
+            environment=d["environment"] if d.get("environment") is not None else "evaluation",
             scorer_specs=d.get("scorer_specs"),
             emitted_metrics=d.get("emitted_metrics"),
         )
@@ -378,7 +379,7 @@ class EvalRunResult:
             run_id=d.get("run_id"),
             metadata=d.get("metadata"),
             evaluation_key=d.get("evaluation_key"),
-            environment=d.get("environment") or "evaluation",
+            environment=d["environment"] if d.get("environment") is not None else "evaluation",
             # Restore the declared policy so a run loaded from a runner artifact re-uploads under
             # the thresholds it was scored with (older artifacts have none -> falls back to names).
             scorer_specs=d.get("scorer_specs"),

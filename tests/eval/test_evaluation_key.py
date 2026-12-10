@@ -109,17 +109,30 @@ class TestSavedRunReuploadPreservesKeyAndEnvironment:
     """Issue #3656: save() -> load() -> upload() must re-register with the original
     evaluation_key, environment, and client_run_id instead of falling back to defaults."""
 
+    @pytest.fixture(autouse=True)
+    def _reset_client(self):
+        import traceroot
+
+        yield
+        if getattr(traceroot, "_client", None) is not None:
+            try:
+                traceroot.shutdown()
+            except Exception:
+                pass
+            traceroot._client = None
+
     @pytest.mark.no_default_transport
     def test_save_load_upload_preserves_key_environment_and_client_run_id(
         self, tmp_path, monkeypatch
     ):
         from unittest.mock import patch
 
+        import traceroot.eval.platform as platform_mod
         from traceroot.eval import EvalRunResult
 
-        monkeypatch.setenv("TRACEROOT_API_KEY", "tr-test")
-        monkeypatch.setenv("TRACEROOT_HOST_URL", "https://h")
-        monkeypatch.setenv("TRACEROOT_ENABLED", "false")
+        monkeypatch.setattr(
+            platform_mod, "_resolve_credentials", lambda a, b: ("tr-test", "https://h")
+        )
         registrations: list[dict] = []
 
         def fake_request(self, method, path, body=None, timeout=None):
@@ -152,10 +165,12 @@ class TestSavedRunReuploadPreservesKeyAndEnvironment:
     def test_local_run_save_load_upload_preserves_key_and_environment(self, tmp_path, monkeypatch):
         from unittest.mock import patch
 
+        import traceroot.eval.platform as platform_mod
         from traceroot.eval import EvalRunResult
 
-        monkeypatch.setenv("TRACEROOT_API_KEY", "tr-test")
-        monkeypatch.setenv("TRACEROOT_HOST_URL", "https://h")
+        monkeypatch.setattr(
+            platform_mod, "_resolve_credentials", lambda a, b: ("tr-test", "https://h")
+        )
         registrations: list[dict] = []
 
         def fake_request(self, method, path, body=None, timeout=None):
@@ -233,3 +248,14 @@ class TestSavedRunReuploadPreservesKeyAndEnvironment:
         )
         assert res2.environment == "prod"
         assert explicit_env_transport.register_body["environment"] == "prod"
+
+        empty_env_transport = _transport(environment="")
+        res3 = evaluate(
+            name="City lookup",
+            dataset=_ds(),
+            task=lambda x: x,
+            scorers=[lambda ctx: 1.0],
+            transport=empty_env_transport,
+        )
+        assert res3.environment == ""
+        assert empty_env_transport.register_body["environment"] == ""

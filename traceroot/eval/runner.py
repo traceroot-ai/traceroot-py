@@ -689,11 +689,12 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
             is_final = False
             report_to = evaluation.report_to if bool(options.get("reporting")) else None
             effective_key = getattr(report_to, "evaluation_key", None) or evaluation.evaluation_key
+            report_env = getattr(report_to, "environment", None)
             effective_env = (
                 evaluation.environment
                 if evaluation.environment != "evaluation"
                 and not getattr(report_to, "has_explicit_environment", False)
-                else getattr(report_to, "environment", None) or evaluation.environment
+                else (report_env if report_env is not None else evaluation.environment)
             )
             result = _partial_result(
                 evaluation,
