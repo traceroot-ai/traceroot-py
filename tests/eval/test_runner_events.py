@@ -219,3 +219,32 @@ class TestARunWhoseCloseFails:
         )
         assert fatal["local_run_id"] == run_doc["local_run_id"]
         assert "EvalCompletionError" in fatal["traceback"]
+
+    def test_without_artifacts_the_run_is_still_reported_then_named(self, tmp_path, monkeypatch):
+        # no_artifact writes no files, as for any run: the run is reported all the same, and the
+        # failure names it.
+        d = _write(tmp_path, "close_fails_eval.py", CLOSE_FAILS_EVAL)
+        event_file = tmp_path / "events.ndjson"
+        monkeypatch.chdir(tmp_path)  # where the default run directory would be created
+        monkeypatch.setenv("TRACEROOT_EVAL_EVENT_FILE", str(event_file))
+        monkeypatch.setenv(
+            "TRACEROOT_EVAL_OPTIONS", json.dumps({"reporting": True, "no_artifact": True})
+        )
+        from traceroot.eval import runner
+
+        assert runner.main([str(d)]) == 0
+        events = [json.loads(x) for x in event_file.read_text().splitlines()]
+        assert [e["type"] for e in events][-2:] == ["evaluation_completed", "fatal"]
+        done, fatal = events[-2], events[-1]
+        assert done["artifact"] is None
+        assert done["run_id"] is None
+        assert done["status"] == "completed"
+        assert done["local_run_id"].startswith("run_")
+        assert fatal["kind"] == "harness_error"
+        assert fatal["message"] == (
+            "EvalCompletionError: the evaluation ran but the run could not be finalized on the "
+            "platform: RuntimeError: POST /complete returned 503. The run stays 'running' until "
+            "a retry completes it."
+        )
+        assert fatal["local_run_id"] == done["local_run_id"]
+        assert not (tmp_path / ".traceroot").exists()
