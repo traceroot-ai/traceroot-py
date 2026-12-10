@@ -306,6 +306,9 @@ class TracerootSpanProcessor(BatchSpanProcessor):
         # Build endpoint URL
         endpoint = f"{host_url.rstrip('/')}/api/v1/public/traces"
 
+        if timeout <= 0:
+            raise ValueError(f"export timeout must be greater than zero, got {timeout!r}")
+
         # Create the standard OTLP exporter (protobuf format)
         exporter = OTLPSpanExporter(
             endpoint=endpoint,
