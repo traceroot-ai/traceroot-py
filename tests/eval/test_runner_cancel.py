@@ -1254,6 +1254,34 @@ def test_a_signal_during_a_cancelled_runs_span_flush_ends_it_without_a_traceback
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="process groups and these signals are POSIX")
+def test_ctrl_c_ends_a_span_flush_traceroot_never_answers_within_the_grace(tmp_path):
+    # The cancelled run is saved, and its span flush then waits on a TraceRoot that never answers.
+    # No second signal comes: the runner gives the flush up and exits 130 on its own, without the
+    # CLI having to stop it.
+    with _FakeTraceRoot(silent_traces=True) as host:
+        status, events, log, sent_at, exited_after = _stopped_runner(
+            tmp_path,
+            host,
+            _STALLED_EVAL_SRC,
+            lambda events: len(_completed(events)) == 3 and _started(events, "stalled"),
+        )
+        flush_at = host.traces_at
+
+    assert status is not None, f"the runner was still running {_CLI_GRACE_S}s after SIGINT\n{log}"
+    assert status == 130, log
+    assert flush_at is not None, "the flush never reached TraceRoot"
+    written_after = _written_at(events) - sent_at
+    flush_limit = runner._CANCELLED_FLUSH_S + runner._CANCELLED_EXIT_GRACE_S + 0.5
+    assert exited_after < written_after + flush_limit, f"exited {exited_after:.1f}s after SIGINT"
+    assert "Traceback" not in log, log
+    assert "span flush stopped" in log, log
+
+    run_doc, case_ids = _saved(events)
+    assert run_doc["status"] == "incomplete"
+    assert case_ids == ["a", "b", "c"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups and these signals are POSIX")
 @pytest.mark.parametrize("signame", ["SIGINT", "SIGTERM", "SIGHUP"])
 def test_a_signal_while_the_run_closes_keeps_its_status_within_the_budget(tmp_path, signame):
     # Every case finished and the run was closing as usual when the signal came. TraceRoot never
