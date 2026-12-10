@@ -271,8 +271,9 @@ class TracerootSpanProcessor(BatchSpanProcessor):
                 env var, then DEFAULT_FLUSH_AT.
             flush_interval: Seconds between automatic flushes. Falls back to
                 TRACEROOT_FLUSH_INTERVAL env var, then DEFAULT_FLUSH_INTERVAL.
-            timeout: HTTP request timeout in seconds. Falls back to
-                TRACEROOT_TIMEOUT env var, then DEFAULT_TIMEOUT.
+            timeout: HTTP request timeout in seconds. Fractional values are
+                supported. Falls back to TRACEROOT_TIMEOUT env var, then
+                DEFAULT_TIMEOUT.
             git_repo: Repository in "owner/repo" format. When provided, stamped
                 as ``traceroot.git.repo`` on every recording span.
             git_ref: Git reference (commit SHA, tag, branch). When provided,
@@ -314,7 +315,7 @@ class TracerootSpanProcessor(BatchSpanProcessor):
                 "x-traceroot-sdk-name": SDK_NAME,
                 "x-traceroot-sdk-version": SDK_VERSION,
             },
-            timeout=int(timeout),
+            timeout=timeout,
             compression=Compression.Gzip,
         )
 

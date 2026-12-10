@@ -68,8 +68,8 @@ class TracerootClient:
             batch_size: Maximum items per batch before flush.
                 Falls back to TRACEROOT_FLUSH_AT env var,
                 then 100.
-            timeout: HTTP request timeout in seconds. Falls
-                back to TRACEROOT_TIMEOUT env var, then 30.0.
+            timeout: HTTP request timeout in seconds. Fractional values are
+                supported. Falls back to TRACEROOT_TIMEOUT env var, then 30.0.
             enabled: Whether tracing is enabled. Falls back
                 to TRACEROOT_ENABLED env var.
             integrations: Libraries to auto-instrument
