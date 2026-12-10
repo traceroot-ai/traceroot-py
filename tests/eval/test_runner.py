@@ -558,6 +558,10 @@ class TestAFinishedRunWhoseCloseFails:
         closed_doc, closed_cases = _saved_run(closed_events)
         assert closed_doc["upload"]["close_confirmed"] is True
         assert _run_content(run_doc) == _run_content(closed_doc)
+        # That includes the ownership and the SDK, recorded as for any run.
+        assert run_doc["emitted_metrics"] == {"exact": ["exact"]}
+        assert run_doc["sdk_language"] == "python"
+        assert run_doc["sdk_version"] == events[0]["sdk_version"]  # the hello event's
         assert run_doc["dataset"] == closed_doc["dataset"]
         assert [_case_content(c) for c in run_doc["cases"]] == [
             _case_content(c) for c in closed_doc["cases"]
@@ -677,7 +681,7 @@ class TestAFinishedRunWhoseCloseFails:
 
 def _run_capturing_result(tmp_path, monkeypatch, name, body):
     """Run one eval file through run_suite, keeping the EvalRunResult the engine returned.
-    Returns (events, run file, result)."""
+    Returns (run file, result)."""
     from traceroot.eval.evaluation import Evaluation
 
     returned = []
@@ -688,7 +692,7 @@ def _run_capturing_result(tmp_path, monkeypatch, name, body):
     d = _write_eval(tmp_path, name, body)
     events = _collect([d], {"out_dir": str(tmp_path / "runs")})
     run_doc, _ = _saved_run(events)
-    return events, run_doc, returned[0]
+    return run_doc, returned[0]
 
 
 class TestRunFileOwnershipAndProvenance:
@@ -696,7 +700,7 @@ class TestRunFileOwnershipAndProvenance:
     SDK that wrote it, and the run's metadata, as a saved result does."""
 
     def test_ownership_is_recorded_as_the_engine_saw_it(self, tmp_path, monkeypatch):
-        _, run_doc, _ = _run_capturing_result(tmp_path, monkeypatch, "owners.py", OWNERSHIP_EVAL)
+        run_doc, _ = _run_capturing_result(tmp_path, monkeypatch, "owners.py", OWNERSHIP_EVAL)
         assert run_doc["emitted_metrics"] == {
             "exact_match": ["exact_match"],
             "grade": ["quality"],
@@ -708,17 +712,13 @@ class TestRunFileOwnershipAndProvenance:
         }
 
     def test_a_run_in_which_no_scorer_ran_records_null(self, tmp_path, monkeypatch):
-        _, run_doc, _ = _run_capturing_result(
-            tmp_path, monkeypatch, "none_ran.py", NO_SCORER_RAN_EVAL
-        )
+        run_doc, _ = _run_capturing_result(tmp_path, monkeypatch, "none_ran.py", NO_SCORER_RAN_EVAL)
         assert "emitted_metrics" in run_doc
         assert run_doc["emitted_metrics"] is None
         assert [s["name"] for s in run_doc["scorer_specs"]] == ["exact_match"]
 
     def test_policy_ownership_and_metadata_equal_what_the_result_saves(self, tmp_path, monkeypatch):
-        _, run_doc, result = _run_capturing_result(
-            tmp_path, monkeypatch, "owners.py", OWNERSHIP_EVAL
-        )
+        run_doc, result = _run_capturing_result(tmp_path, monkeypatch, "owners.py", OWNERSHIP_EVAL)
         saved_path = tmp_path / "saved.json"
         result.save(str(saved_path))
         saved = json.loads(saved_path.read_text())
@@ -727,19 +727,6 @@ class TestRunFileOwnershipAndProvenance:
         assert run_doc["metadata"] == saved["metadata"]
         assert run_doc["metadata"]["model"] == "m-1"
         assert run_doc["metadata"]["prompt"] == "v3"
-
-    def test_a_run_whose_close_failed_carries_the_same_fields(self, tmp_path, monkeypatch):
-        _, closed_events, _ = _run_close_eval(tmp_path, monkeypatch, "closed", fail=False)
-        _, events, _ = _run_close_eval(tmp_path, monkeypatch, "failing", fail=True)
-        run_doc, _ = _saved_run(events)
-        closed_doc, _ = _saved_run(closed_events)
-        hello = events[0]
-        assert run_doc["upload"]["close_confirmed"] is False
-        assert run_doc["emitted_metrics"] == {"exact": ["exact"]}
-        assert run_doc["scorer_specs"] == closed_doc["scorer_specs"]
-        assert run_doc["sdk_language"] == "python"
-        assert run_doc["sdk_version"] == hello["sdk_version"]
-        assert run_doc["metadata"] == closed_doc["metadata"]
 
 
 class TestModuleInvocation:
