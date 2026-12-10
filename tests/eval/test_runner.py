@@ -303,6 +303,30 @@ class TestInterrupt:
         assert len(case_lines) == 1
         assert json.loads(case_lines[0])["case_id"] == "c0"
 
+    def test_partial_run_preserves_evaluation_key_and_environment(self, tmp_path):
+        src = CANCEL_EVAL.replace(
+            'cancel_eval = Evaluation(name="cancel", dataset=ds, task=task, scorers=[acc])',
+            (
+                'cancel_eval = Evaluation(name="cancel", dataset=ds, task=task, scorers=[acc], '
+                'evaluation_key="capitals-ci", environment="staging")'
+            ),
+        )
+        assert 'evaluation_key="capitals-ci"' in src
+        d = _write_eval(tmp_path, "cancel_key_eval.py", src)
+        out = tmp_path / "runs"
+        events = []
+        cancelled = run_suite(
+            [str(d)],
+            {"reporting": True, "out_dir": str(out), "max_concurrency": 1},
+            Emitter(lambda line: events.append(json.loads(line))),
+        )
+        assert cancelled is True
+        done = next(e for e in events if e["type"] == "evaluation_completed")
+        run_doc = json.loads(Path(done["artifact"]["run"]).read_text())
+        assert run_doc["status"] == "incomplete"
+        assert run_doc["evaluation_key"] == "capitals-ci"
+        assert run_doc["environment"] == "staging"
+
     def test_main_exits_130_on_cancel(self, tmp_path, monkeypatch):
         d = _write_eval(tmp_path, "cancel_eval.py", CANCEL_EVAL)
         event_file = tmp_path / "events.ndjson"

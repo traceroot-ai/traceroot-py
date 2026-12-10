@@ -192,12 +192,44 @@ class TestSavedRunReuploadPreservesKeyAndEnvironment:
             task=lambda x: x,
             scorers=[lambda ctx: 1.0],
             evaluation_key="capitals-ci",
+            environment="staging",
             local=True,
         )
         explicit = _transport()
         result.upload(explicit)
         assert explicit.register_body["evaluation_key"] == "capitals-ci"
+        assert explicit.register_body["environment"] == "staging"
 
-        custom = _transport(evaluation_key="override-key")
+        custom = _transport(evaluation_key="override-key", environment="prod")
         result.upload(custom)
         assert custom.register_body["evaluation_key"] == "override-key"
+        assert custom.register_body["environment"] == "prod"
+
+        explicit_eval_env = _transport(environment="evaluation")
+        result.upload(explicit_eval_env)
+        assert explicit_eval_env.register_body["environment"] == "evaluation"
+
+    def test_evaluate_forwards_environment_to_default_transport_only(self):
+        default_env_transport = _transport()
+        res1 = evaluate(
+            name="City lookup",
+            dataset=_ds(),
+            task=lambda x: x,
+            scorers=[lambda ctx: 1.0],
+            transport=default_env_transport,
+            environment="staging",
+        )
+        assert res1.environment == "staging"
+        assert default_env_transport.register_body["environment"] == "staging"
+
+        explicit_env_transport = _transport(environment="prod")
+        res2 = evaluate(
+            name="City lookup",
+            dataset=_ds(),
+            task=lambda x: x,
+            scorers=[lambda ctx: 1.0],
+            transport=explicit_env_transport,
+            environment="staging",
+        )
+        assert res2.environment == "prod"
+        assert explicit_env_transport.register_body["environment"] == "prod"

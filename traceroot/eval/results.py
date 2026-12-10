@@ -442,8 +442,21 @@ class EvalRunResult:
                 # policy-less. None (an older/loaded run without specs) falls back to names.
                 scorer_specs=self.scorer_specs,
             )
-        elif self.evaluation_key is not None and getattr(active, "evaluation_key", "unset") is None:
-            active.evaluation_key = self.evaluation_key
+        else:
+            if (
+                self.evaluation_key is not None
+                and getattr(active, "evaluation_key", "unset") is None
+            ):
+                active.evaluation_key = self.evaluation_key
+            if (
+                hasattr(active, "environment")
+                and not getattr(active, "has_explicit_environment", False)
+                and (
+                    hasattr(active, "has_explicit_environment")
+                    or getattr(active, "environment", None) == "evaluation"
+                )
+            ):
+                active.environment = self.environment
         dataset_name = self.dataset.dataset_id if self.dataset else "<inline>"
         run = active.create_run(
             name=self.name,

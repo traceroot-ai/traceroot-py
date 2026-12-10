@@ -687,6 +687,14 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
         if result is None:
             cancelled = True
             is_final = False
+            report_to = evaluation.report_to if bool(options.get("reporting")) else None
+            effective_key = getattr(report_to, "evaluation_key", None) or evaluation.evaluation_key
+            effective_env = (
+                evaluation.environment
+                if evaluation.environment != "evaluation"
+                and not getattr(report_to, "has_explicit_environment", False)
+                else getattr(report_to, "environment", None) or evaluation.environment
+            )
             result = _partial_result(
                 evaluation,
                 collected,
@@ -694,6 +702,8 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
                 registered.get("local_run_id"),
                 registered.get("run_id"),
                 registered.get("upload_state"),
+                evaluation_key=effective_key,
+                environment=effective_env,
             )
 
     status = _run_status(result, cancelled=cancelled)
@@ -743,6 +753,9 @@ def _partial_result(
     local_run_id: str | None = None,
     run_id: str | None = None,
     upload_state: UploadState | None = None,
+    *,
+    evaluation_key: str | None = None,
+    environment: str | None = None,
 ) -> EvalRunResult:
     """Build an incomplete EvalRunResult from the cases that finished before cancel.
 
@@ -768,6 +781,10 @@ def _partial_result(
         local_run_id=local_run_id or new_run_id(),
         run_id=run_id,
         candidate_version=candidate_version,
+        evaluation_key=(
+            evaluation_key if evaluation_key is not None else evaluation.evaluation_key
+        ),
+        environment=environment if environment is not None else evaluation.environment,
         dataset=RunDatasetRef(
             dataset_id=dataset_id,
             revision=revision,
