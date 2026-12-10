@@ -359,7 +359,7 @@ class PlatformTransport:
         *,
         scorer_names: list[str] | None = None,
         candidate_version: str | None = None,
-        environment: str = "evaluation",
+        environment: str | None = None,
         dataset_version_id: str | None = None,
         client_run_id: str | None = None,
         scorer_specs: list[dict[str, Any]] | None = None,
@@ -378,7 +378,8 @@ class PlatformTransport:
         # explicit value wins. Falls back to scorer_names when unset.
         self.scorer_specs = scorer_specs
         self.candidate_version = candidate_version or "sdk"
-        self.environment = environment
+        self.has_explicit_environment = environment is not None
+        self.environment: str = "evaluation" if environment is None else environment
         self.dataset_version_id = dataset_version_id
         self.client_run_id = client_run_id
         self.api_key, self.host_url = _resolve_credentials(api_key, host_url)

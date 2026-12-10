@@ -68,6 +68,32 @@ class TestRunArtifactReader:
 
         assert EvalRunResult.load(str(run_p)).scorer_specs == specs
 
+    def test_runner_artifact_round_trips_evaluation_key_and_environment(self, tmp_path):
+        run = evaluate(
+            name="City lookup",
+            dataset=_ds(2),
+            task=echo,
+            scorers=[acc],
+            evaluation_key="capitals-ci",
+            environment="staging",
+        )
+        run_p = _write_runner_artifact(run, tmp_path)
+
+        loaded = EvalRunResult.load(str(run_p))
+        assert loaded.evaluation_key == "capitals-ci"
+        assert loaded.environment == "staging"
+
+    def test_older_artifact_without_key_or_environment_reads_defaults(self, tmp_path):
+        run = evaluate(name="billing", dataset=_ds(1), task=echo, scorers=[acc])
+        native = run.to_dict()
+        runner = json.loads(_write_runner_artifact(run, tmp_path).read_text())
+        for shape, payload in {"save": native, "runner": runner}.items():
+            payload.pop("evaluation_key", None)
+            payload.pop("environment", None)
+            loaded = EvalRunResult.from_dict(payload)
+            assert loaded.evaluation_key is None, shape
+            assert loaded.environment == "evaluation", shape
+
 
 class TestUploadBlock:
     """The ``upload`` block loads whichever fields it carries: an older run file has fewer keys,

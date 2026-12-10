@@ -241,6 +241,11 @@ class EvalRunResult:
     # which metric name). Retained so an explicit upload() re-declares it on finish_run; without it a
     # re-upload omits the manifest the platform keys each emitted metric's owner on.
     emitted_metrics: dict[str, list[str]] | None = None
+    # Retained so an explicit upload() re-registers under the same stable evaluation identity and
+    # environment instead of falling back to the display name and "evaluation" (appended after
+    # existing optional fields so positional construction stays backwards-compatible).
+    evaluation_key: str | None = None
+    environment: str = "evaluation"
 
     # --- inspection ---
     @property
@@ -278,6 +283,8 @@ class EvalRunResult:
         return {
             "schema_version": "1",
             "name": self.name,
+            "evaluation_key": self.evaluation_key,
+            "environment": self.environment,
             "local_run_id": self.local_run_id,
             "run_id": self.run_id,
             "candidate_version": self.candidate_version,
@@ -321,6 +328,8 @@ class EvalRunResult:
             dataset=RunDatasetRef(**ds) if ds else None,
             run_id=d.get("run_id"),
             metadata=d.get("metadata"),
+            evaluation_key=d.get("evaluation_key"),
+            environment=d["environment"] if d.get("environment") is not None else "evaluation",
             scorer_specs=d.get("scorer_specs"),
             emitted_metrics=d.get("emitted_metrics"),
         )
@@ -369,6 +378,8 @@ class EvalRunResult:
             dataset=RunDatasetRef(**ds) if ds else None,
             run_id=d.get("run_id"),
             metadata=d.get("metadata"),
+            evaluation_key=d.get("evaluation_key"),
+            environment=d["environment"] if d.get("environment") is not None else "evaluation",
             # Restore the declared policy so a run loaded from a runner artifact re-uploads under
             # the thresholds it was scored with (older artifacts have none -> falls back to names).
             scorer_specs=d.get("scorer_specs"),
@@ -423,13 +434,30 @@ class EvalRunResult:
                     )
                 ),
                 candidate_version=self.candidate_version,
+                environment=self.environment,
                 dataset_version_id=self.dataset.dataset_version_id,
                 client_run_id=self.local_run_id,
+                evaluation_key=self.evaluation_key,
                 # Re-declare each metric's threshold/direction (captured at run time) so a
                 # re-upload's per-score `passed` matches the original run instead of registering
                 # policy-less. None (an older/loaded run without specs) falls back to names.
                 scorer_specs=self.scorer_specs,
             )
+        else:
+            if (
+                self.evaluation_key is not None
+                and getattr(active, "evaluation_key", "unset") is None
+            ):
+                active.evaluation_key = self.evaluation_key
+            if (
+                hasattr(active, "environment")
+                and not getattr(active, "has_explicit_environment", False)
+                and (
+                    hasattr(active, "has_explicit_environment")
+                    or getattr(active, "environment", None) == "evaluation"
+                )
+            ):
+                active.environment = self.environment
         dataset_name = self.dataset.dataset_id if self.dataset else "<inline>"
         run = active.create_run(
             name=self.name,
