@@ -937,6 +937,7 @@ async def _run_async_inner(
     while it was closing. That run keeps the status its close sent, and the cancellation is raised
     all the same. It also gets the result of a run that ran every case but couldn't be finalized on
     the platform, recorded with ``close_confirmed=False``, before ``EvalCompletionError`` is raised.
+    Its upload ``status`` still reads ``"uploaded"``: its results were sent, only the close failed.
     """
     if local and transport is not None:
         raise ValueError(_LOCAL_AND_TRANSPORT)
