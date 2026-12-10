@@ -492,12 +492,17 @@ def write_artifacts(
     run_doc = {
         "schema_version": "1",
         "kind": "eval_run",
+        # The SDK that wrote this file, as the hello event names it.
+        "sdk_language": "python",
+        "sdk_version": SDK_VERSION,
         "local_run_id": result.local_run_id,
         "run_id": result.run_id,
         "created_at": created_at or _now_iso(),
         "evaluation_name": result.name,
         "status": status,
         "candidate_version": candidate_version,
+        # The run's context (user metadata plus git/CI provenance), as a saved result keeps it.
+        "metadata": result.metadata,
         "run_mode": run_mode,
         "is_final": is_final,
         "sample": {"count": sample_count, "seed": sample_seed},
@@ -509,6 +514,11 @@ def write_artifacts(
         # list above: a run loaded back from this artifact is re-uploadable, and without it the
         # re-upload registers policy-less and its per-score `passed` contradicts this run's.
         "scorer_specs": result.scorer_specs,
+        # Which declared scorer emitted which metric names, exactly as the engine recorded it: a
+        # scorer that ran and emitted nothing maps to []. Null when there is none: no scorer ran,
+        # or an interrupted run saved only the cases that finished. A re-upload sends it on
+        # finish_run, as the original run did.
+        "emitted_metrics": result.emitted_metrics,
         "counts": _counts(result),
         "scores": {k: v.to_dict() for k, v in result.score_summary.items()},
         "upload": result.upload_state.to_dict(),

@@ -166,6 +166,65 @@ for word in ("alpha", "beta", "boom"):
     data.add(input=word, id=word, expected=word.upper())
 """
 
+# Scorers whose metrics are named in every way the run file must record faithfully.
+OWNERSHIP_EVAL = """
+from traceroot import Dataset, Evaluation, Score
+from traceroot.eval import scorer
+
+@scorer(version="1")
+def exact_match(input, output, expected=None):
+    return output == expected                       # emits its own name
+
+@scorer(version="1", threshold=0.5)
+def grade(input, output):
+    return Score(name="quality", value=0.9)        # a metric under another name
+
+@scorer(version="1", threshold=0.5)
+def multi(input, output):
+    return {"ok": True, "conf": 0.7}               # a metric map
+
+@scorer(version="1")
+def silent(input, output):
+    return None                                    # ran, emitted nothing
+
+@scorer(version="1", threshold=0.9)
+def strict(input, output):
+    return Score(name="lenient", value=0.5)        # named after ANOTHER declared scorer
+
+@scorer(version="1", threshold=0.1)
+def lenient(input, output):
+    return Score(name="lenient_extra", value=0.5)
+
+ds = Dataset("owners")
+for word in ("alpha", "beta"):
+    ds.add(input=word, id=word, expected=word.upper())
+
+owners = Evaluation(
+    name="owners",
+    dataset=ds,
+    task=lambda x: x.upper(),
+    scorers=[exact_match, grade, multi, silent, strict, lenient],
+    metadata={"model": "m-1", "prompt": "v3"},
+)
+"""
+
+# Every task raises, so no scorer runs on any case.
+NO_SCORER_RAN_EVAL = """
+from traceroot import Dataset, Evaluation
+from traceroot.eval import scorer
+
+def task(x):
+    raise ValueError("task down")
+
+@scorer(version="1")
+def exact_match(input, output, expected=None):
+    return output == expected
+
+ds = Dataset("none")
+ds.add(input="alpha", id="alpha", expected="ALPHA")
+none_ran = Evaluation(name="none-ran", dataset=ds, task=task, scorers=[exact_match])
+"""
+
 
 @pytest.fixture(autouse=True)
 def _isolate():
@@ -526,6 +585,73 @@ class TestAFinishedRunWhoseCloseFails:
         assert fatal["message"] == "RuntimeError: POST /evaluation-runs returned 503"
         assert "local_run_id" not in fatal
         assert not out.exists()
+
+
+def _run_capturing_result(tmp_path, monkeypatch, name, body):
+    """Run one eval file through run_suite, keeping the EvalRunResult the engine returned.
+    Returns (events, run file, result)."""
+    from traceroot.eval.evaluation import Evaluation
+
+    returned = []
+    run = Evaluation.run
+    monkeypatch.setattr(
+        Evaluation, "run", lambda self, **kw: returned.append(run(self, **kw)) or returned[-1]
+    )
+    d = _write_eval(tmp_path, name, body)
+    events = _collect([d], {"out_dir": str(tmp_path / "runs")})
+    run_doc, _ = _saved_run(events)
+    return events, run_doc, returned[0]
+
+
+class TestRunFileOwnershipAndProvenance:
+    """The run file records which scorer emitted which metric, exactly as the engine saw it, the
+    SDK that wrote it, and the run's metadata, as a saved result does."""
+
+    def test_ownership_is_recorded_as_the_engine_saw_it(self, tmp_path, monkeypatch):
+        _, run_doc, _ = _run_capturing_result(tmp_path, monkeypatch, "owners.py", OWNERSHIP_EVAL)
+        assert run_doc["emitted_metrics"] == {
+            "exact_match": ["exact_match"],
+            "grade": ["quality"],
+            "multi": ["conf", "ok"],
+            "silent": [],
+            # Recorded as produced, not corrected by name: strict emitted "lenient".
+            "strict": ["lenient"],
+            "lenient": ["lenient_extra"],
+        }
+
+    def test_a_run_in_which_no_scorer_ran_records_null(self, tmp_path, monkeypatch):
+        _, run_doc, _ = _run_capturing_result(
+            tmp_path, monkeypatch, "none_ran.py", NO_SCORER_RAN_EVAL
+        )
+        assert "emitted_metrics" in run_doc
+        assert run_doc["emitted_metrics"] is None
+        assert [s["name"] for s in run_doc["scorer_specs"]] == ["exact_match"]
+
+    def test_policy_ownership_and_metadata_equal_what_the_result_saves(self, tmp_path, monkeypatch):
+        _, run_doc, result = _run_capturing_result(
+            tmp_path, monkeypatch, "owners.py", OWNERSHIP_EVAL
+        )
+        saved_path = tmp_path / "saved.json"
+        result.save(str(saved_path))
+        saved = json.loads(saved_path.read_text())
+        assert run_doc["scorer_specs"] == saved["scorer_specs"]
+        assert run_doc["emitted_metrics"] == saved["emitted_metrics"]
+        assert run_doc["metadata"] == saved["metadata"]
+        assert run_doc["metadata"]["model"] == "m-1"
+        assert run_doc["metadata"]["prompt"] == "v3"
+
+    def test_a_run_whose_close_failed_carries_the_same_fields(self, tmp_path, monkeypatch):
+        _, closed_events, _ = _run_close_eval(tmp_path, monkeypatch, "closed", fail=False)
+        _, events, _ = _run_close_eval(tmp_path, monkeypatch, "failing", fail=True)
+        run_doc, _ = _saved_run(events)
+        closed_doc, _ = _saved_run(closed_events)
+        hello = events[0]
+        assert run_doc["upload"]["close_confirmed"] is False
+        assert run_doc["emitted_metrics"] == {"exact": ["exact"]}
+        assert run_doc["scorer_specs"] == closed_doc["scorer_specs"]
+        assert run_doc["sdk_language"] == "python"
+        assert run_doc["sdk_version"] == hello["sdk_version"]
+        assert run_doc["metadata"] == closed_doc["metadata"]
 
 
 class TestModuleInvocation:
