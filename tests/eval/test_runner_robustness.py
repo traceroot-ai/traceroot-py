@@ -226,6 +226,7 @@ class TestUnwritableRunFile:
         assert fatal["type"] == "fatal"
         assert fatal["kind"] == "harness_error"
         assert fatal["message"].startswith(("NotADirectoryError:", "FileExistsError:"))
+        assert "EvalCompletionError" not in fatal["message"]
         assert "local_run_id" not in fatal
 
 
