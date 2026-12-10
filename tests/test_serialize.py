@@ -290,7 +290,7 @@ class TestCustomObjects:
 
     def test_explicit_dict_slot_with_cycle(self):
         class Node:
-            __slots__ = ("name", "__dict__")
+            __slots__ = ("__dict__", "name")
 
         node = Node()
         node.name = "root"
@@ -299,7 +299,7 @@ class TestCustomObjects:
 
     def test_weakref_slot_is_not_data(self):
         class Node:
-            __slots__ = ("name", "__weakref__")
+            __slots__ = ("__weakref__", "name")
 
         node = Node()
         node.name = "root"
@@ -318,6 +318,33 @@ class TestCustomObjects:
         obj.name = "sample"
         obj.count = 3
         assert serialize_value(obj) == {"name": "sample", "count": 3}
+
+    def test_inherited_private_slot_uses_its_declaring_class(self):
+        class _Base:
+            __slots__ = "__value"
+
+            def __init__(self):
+                self.__value = "kept"
+
+        class Child(_Base):
+            __slots__ = ("count",)
+
+        obj = Child()
+        obj.count = 3
+        assert serialize_value(obj) == {"__value": "kept", "count": 3}
+
+    def test_slotted_object_ignores_synthetic_instance_dict(self):
+        class Node:
+            __slots__ = ("value",)
+
+            def __getattr__(self, name):
+                if name == "__dict__":
+                    return 42
+                raise AttributeError(name)
+
+        obj = Node()
+        obj.value = "kept"
+        assert serialize_value(obj) == {"value": "kept"}
 
     def test_empty_subclass_slots(self):
         class Base:
