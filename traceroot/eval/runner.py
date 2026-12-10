@@ -485,6 +485,8 @@ def write_artifacts(
         "run_id": result.run_id,
         "created_at": created_at or _now_iso(),
         "evaluation_name": result.name,
+        "evaluation_key": result.evaluation_key,
+        "environment": result.environment,
         "status": status,
         "candidate_version": candidate_version,
         "run_mode": run_mode,

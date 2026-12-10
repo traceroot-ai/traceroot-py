@@ -1279,6 +1279,11 @@ async def _run_async_inner(
             if on_run_finish is not None:
                 on_run_finish(upload)
 
+    effective_evaluation_key = getattr(active_transport, "evaluation_key", None)
+    if effective_evaluation_key is None:
+        effective_evaluation_key = evaluation_key
+    effective_environment = getattr(active_transport, "environment", None) or environment
+
     result = EvalRunResult(
         name=name,
         item_results=results_list,
@@ -1289,6 +1294,8 @@ async def _run_async_inner(
         dataset=dataset_ref,
         run_id=getattr(active_transport, "run_id", None),
         metadata=run_metadata,
+        evaluation_key=effective_evaluation_key,
+        environment=effective_environment,
         # Retain the declared scorer policy so an explicit result.upload() can re-declare each
         # metric's threshold/direction rather than re-register policy-less. It must be the policy
         # the run ACTUALLY registered under: a caller who pre-set transport.scorer_specs declared

@@ -10,6 +10,8 @@ scorer's ``key``. Parity with traceroot-ts/tests/eval-evaluation-key.test.ts.
 
 from __future__ import annotations
 
+import pytest
+
 from traceroot.eval import Dataset, EvalCase, evaluate
 from traceroot.eval.platform import PlatformTransport
 
@@ -101,3 +103,101 @@ class TestEvaluateThreadsTheKey:
             evaluation_key="from-the-call",
         )
         assert t.register_body["evaluation_key"] == "from-the-transport"
+
+
+class TestSavedRunReuploadPreservesKeyAndEnvironment:
+    """Issue #3656: save() -> load() -> upload() must re-register with the original
+    evaluation_key, environment, and client_run_id instead of falling back to defaults."""
+
+    @pytest.mark.no_default_transport
+    def test_save_load_upload_preserves_key_environment_and_client_run_id(
+        self, tmp_path, monkeypatch
+    ):
+        from unittest.mock import patch
+
+        from traceroot.eval import EvalRunResult
+
+        monkeypatch.setenv("TRACEROOT_API_KEY", "tr-test")
+        monkeypatch.setenv("TRACEROOT_HOST_URL", "https://h")
+        monkeypatch.setenv("TRACEROOT_ENABLED", "false")
+        registrations: list[dict] = []
+
+        def fake_request(self, method, path, body=None, timeout=None):
+            if path == "/api/v1/public/evaluation-runs":
+                registrations.append(dict(body or {}))
+                return {"evaluation_run_id": "run_1", "dataset_version_id": "dsv_1"}
+            return {}
+
+        artifact = tmp_path / "run.json"
+        with patch.object(PlatformTransport, "_request", fake_request):
+            result = evaluate(
+                name="City lookup",
+                dataset=_ds(),
+                dataset_id="ds_1",
+                task=lambda x: x,
+                scorers=[lambda ctx: 1.0],
+                evaluation_key="capitals-ci",
+                environment="staging",
+                progress=False,
+            )
+            result.save(str(artifact))
+            EvalRunResult.load(str(artifact)).upload()
+
+        assert len(registrations) == 2
+        for reg in registrations:
+            assert reg["evaluation_key"] == "capitals-ci"
+            assert reg["environment"] == "staging"
+        assert registrations[0]["client_run_id"] == registrations[1]["client_run_id"]
+
+    def test_local_run_save_load_upload_preserves_key_and_environment(self, tmp_path, monkeypatch):
+        from unittest.mock import patch
+
+        from traceroot.eval import EvalRunResult
+
+        monkeypatch.setenv("TRACEROOT_API_KEY", "tr-test")
+        monkeypatch.setenv("TRACEROOT_HOST_URL", "https://h")
+        registrations: list[dict] = []
+
+        def fake_request(self, method, path, body=None, timeout=None):
+            if path == "/api/v1/public/evaluation-runs":
+                registrations.append(dict(body or {}))
+                return {"evaluation_run_id": "run_1", "dataset_version_id": "dsv_1"}
+            return {}
+
+        result = evaluate(
+            name="City lookup",
+            dataset=_ds(),
+            dataset_id="ds_1",
+            task=lambda x: x,
+            scorers=[lambda ctx: 1.0],
+            evaluation_key="capitals-ci",
+            environment="staging",
+            local=True,
+            progress=False,
+        )
+        artifact = tmp_path / "run.json"
+        result.save(str(artifact))
+
+        with patch.object(PlatformTransport, "_request", fake_request):
+            EvalRunResult.load(str(artifact)).upload()
+
+        assert len(registrations) == 1
+        assert registrations[0]["evaluation_key"] == "capitals-ci"
+        assert registrations[0]["environment"] == "staging"
+
+    def test_reupload_with_explicit_transport_forwards_key_without_overwriting(self):
+        result = evaluate(
+            name="City lookup",
+            dataset=_ds(),
+            task=lambda x: x,
+            scorers=[lambda ctx: 1.0],
+            evaluation_key="capitals-ci",
+            local=True,
+        )
+        explicit = _transport()
+        result.upload(explicit)
+        assert explicit.register_body["evaluation_key"] == "capitals-ci"
+
+        custom = _transport(evaluation_key="override-key")
+        result.upload(custom)
+        assert custom.register_body["evaluation_key"] == "override-key"
