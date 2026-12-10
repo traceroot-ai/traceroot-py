@@ -185,6 +185,50 @@ class TestHookIsolation:
         assert types[-1] == "suite_completed"
 
 
+CLOSE_FAILS_EVAL = """
+from traceroot import Dataset, Evaluation
+from traceroot.eval import FakeTransport
+
+class TraceRoot(FakeTransport):
+    def create_run(self, *args, **kwargs):
+        self.run_id = "platform-run-1"
+        return super().create_run(*args, **kwargs)
+
+    def finish_run(self, run, status=None, emitted_metrics=None):
+        raise RuntimeError("POST /complete returned 503")
+
+ds = Dataset("d")
+ds.add(input=1, id="c0", expected=1)
+close_fails = Evaluation(name="close-fails", dataset=ds, task=lambda x: x, scorers=[lambda ctx: 1.0], report_to=TraceRoot())
+"""
+
+
+class TestUnwritableRunFile:
+    def test_a_run_file_that_cannot_be_written_is_the_failure_reported(self, tmp_path, monkeypatch):
+        # Every case ran, closing the run failed, and the run file can't be written either. As for
+        # any run whose file can't be written, that failure is the one reported: no run was saved.
+        d = _write_eval(tmp_path, "close_fails_eval.py", CLOSE_FAILS_EVAL)
+        blocker = tmp_path / "not-a-directory"
+        blocker.write_text("")
+        events: list[dict] = []
+        monkeypatch.setenv(
+            "TRACEROOT_EVAL_OPTIONS",
+            json.dumps({"reporting": True, "out_dir": str(blocker / "runs")}),
+        )
+        monkeypatch.setattr(
+            "traceroot.eval.runner._open_channel",
+            lambda: lambda line: events.append(json.loads(line)),
+        )
+        assert main([str(d)]) == 0
+        types = [e["type"] for e in events]
+        assert "evaluation_completed" not in types
+        fatal = events[-1]
+        assert fatal["type"] == "fatal"
+        assert fatal["kind"] == "harness_error"
+        assert fatal["message"].startswith(("NotADirectoryError:", "FileExistsError:"))
+        assert "local_run_id" not in fatal
+
+
 class TestFlushBeforeExit:
     def test_main_flushes_pending_spans_before_returning(self, tmp_path, monkeypatch):
         d = _write_eval(tmp_path, "two_eval.py", TWO_CASE_EVAL)
