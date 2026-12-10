@@ -935,7 +935,8 @@ async def _run_async_inner(
     cancelled again before TraceRoot answered its registration.
     ``on_run_result(result)`` gets the result of a run that ran every case and was cancelled only
     while it was closing. That run keeps the status its close sent, and the cancellation is raised
-    all the same.
+    all the same. It also gets the result of a run that ran every case but couldn't be finalized on
+    the platform, recorded with ``close_confirmed=False``, before ``EvalCompletionError`` is raised.
     """
     if local and transport is not None:
         raise ValueError(_LOCAL_AND_TRANSPORT)
@@ -1138,6 +1139,9 @@ async def _run_async_inner(
     # A cancellation that arrived while the run was closing as usual. A run that ran every case is
     # handed to on_run_result first, with the status its close sent.
     cancelled_while_closing: asyncio.CancelledError | None = None
+    # A run that ran every case but whose close failed. It's handed to on_run_result too, and then
+    # this is raised.
+    unfinalized: EvalCompletionError | None = None
     case_tasks = [
         asyncio.ensure_future(
             _run_case(
@@ -1242,31 +1246,34 @@ async def _run_async_inner(
                 else:
                     upload = closing.result()
         except BaseException as completion_exc:
+            # A run saved all the same is saved as one TraceRoot didn't close.
+            unclosed = UploadState(
+                failed_result_count=len(dropped_results),
+                unconfirmed_result_count=len(unconfirmed_results),
+                close_confirmed=False,
+            )
             # What already stops the run: its body's error, or a cancellation while it closed.
             stopping = body_error if body_error is not None else cancelled_while_closing
             if stopping is None:
                 # The run itself succeeded: one clear error naming the completion failure, with
                 # the transport exception carried as data (`from None`) rather than chained into
-                # a double traceback.
-                raise EvalCompletionError(
+                # a double traceback. It's raised once the finished run is handed over (below).
+                unfinalized = EvalCompletionError(
                     "the evaluation ran but the run could not be finalized on the platform: "
                     f"{_fmt_error(completion_exc)}. The run stays 'running' until a retry "
                     "completes it.",
                     completion_exc,
-                ) from None
-            stopping.add_note(
-                f"run completion also failed: {_fmt_error(completion_exc)} "
-                "(the run may stay 'running' on the platform)"
-            )
-            if cancelled_at:
-                # The cancelled run is saved all the same, as one TraceRoot didn't close.
-                upload = UploadState(
-                    failed_result_count=len(dropped_results),
-                    unconfirmed_result_count=len(unconfirmed_results),
-                    close_confirmed=False,
                 )
-                if on_run_finish is not None:
-                    on_run_finish(upload)
+                upload = unclosed
+            else:
+                stopping.add_note(
+                    f"run completion also failed: {_fmt_error(completion_exc)} "
+                    "(the run may stay 'running' on the platform)"
+                )
+                if cancelled_at:
+                    upload = unclosed
+                    if on_run_finish is not None:
+                        on_run_finish(upload)
         else:
             if (dropped_results or unconfirmed_results) and isinstance(upload, UploadState):
                 upload = dataclasses.replace(
@@ -1308,6 +1315,13 @@ async def _run_async_inner(
         if on_run_result is not None:
             on_run_result(result)
         raise cancelled_while_closing
+
+    if unfinalized is not None:
+        # Every case ran but TraceRoot didn't close the run. The caller gets the finished run, then
+        # the error.
+        if on_run_result is not None:
+            on_run_result(result)
+        raise unfinalized from None
 
     # When the bar was shown (interactive), print the run's summary too — so calling evaluate() on
     # a terminal SHOWS its result (metric means + counts) without the caller writing
