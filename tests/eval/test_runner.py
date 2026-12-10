@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import traceroot
+from traceroot.eval.results import EvalRunResult
 from traceroot.eval.runner import Emitter, discover, run_suite
 
 # ---------------------------------------------------------------------------
@@ -31,7 +32,8 @@ ds.add(input={"m": "hello"}, id="b", expected={"r": "general"})
 # Cloud-only: a run reports through a transport. In this test the eval file configures a
 # non-network FakeTransport (a real eval would report to the platform with credentials).
 billing_eval = Evaluation(
-    name="billing-routing", dataset=ds, task=route, scorers=[acc], report_to=FakeTransport()
+    name="billing-routing", dataset=ds, task=route, scorers=[acc], report_to=FakeTransport(),
+    evaluation_key="billing-ci", environment="staging",
 )
 """
 
@@ -95,7 +97,10 @@ ds.add(input=1, id="c0", expected=1)
 ds.add(input=2, id="c1", expected=2)
 ds.add(input=3, id="c2", expected=3)
 
-cancel_eval = Evaluation(name="cancel", dataset=ds, task=task, scorers=[acc])
+cancel_eval = Evaluation(
+    name="cancel", dataset=ds, task=task, scorers=[acc],
+    evaluation_key="cancel-ci", environment="staging",
+)
 """
 
 
@@ -232,6 +237,13 @@ class TestArtifacts:
 
         run_doc = json.loads(Path(run_path).read_text())
         assert next(iter(run_doc)) == "schema_version"
+        assert (run_doc["evaluation_key"], run_doc["environment"]) == ("billing-ci", "staging")
+        loaded = EvalRunResult.load(run_path)
+        assert (loaded.evaluation_key, loaded.environment, loaded.local_run_id) == (
+            "billing-ci",
+            "staging",
+            done["local_run_id"],
+        )
         assert run_doc["counts"]["cases"] == 2
         # run.json holds per-case METADATA, not full input payloads
         assert "input" not in run_doc["cases"][0]
@@ -298,6 +310,7 @@ class TestInterrupt:
         run_doc = json.loads(Path(done["artifact"]["run"]).read_text())
         assert run_doc["is_final"] is False
         assert run_doc["status"] == "incomplete"
+        assert (run_doc["evaluation_key"], run_doc["environment"]) == ("cancel-ci", "staging")
         assert run_doc["counts"]["cases"] == 1
         case_lines = Path(done["artifact"]["cases"]).read_text().splitlines()
         assert len(case_lines) == 1
@@ -328,7 +341,7 @@ class TestModuleInvocation:
         event_file = tmp_path / "events.ndjson"
         env = {k: v for k, v in os.environ.items() if not k.startswith("TRACEROOT_")}
         env["TRACEROOT_EVAL_EVENT_FILE"] = str(event_file)
-        env["TRACEROOT_EVAL_OPTIONS"] = json.dumps({"no_artifact": True})
+        env["TRACEROOT_EVAL_OPTIONS"] = json.dumps({"out_dir": str(tmp_path / "runs")})
         proc = subprocess.run(
             [sys.executable, "-m", "traceroot.eval.runner", str(d)],
             env=env,
@@ -341,3 +354,6 @@ class TestModuleInvocation:
         assert types[0] == "hello"
         assert types[-1] == "suite_completed"
         assert "case_completed" in types
+        done = next(e for e in events if e["type"] == "evaluation_completed")
+        loaded = EvalRunResult.load(done["artifact"]["run"])
+        assert (loaded.evaluation_key, loaded.environment) == ("billing-ci", "staging")
