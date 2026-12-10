@@ -45,3 +45,16 @@ def test_env_timeout_keeps_fractional_seconds(monkeypatch):
         assert exporter_cls.call_args.kwargs["timeout"] == 0.5
     finally:
         processor.shutdown()
+
+
+@pytest.mark.parametrize("timeout", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_explicit_timeout_is_rejected(timeout):
+    with pytest.raises(ValueError, match="timeout must be a finite"):
+        _build_processor(timeout=timeout)
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_non_finite_env_timeout_is_rejected(monkeypatch, value):
+    monkeypatch.setenv("TRACEROOT_TIMEOUT", value)
+    with pytest.raises(ValueError, match="timeout must be a finite"):
+        _build_processor()

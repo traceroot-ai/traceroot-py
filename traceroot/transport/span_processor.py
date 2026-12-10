@@ -5,6 +5,7 @@ OpenTelemetry's BatchSpanProcessor with traceroot-specific configuration.
 """
 
 import logging
+import math
 import os
 import threading
 from collections import OrderedDict
@@ -272,8 +273,8 @@ class TracerootSpanProcessor(BatchSpanProcessor):
             flush_interval: Seconds between automatic flushes. Falls back to
                 TRACEROOT_FLUSH_INTERVAL env var, then DEFAULT_FLUSH_INTERVAL.
             timeout: HTTP request timeout in seconds. Fractional values are
-                supported. Falls back to TRACEROOT_TIMEOUT env var, then
-                DEFAULT_TIMEOUT.
+                supported; must be finite. Falls back to TRACEROOT_TIMEOUT env
+                var, then DEFAULT_TIMEOUT.
             git_repo: Repository in "owner/repo" format. When provided, stamped
                 as ``traceroot.git.repo`` on every recording span.
             git_ref: Git reference (commit SHA, tag, branch). When provided,
@@ -303,6 +304,9 @@ class TracerootSpanProcessor(BatchSpanProcessor):
         if timeout is None:
             env_timeout = os.environ.get(TRACEROOT_TIMEOUT)
             timeout = float(env_timeout) if env_timeout else DEFAULT_TIMEOUT
+
+        if not math.isfinite(timeout):
+            raise ValueError(f"timeout must be a finite number of seconds, got {timeout!r}")
 
         # Build endpoint URL
         endpoint = f"{host_url.rstrip('/')}/api/v1/public/traces"
