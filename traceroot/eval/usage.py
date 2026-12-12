@@ -1,9 +1,9 @@
 """LLM usage per evaluation case, read from the LLM spans the SDK's own instrumentation creates.
 
 The engine opens a scope around the task call and around each scorer call. ``UsageCollector`` (a
-span processor) reads that scope when a span starts and, when an LLM span ends, adds its token
-counts and cost to the case's ``task`` or ``scorers`` bucket. Usage is never inferred from what a
-task returns.
+span processor) hands every span started in that scope to the case, which sums its LLM calls into
+its ``task`` and ``scorers`` buckets once it completes. Usage is never inferred from what a task
+returns.
 
 Capture is opt-in per process: the evaluation runner arms it around a suite (``armed()``). An
 armed client adds the collector to its provider, and a client that does not export (a local run)
@@ -19,7 +19,7 @@ import contextvars
 import math
 import threading
 import weakref
-from collections import OrderedDict
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
@@ -202,43 +202,98 @@ def sum_usage(case_usages: Iterable[Mapping[str, Any] | None]) -> dict[str, Any]
 # =============================================================================
 # Per-case scope
 # =============================================================================
+def _counted(call: Mapping[str, Any], wrapper: Mapping[str, Any] | None) -> dict[str, Any]:
+    """What a counted call adds, given ``wrapper``, the reading of the LLM span that wraps it alone
+    (if any). What the call reported itself stands. It takes the wrapper's tokens, all together,
+    when it reported no usage and the wrapper did, and the wrapper's price when it has none."""
+    lent = wrapper is not None and not _has_usage(call) and _has_usage(wrapper)
+    cost = _price(call)
+    if cost is None and wrapper is not None:
+        cost = _price(wrapper)
+    return {**(wrapper if lent else call), "cost": cost}
+
+
 class CaseUsage:
-    """Accumulates one case's LLM calls, split by role. ``take()`` returns the usage and closes
-    the case, so a call that ends after its case completed is not counted, and a wrapper that ends
-    after it completes no call."""
+    """Records the spans one case starts, from its creation until ``take()``, which closes the case
+    and sums its leaf LLM calls, split by role.
+
+    Only leaf LLM spans count: an LLM span with an LLM descendant wraps the provider call, whichever
+    of the two ends first. AGENT, CHAIN and TOOL spans never count, whatever token totals they
+    carry. A counted call keeps the usage it reported. One that reported no tokens, or no price,
+    takes them from its sole wrapper: its nearest LLM ancestor in the same role, provided that
+    ancestor wraps no other counted call. A wrapper around several calls has a total for all of
+    them, so it lends nothing. TraceRoot derives a run's usage from the same spans by this rule, and
+    the TypeScript SDK counts the same way.
+
+    A span still running when the case is taken is not counted, as a call or as a wrapper.
+    """
 
     def __init__(self, case_id: str, *, local: bool = False) -> None:
         self.case_id = case_id
         self.local = local
         self._lock = threading.Lock()
-        self._calls: dict[str, list[dict[str, Any]]] = {"task": [], "scorers": []}
         self._closed = False
+        # Every span started in this case, with its role and, when its parent started in the same
+        # role, that parent: the ancestry the rules above walk, through non-LLM spans too.
+        self._roles: dict[int, str] = {}
+        self._parents: dict[int, int | None] = {}
+        self._open: set[int] = set()
+        # What each ended LLM span reported.
+        self._calls: dict[int, dict[str, Any]] = {}
 
-    def add(self, role: str, call: dict[str, Any]) -> None:
-        with self._lock:
-            if not self._closed:
-                self._calls[_BUCKET_OF_ROLE[role]].append(call)
-
-    def borrow(self, call: dict[str, Any], wrapper: Mapping[str, Any]) -> None:
-        """Complete ``call``, one added to this case, from ``wrapper``, its sole LLM wrapper's
-        reading: the tokens, all together, when the call reported no usage and the wrapper did,
-        and the cost when the call has no price. What the call reported itself stands."""
+    def started(self, span_id: int, parent_id: int | None, role: str) -> bool:
+        """Record a span started under ``role``. False once the case has been taken."""
         with self._lock:
             if self._closed:
-                return
-            if not _has_usage(call) and _has_usage(wrapper):
-                for field in _TOKEN_FIELDS:
-                    call[field] = wrapper[field]
-            if call["cost"] is None:
-                call["cost"] = _price(wrapper)
+                return False
+            same_role = parent_id is not None and self._roles.get(parent_id) == role
+            self._parents[span_id] = parent_id if same_role else None
+            self._roles[span_id] = role
+            self._open.add(span_id)
+            return True
+
+    def ended(self, span_id: int, attrs: Mapping[str, Any]) -> None:
+        with self._lock:
+            self._open.discard(span_id)
+            if not self._closed and _is_llm_span(attrs):
+                self._calls[span_id] = read_call(attrs)
 
     def take(self) -> dict[str, Any]:
         with self._lock:
             self._closed = True
-            return {
-                "task": bucket_of(self._calls["task"]),
-                "scorers": bucket_of(self._calls["scorers"]),
-            }
+            still_open, self._open = self._open, set()
+        collector().forget(still_open)
+        # Nothing is recorded any more, so the rest needs no lock.
+        wrappers = {p for i in self._calls for p in self._ancestors(i) if p in self._calls}
+        leaves = [i for i in self._calls if i not in wrappers]
+        # The counted calls beneath each span, so a call only takes figures from an ancestor whose
+        # figures are that call's alone.
+        calls_under = Counter(p for i in leaves for p in self._ancestors(i))
+        calls: dict[str, list[dict[str, Any]]] = {"task": [], "scorers": []}
+        for i in leaves:
+            call = _counted(self._calls[i], self._sole_wrapper(i, calls_under))
+            calls[_BUCKET_OF_ROLE[self._roles[i]]].append(call)
+        return {bucket: bucket_of(counted) for bucket, counted in calls.items()}
+
+    def _ancestors(self, span_id: int) -> list[int]:
+        """The span's ancestors within its role, nearest first."""
+        found: list[int] = []
+        parent = self._parents[span_id]
+        while parent is not None and parent not in found:
+            found.append(parent)
+            parent = self._parents[parent]
+        return found
+
+    def _sole_wrapper(self, span_id: int, calls_under: Mapping[int, int]) -> dict[str, Any] | None:
+        """What the counted call's nearest LLM ancestor reported when it wraps this call alone, else
+        None. The walk stops at the first ancestor above another counted call too, and the nearest
+        LLM ancestor decides: nothing above it is this call's alone."""
+        for ancestor in self._ancestors(span_id):
+            if calls_under[ancestor] != 1:
+                return None
+            if ancestor in self._calls:
+                return self._calls[ancestor]
+        return None
 
 
 _SCOPE: contextvars.ContextVar[tuple[CaseUsage, str] | None] = contextvars.ContextVar(
@@ -280,93 +335,37 @@ def _is_llm_span(attrs: Mapping[str, Any]) -> bool:
     )
 
 
-class _OpenSpan:
-    __slots__ = ("calls", "case", "has_llm_descendant", "parent_id", "role", "waiting")
-
-    def __init__(self, case: CaseUsage, role: str, parent_id: int | None) -> None:
-        self.case = case
-        self.role = role
-        self.parent_id = parent_id
-        self.has_llm_descendant = False
-        # The counted calls that ended beneath this span, and those of them, in its case and role,
-        # still waiting for their nearest LLM ancestor to complete what they didn't report.
-        self.calls = 0
-        self.waiting: list[dict[str, Any]] = []
-
-
 class UsageCollector(SpanProcessor):
-    """Counts the leaf LLM spans started inside a usage scope.
-
-    Every span started in a scope is remembered with its parent until it ends, so an LLM span that
-    ends can mark its open ancestors as having an LLM descendant. A marked LLM span is a wrapper
-    around the provider call and is not counted again. AGENT, CHAIN and TOOL spans are never
-    counted, whatever token totals they carry. Exports nothing.
-
-    A counted call keeps the usage it reported. One that reported no tokens, or no price, takes
-    them from its sole wrapper: its nearest LLM ancestor in the same case and role, provided that
-    ancestor wraps no other counted call. A wrapper around several calls has a total for all of
-    them, so it lends nothing. TraceRoot derives a run's usage from the same spans by this rule.
-    """
-
-    # Spans that start in a scope but never end are forgotten oldest first past this many.
-    _MAX_OPEN = 65536
+    """Hands every span started inside a usage scope to that scope's case, which decides what counts
+    (see ``CaseUsage``). Exports nothing."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._open: OrderedDict[int, _OpenSpan] = OrderedDict()
+        self._cases: dict[int, CaseUsage] = {}
 
     def on_start(self, span: Any, parent_context: Any = None) -> None:
         current = _SCOPE.get()
         if current is None:
             return
+        case, role = current
+        span_id = span.context.span_id
         parent = getattr(span, "parent", None)
         parent_id = parent.span_id if parent is not None and parent.is_valid else None
-        entry = _OpenSpan(current[0], current[1], parent_id)
-        with self._lock:
-            if len(self._open) >= self._MAX_OPEN:
-                self._open.popitem(last=False)
-            self._open[span.context.span_id] = entry
+        if case.started(span_id, parent_id, role):
+            with self._lock:
+                self._cases[span_id] = case
 
     def on_end(self, span: Any) -> None:
-        call: dict[str, Any] | None = None
-        lent: tuple[dict[str, Any], dict[str, Any]] | None = None
         with self._lock:
-            entry = self._open.pop(span.context.span_id, None)
-            if entry is None:
-                return
-            attrs = span.attributes or {}
-            # Where the calls waiting on this span go next: its parent, in the same case and role.
-            heir = self._open.get(entry.parent_id) if entry.parent_id is not None else None
-            if heir is not None and (heir.case is not entry.case or heir.role != entry.role):
-                heir = None
-            if not _is_llm_span(attrs):
-                if heir is not None:
-                    heir.waiting.extend(entry.waiting)
-                return
-            counted = not entry.has_llm_descendant
-            ancestor_id = entry.parent_id
-            while ancestor_id is not None:
-                ancestor = self._open.get(ancestor_id)
-                if ancestor is None:
-                    break
-                ancestor.has_llm_descendant = True
-                if counted:
-                    ancestor.calls += 1
-                ancestor_id = ancestor.parent_id
-            if counted:
-                call = read_call(attrs)
-                call["cost"] = _price(call)
-                if heir is not None and (not _has_usage(call) or call["cost"] is None):
-                    heir.waiting.append(call)
-            elif entry.waiting and entry.calls == 1:
-                # The nearest LLM ancestor of the call waiting on it, around no other counted call:
-                # that call's sole wrapper. One around several calls lends nothing, and nothing
-                # above it is the call's alone.
-                lent = (entry.waiting[0], read_call(attrs))
-        if call is not None:
-            entry.case.add(entry.role, call)
-        if lent is not None:
-            entry.case.borrow(*lent)
+            case = self._cases.pop(span.context.span_id, None)
+        if case is not None:
+            case.ended(span.context.span_id, span.attributes or {})
+
+    def forget(self, span_ids: Iterable[int]) -> None:
+        """Drop the spans a taken case no longer waits for."""
+        with self._lock:
+            for span_id in span_ids:
+                self._cases.pop(span_id, None)
 
     def shutdown(self) -> None:
         return None
