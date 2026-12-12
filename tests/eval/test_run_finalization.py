@@ -15,6 +15,7 @@ import pytest
 
 from traceroot.eval import Dataset, EvalCase
 from traceroot.eval.engine import _run
+from traceroot.eval.results import UploadState
 from traceroot.eval.transport import EvalCompletionError, FakeTransport
 
 
@@ -47,6 +48,22 @@ class _DroppingResults(FakeTransport):
         raise RuntimeError("HTTP 400: unknown field 'passed'")
 
 
+class _Registered(FakeTransport):
+    """TraceRoot registers the run as ``platform-run-1``, as PlatformTransport records it."""
+
+    def create_run(self, *args, **kwargs):
+        self.run_id = "platform-run-1"
+        return super().create_run(*args, **kwargs)
+
+
+class _RegisteredBrokenFinish(_Registered, _BrokenFinish):
+    """Registered, every result saved, and then /complete rejects closing the run."""
+
+
+class _RegisteredDroppingBrokenFinish(_Registered, _DroppingResults, _BrokenFinish):
+    """Registered, every result POST dropped, and then /complete rejects closing the run."""
+
+
 class TestCompletionNeverMasksTheRealError:
     def test_run_failure_survives_a_failing_completion(self):
         # Body raises AND finish_run raises. The user must still see the real cause -- the
@@ -54,20 +71,24 @@ class TestCompletionNeverMasksTheRealError:
         def boom(item, duration_ms):
             raise RuntimeError("no running event loop")
 
+        handed = []
         with pytest.raises(RuntimeError) as excinfo:
             _run(
                 name="r",
                 data=_ds(1),
                 task=echo,
                 scorers=[ok],
-                transport=_BrokenFinish(),
+                transport=_RegisteredBrokenFinish(),
                 on_case_complete=boom,
+                on_run_result=handed.append,
             )
         assert "no running event loop" in str(excinfo.value)
         assert not isinstance(excinfo.value, EvalCompletionError)
         # The completion failure is not lost either -- it rides along as secondary context.
         notes = " ".join(getattr(excinfo.value, "__notes__", []))
         assert "/complete rejected the payload" in notes
+        # A run that failed before closing isn't a finished run, so none is handed over.
+        assert handed == []
 
     def test_completion_failure_alone_is_one_clear_error(self):
         with pytest.raises(EvalCompletionError) as excinfo:
@@ -79,6 +100,65 @@ class TestCompletionNeverMasksTheRealError:
         assert err.__suppress_context__ is True
         assert err.__cause__ is None
         assert isinstance(err.completion_error, RuntimeError)
+
+
+class TestARunWhoseCloseFailsIsHandedOver:
+    """Every case ran and only closing the run on TraceRoot failed. The finished run is handed to
+    ``on_run_result`` (the runner saves it from there) before the same EvalCompletionError is
+    raised, as a run cancelled while closing is."""
+
+    def test_the_finished_run_is_handed_over_before_the_error(self):
+        handed = []
+        with pytest.raises(EvalCompletionError) as excinfo:
+            _run(
+                name="r",
+                data=_ds(3),
+                task=echo,
+                scorers=[ok],
+                transport=_RegisteredBrokenFinish(),
+                on_run_result=handed.append,
+            )
+        assert str(excinfo.value) == (
+            "the evaluation ran but the run could not be finalized on the platform: "
+            "RuntimeError: HTTP 400: /complete rejected the payload. The run stays 'running' "
+            "until a retry completes it."
+        )
+        assert len(handed) == 1
+        retained = handed[0]
+        # Saved as a run TraceRoot didn't close: no link, nothing dropped, the close unconfirmed.
+        assert retained.upload_state == UploadState(
+            status="uploaded",
+            dashboard_url=None,
+            failed_result_count=0,
+            unconfirmed_result_count=0,
+            close_confirmed=False,
+        )
+        assert retained.run_id == "platform-run-1"
+        assert [it.case_id for it in retained.item_results] == ["c0", "c1", "c2"]
+        assert [[s.value for s in it.scores] for it in retained.item_results] == [[1.0]] * 3
+
+        # Everything but the close is what the same run records when TraceRoot closes it.
+        closed = _run(name="r", data=_ds(3), task=echo, scorers=[ok], transport=_Registered())
+        assert retained.dataset == closed.dataset
+        assert retained.score_summary == closed.score_summary
+        assert retained.scorer_specs == closed.scorer_specs
+        assert retained.emitted_metrics == closed.emitted_metrics
+        assert retained.metadata == closed.metadata
+        assert retained.local_run_id != closed.local_run_id
+
+    def test_the_handed_over_run_counts_the_results_traceroot_dropped(self):
+        handed = []
+        with pytest.raises(EvalCompletionError):
+            _run(
+                name="r",
+                data=_ds(2),
+                task=echo,
+                scorers=[ok],
+                transport=_RegisteredDroppingBrokenFinish(),
+                on_run_result=handed.append,
+            )
+        assert handed[0].upload_state.failed_result_count == 2
+        assert handed[0].upload_state.close_confirmed is False
 
 
 class TestDroppedResultsAreCounted:

@@ -141,3 +141,4 @@ class TestFatalExitZero:
         events = [json.loads(x) for x in event_file.read_text().splitlines()]
         fatal = next(e for e in events if e["type"] == "fatal")
         assert fatal["kind"] == "import_error"
+        assert "local_run_id" not in fatal  # no run was saved

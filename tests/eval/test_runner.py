@@ -99,6 +99,74 @@ cancel_eval = Evaluation(name="cancel", dataset=ds, task=task, scorers=[acc])
 """
 
 
+# TraceRoot registers the run as platform-run-1. With FAIL it then rejects closing the run, after
+# every case ran and every result was saved; with REJECT_REGISTRATION it never registers it.
+CLOSE_EVAL = """
+from traceroot import Dataset, Evaluation
+from traceroot.eval import FakeTransport
+
+FAIL = {fail}
+REJECT_REGISTRATION = {reject_registration}
+
+class TraceRoot(FakeTransport):
+    def create_run(self, *args, **kwargs):
+        if REJECT_REGISTRATION:
+            raise RuntimeError("POST /evaluation-runs returned 503")
+        self.run_id = "platform-run-1"
+        return super().create_run(*args, **kwargs)
+
+    def finish_run(self, run, status=None, emitted_metrics=None):
+        if FAIL:
+            raise RuntimeError("POST /complete returned 503")
+        return super().finish_run(run, status, emitted_metrics)
+
+def task(x):
+    if x == "boom":
+        raise ValueError("kaboom")
+    return x.upper()
+
+def exact(ctx):
+    return ctx.output == ctx.expected
+
+def picky(ctx):
+    if ctx.input == "beta":
+        raise RuntimeError("scorer down")
+    return 1.0
+
+{data}
+
+close_eval = Evaluation(
+    name="close",
+    dataset=data,
+    task=task,
+    scorers=[{scorers}],
+    select={select},
+    report_to=TraceRoot(),
+)
+"""
+
+# A Dataset of four, of which `select` runs three.
+SELECTED_DATASET = """
+data = Dataset("close")
+for word in ("alpha", "beta", "gamma", "delta"):
+    data.add(input=word, id=word, expected=word.upper())
+"""
+SELECT_THREE = 'lambda c: c.input != "delta"'
+
+INLINE_DATA = """
+data = [
+    {"input": "alpha", "id": "alpha", "expected": "ALPHA"},
+    {"input": "beta", "id": "beta", "expected": "BETA"},
+]
+"""
+
+ERRORS_DATASET = """
+data = Dataset("close")
+for word in ("alpha", "beta", "boom"):
+    data.add(input=word, id=word, expected=word.upper())
+"""
+
+
 @pytest.fixture(autouse=True)
 def _isolate():
     yield
@@ -320,6 +388,232 @@ class TestInterrupt:
         events = [json.loads(x) for x in event_file.read_text().splitlines()]
         done = next(e for e in events if e["type"] == "evaluation_completed")
         assert done["status"] == "incomplete"
+
+
+def _run_close_eval(
+    tmp_path,
+    monkeypatch,
+    label,
+    *,
+    fail,
+    data=SELECTED_DATASET,
+    select="None",
+    scorers="exact",
+    reject_registration=False,
+    options=None,
+):
+    """Run CLOSE_EVAL through the runner's entry point, as traceroot-cli does with --upload, with
+    ``options`` or reporting into the run directory. Returns (exit code, events, run directory)."""
+    evals = tmp_path / label / "evals"
+    evals.mkdir(parents=True)
+    (evals / "close_eval.py").write_text(
+        CLOSE_EVAL.format(
+            fail=fail,
+            reject_registration=reject_registration,
+            data=data,
+            select=select,
+            scorers=scorers,
+        )
+    )
+    out = tmp_path / label / "runs"
+    event_file = tmp_path / label / "events.ndjson"
+    monkeypatch.setenv("TRACEROOT_EVAL_EVENT_FILE", str(event_file))
+    if options is None:
+        options = {"reporting": True, "out_dir": str(out)}
+    monkeypatch.setenv("TRACEROOT_EVAL_OPTIONS", json.dumps(options))
+    from traceroot.eval import runner
+
+    code = runner.main([str(evals)])
+    events = [json.loads(x) for x in event_file.read_text().splitlines()]
+    return code, events, out
+
+
+def _saved_run(events):
+    """The run file and the case lines the evaluation_completed event points at."""
+    done = next(e for e in events if e["type"] == "evaluation_completed")
+    run_doc = json.loads(Path(done["artifact"]["run"]).read_text())
+    lines = Path(done["artifact"]["cases"]).read_text().splitlines()
+    return run_doc, [json.loads(x) for x in lines]
+
+
+# The message a run whose close failed is reported with.
+_CLOSE_FAILED = (
+    "EvalCompletionError: the evaluation ran but the run could not be finalized on the platform: "
+    "RuntimeError: POST /complete returned 503. The run stays 'running' until a retry completes it."
+)
+
+# What differs between any two runs of the same cases: their own ids, time and paths, and how the
+# upload went. Per case, the trace and the timing.
+_PER_RUN = {"local_run_id", "created_at", "artifact", "upload", "cases"}
+_PER_CASE = {"trace_id", "duration_ms"}
+
+
+def _run_content(run_doc):
+    return {k: v for k, v in run_doc.items() if k not in _PER_RUN}
+
+
+def _case_content(case):
+    return {k: v for k, v in case.items() if k not in _PER_CASE}
+
+
+class TestAFinishedRunWhoseCloseFails:
+    """Every case ran and every result was saved, and only closing the run on TraceRoot failed.
+    The run is saved as the finished run it is, recording that TraceRoot didn't confirm closing
+    it, and the failure is still reported."""
+
+    @pytest.mark.parametrize(
+        ("data", "select", "case_ids"),
+        [
+            (SELECTED_DATASET, SELECT_THREE, ["alpha", "beta", "gamma"]),
+            (INLINE_DATA, "None", ["alpha", "beta"]),
+        ],
+        ids=["dataset-with-select", "inline-data"],
+    )
+    def test_it_is_saved_as_the_run_it_is(self, tmp_path, monkeypatch, data, select, case_ids):
+        _, closed_events, _ = _run_close_eval(
+            tmp_path, monkeypatch, "closed", fail=False, data=data, select=select
+        )
+        _, events, out = _run_close_eval(
+            tmp_path, monkeypatch, "failing", fail=True, data=data, select=select
+        )
+
+        run_doc, cases = _saved_run(events)
+        assert (out / f"{run_doc['local_run_id']}.json").is_file()
+        assert (out / f"{run_doc['local_run_id']}.cases.jsonl").is_file()
+        assert [c["case_id"] for c in cases] == case_ids
+        assert all(c["output"] == c["expected"] for c in cases)
+        assert run_doc["status"] == "completed"
+        assert run_doc["is_final"] is True
+        assert run_doc["run_id"] == "platform-run-1"  # the id TraceRoot registered it under
+        assert run_doc["dataset"]["case_count"] == len(case_ids)
+        assert run_doc["dataset"]["revision"] != "rev_partial"
+        assert run_doc["upload"] == {
+            "status": "uploaded",
+            "dashboard_url": None,
+            "failed_result_count": 0,
+            "unconfirmed_result_count": 0,
+            "close_confirmed": False,
+        }
+
+        # Payloads, scores, counts and the dataset block are those of the run TraceRoot closed.
+        closed_doc, closed_cases = _saved_run(closed_events)
+        assert closed_doc["upload"]["close_confirmed"] is True
+        assert _run_content(run_doc) == _run_content(closed_doc)
+        assert run_doc["dataset"] == closed_doc["dataset"]
+        assert [_case_content(c) for c in run_doc["cases"]] == [
+            _case_content(c) for c in closed_doc["cases"]
+        ]
+        assert [_case_content(c) for c in cases] == [_case_content(c) for c in closed_cases]
+
+    def test_task_and_scorer_errors_keep_their_status_and_counts(self, tmp_path, monkeypatch):
+        _, events, _ = _run_close_eval(
+            tmp_path, monkeypatch, "failing", fail=True, data=ERRORS_DATASET, scorers="exact, picky"
+        )
+        run_doc, cases = _saved_run(events)
+        assert run_doc["status"] == "completed_with_errors"
+        assert run_doc["counts"]["cases"] == 3
+        assert run_doc["counts"]["task_errors"] == 1
+        assert run_doc["counts"]["scorer_errors"] == 1
+        by_id = {c["case_id"]: c for c in cases}
+        assert "kaboom" in by_id["boom"]["task_error"]
+        assert [e["scorer_name"] for e in by_id["beta"]["scorer_errors"]] == ["picky"]
+        assert run_doc["upload"]["close_confirmed"] is False
+
+    def test_a_run_traceroot_never_registered_saves_nothing(self, tmp_path, monkeypatch):
+        code, events, out = _run_close_eval(
+            tmp_path, monkeypatch, "unregistered", fail=True, reject_registration=True
+        )
+        assert code == 0  # a harness failure is reported by its fatal event
+        types = [e["type"] for e in events]
+        assert "case_started" not in types
+        assert "evaluation_completed" not in types
+        fatal = events[-1]
+        assert fatal["type"] == "fatal"
+        assert fatal["kind"] == "harness_error"
+        assert fatal["message"] == "RuntimeError: POST /evaluation-runs returned 503"
+        assert "local_run_id" not in fatal
+        assert not out.exists()
+
+    def test_the_saved_run_is_reported_then_the_failure_names_it(self, tmp_path, monkeypatch):
+        code, events, _ = _run_close_eval(
+            tmp_path, monkeypatch, "failing", fail=True, select=SELECT_THREE
+        )
+        assert code == 0  # fatal -> exit 0; the event stream is authoritative
+        types = [e["type"] for e in events]
+        assert types[:2] == ["hello", "evaluation_started"]
+        assert types.count("case_completed") == 3
+        assert types[-2:] == ["evaluation_completed", "fatal"]
+        assert "suite_completed" not in types  # a fatal still ends the suite
+
+        done, fatal = events[-2], events[-1]
+        run_doc, _ = _saved_run(events)
+        assert done["local_run_id"] == run_doc["local_run_id"]
+        assert done["run_id"] is None  # not uploaded: TraceRoot didn't confirm closing it
+        assert run_doc["run_id"] == "platform-run-1"
+        assert done["status"] == "completed"
+        assert done["counts"] == run_doc["counts"]
+        assert done["counts"]["cases"] == 3
+
+        assert fatal["kind"] == "harness_error"
+        assert fatal["message"] == _CLOSE_FAILED
+        assert fatal["local_run_id"] == run_doc["local_run_id"]
+        assert "EvalCompletionError" in fatal["traceback"]
+
+    def test_without_artifacts_the_run_is_still_reported_then_named(self, tmp_path, monkeypatch):
+        # no_artifact writes no files, as for any run: the run is reported all the same, and the
+        # failure names it.
+        monkeypatch.chdir(tmp_path)  # where the default run directory would be created
+        code, events, _ = _run_close_eval(
+            tmp_path,
+            monkeypatch,
+            "failing",
+            fail=True,
+            options={"reporting": True, "no_artifact": True},
+        )
+        assert code == 0
+        assert [e["type"] for e in events][-2:] == ["evaluation_completed", "fatal"]
+        done, fatal = events[-2], events[-1]
+        assert done["artifact"] is None
+        assert done["run_id"] is None
+        assert done["status"] == "completed"
+        assert done["local_run_id"].startswith("run_")
+        assert fatal["kind"] == "harness_error"
+        assert fatal["message"] == _CLOSE_FAILED
+        assert fatal["local_run_id"] == done["local_run_id"]
+        assert not (tmp_path / ".traceroot").exists()
+
+    def test_a_run_file_that_cannot_be_written_is_the_failure_reported(self, tmp_path, monkeypatch):
+        # Closing the run failed, and the run file can't be written either. As for any run whose
+        # file can't be written, that failure is the one reported: no run was saved. It also says
+        # the run was left unfinished on TraceRoot.
+        blocker = tmp_path / "not-a-directory"
+        blocker.write_text("")
+        code, events, _ = _run_close_eval(
+            tmp_path,
+            monkeypatch,
+            "failing",
+            fail=True,
+            options={"reporting": True, "out_dir": str(blocker / "runs")},
+        )
+        assert code == 0
+        types = [e["type"] for e in events]
+        assert "evaluation_completed" not in types
+        assert types.count("fatal") == 1
+        fatal = events[-1]
+        assert fatal["type"] == "fatal"
+        assert fatal["kind"] == "harness_error"
+        write_failed, also, close_failed = fatal["message"].partition(
+            "; the run also couldn't be finalized on TraceRoot: "
+        )
+        assert write_failed.startswith(("NotADirectoryError:", "FileExistsError:"))
+        assert also
+        assert "EvalCompletionError: " + close_failed == _CLOSE_FAILED
+        assert "local_run_id" not in fatal
+        # The traceback shows both: the write's failure, raised from the close's.
+        lines = fatal["traceback"].rstrip().splitlines()
+        assert lines[-1].startswith(("NotADirectoryError:", "FileExistsError:"))
+        assert "The above exception was the direct cause of the following exception:" in lines
+        assert any(line.endswith(_CLOSE_FAILED) for line in lines)
 
 
 class TestModuleInvocation:
