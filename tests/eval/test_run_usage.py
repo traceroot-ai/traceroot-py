@@ -325,6 +325,27 @@ class TestCollector:
             llm_calls=2, **_covered(2, input_tokens=13, output_tokens=4, total_tokens=17)
         )
 
+    @pytest.mark.parametrize("between", [False, True], ids=["direct", "under-a-chain"])
+    def test_a_wrapper_that_ends_before_its_call_is_still_one_call(self, tracer, between):
+        # A function observed as an LLM call that returns a stream unread: its span ends when it
+        # returns, the provider call's span only once the stream is read.
+        case = usage.CaseUsage("c")
+        with usage.scope(case, usage.TASK):
+            spans = [tracer.start_span("wrapper", attributes={KIND: "LLM", COST: 0.5})]
+            if between:
+                inside = trace.set_span_in_context(spans[0])
+                spans.append(tracer.start_span("chain", inside, attributes={KIND: "CHAIN"}))
+            inside = trace.set_span_in_context(spans[-1])
+            call = {KIND: "LLM", PROMPT: 70, COMPLETION: 7}
+            spans.append(tracer.start_span("provider", inside, attributes=call))
+            for span in spans:
+                span.end()
+        assert case.take()["task"] == _bucket(
+            llm_calls=1,
+            currency="USD",
+            **_covered(1, input_tokens=70, output_tokens=7, total_tokens=77, cost=0.5),
+        )
+
     @pytest.mark.parametrize(("role", "bucket"), [(usage.TASK, "task"), (usage.SCORER, "scorers")])
     @pytest.mark.parametrize("between", [False, True], ids=["direct", "under-a-chain"])
     def test_a_call_that_reported_no_usage_takes_its_sole_wrappers(
@@ -976,6 +997,10 @@ def _messages_api(path, body):
 
 
 EVAL_MODULE = """
+import os
+import signal
+import time
+
 import anthropic
 
 import traceroot
@@ -1002,6 +1027,9 @@ def task(x):
         )
     if x.get("fail"):
         raise RuntimeError("task failed after its calls")
+    if x.get("stuck"):
+        os.kill(os.getpid(), signal.SIGINT)  # Ctrl+C, while this worker thread can't be stopped
+        time.sleep(60)
     return "done"
 
 
@@ -1015,12 +1043,16 @@ ds = Dataset("usage")
 ds.add(input={{"calls": ["usage 11 7 0 0"]}}, id="a")
 ds.add(input={{"calls": ["usage 5 3 2 1", "usage 13 2 0 0"]}}, id="b")
 ds.add(input={{"calls": ["usage 17 4 0 0"], "fail": True}}, id="c")
+if {interrupted}:
+    ds.add(input={{"calls": ["usage 19 6 0 0"], "stuck": True}}, id="stuck")
 
 usage_eval = Evaluation(name="usage", dataset=ds, task=task, scorers=[judge])
 """
 
 
-def _run_runner(tmp_path, extra=""):
+def _run_runner(tmp_path, extra="", interrupted=False):
+    """Run the runner on EVAL_MODULE. ``interrupted`` adds a last case, run once the others have
+    completed, that gets a Ctrl+C after its call."""
     llm = _Server(_messages_api)
     sink = _Server(lambda path, body: (200, {}))  # traceroot, and any host but loopback
     try:
@@ -1028,10 +1060,17 @@ def _run_runner(tmp_path, extra=""):
         evals.mkdir()
         (evals / "usage_eval.py").write_text(
             EVAL_MODULE.format(
-                traceroot_url=sink.url, llm_url=llm.url, judge_model=JUDGE_MODEL, extra=extra
+                traceroot_url=sink.url,
+                llm_url=llm.url,
+                judge_model=JUDGE_MODEL,
+                extra=extra,
+                interrupted=interrupted,
             )
         )
         events_path = tmp_path / "events.ndjson"
+        options = {"out_dir": str(tmp_path / "runs")}
+        if interrupted:
+            options["max_concurrency"] = 1
         env = {
             k: v
             for k, v in os.environ.items()
@@ -1041,7 +1080,7 @@ def _run_runner(tmp_path, extra=""):
         env.update(
             {
                 "TRACEROOT_EVAL_EVENT_FILE": str(events_path),
-                "TRACEROOT_EVAL_OPTIONS": json.dumps({"out_dir": str(tmp_path / "runs")}),
+                "TRACEROOT_EVAL_OPTIONS": json.dumps(options),
                 "TRACEROOT_API_KEY": "tr-test-key",
                 "TRACEROOT_HOST_URL": sink.url,
                 # The judge's default client reads these.
@@ -1059,9 +1098,9 @@ def _run_runner(tmp_path, extra=""):
             env=env,
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=40 if interrupted else 120,
         )
-        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert proc.returncode == (130 if interrupted else 0), proc.stdout + proc.stderr
         events = [json.loads(line) for line in events_path.read_text().splitlines()]
         assert not [e for e in events if e["type"] == "fatal"], events
         done = next(e for e in events if e["type"] == "evaluation_completed")
@@ -1137,6 +1176,26 @@ class TestRunnerEndToEnd:
         # 4 task calls + 2 judge calls reached the model server; nothing reached traceroot or any
         # other host.
         assert len(out.llm_requests) == 6
+        assert out.sink_requests == []
+
+    def test_an_interrupted_local_run_saves_the_usage_of_the_cases_that_completed(self, tmp_path):
+        # The interrupted case's call reached the server, but the run is saved without that case, so
+        # no figure includes it. The runner exits although the case's thread is still blocked.
+        out = _run_runner(tmp_path, interrupted=True)
+
+        assert out.run_doc["status"] == out.done["status"] == "incomplete"
+        expected = {
+            "a": _anthropic_bucket((11, 7, 0, 0)),
+            "b": _anthropic_bucket((5, 3, 2, 1), (13, 2, 0, 0)),
+            "c": _anthropic_bucket((17, 4, 0, 0)),
+        }
+        assert {i: line["usage"]["task"] for i, line in out.lines.items()} == expected
+        assert out.run_doc["usage"] == out.done["usage"]
+        assert out.run_doc["usage"]["task"] == _anthropic_bucket(
+            (11, 7, 0, 0), (5, 3, 2, 1), (13, 2, 0, 0), (17, 4, 0, 0)
+        )
+        assert out.run_doc["usage"]["scorers"] == _anthropic_bucket(JUDGE_USAGE, JUDGE_USAGE)
+        assert len(out.llm_requests) == 7
         assert out.sink_requests == []
 
     def test_local_run_with_an_exporting_client_keeps_suppression_and_reports_null(self, tmp_path):
