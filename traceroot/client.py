@@ -165,6 +165,9 @@ class TracerootClient:
         # True when the client exports nothing but runs a provider for an evaluation's usage
         # capture (see _initialize_usage_capture).
         self._capture_only = False
+        # True when an evaluation's usage would miss calls: the app instrumented one of the
+        # requested libraries first, so its calls never reach this client's provider.
+        self._misses_llm_calls = False
 
         if self._enabled:
             self._initialize()
@@ -227,8 +230,13 @@ class TracerootClient:
 
         # Instrumentation (after TracerProvider is set up)
         if self._integrations is not None:
-            from traceroot.instrumentation.registry import initialize_integrations
+            from traceroot.instrumentation.registry import (
+                initialize_integrations,
+                instrumented_by_the_app,
+            )
 
+            if _usage_capture_armed():
+                self._misses_llm_calls = bool(instrumented_by_the_app(self._integrations))
             self._instrumented = initialize_integrations(
                 tracer_provider=self._provider,
                 integrations=self._integrations,
@@ -250,7 +258,11 @@ class TracerootClient:
         in-process and never leave it: there is no exporter, no API key and no network call.
         """
         from traceroot.eval import usage
-        from traceroot.instrumentation.registry import initialize_integrations
+        from traceroot.instrumentation.registry import (
+            initialize_integrations,
+            instrumented_by_the_app,
+        )
+        from traceroot.transport.span_processor import build_local_spans_only_on
 
         provider = TracerProvider()
         # Become the global provider only when none is installed, so @observe spans (an LLM
@@ -260,9 +272,11 @@ class TracerootClient:
             trace.set_tracer_provider(provider)
         self._provider = provider
         self._capture_only = True
+        self._misses_llm_calls = bool(instrumented_by_the_app(self._integrations or []))
         self._instrumented = initialize_integrations(
             tracer_provider=provider, integrations=self._integrations or []
         )
+        build_local_spans_only_on(provider)
         usage.attach(provider)
 
     @property

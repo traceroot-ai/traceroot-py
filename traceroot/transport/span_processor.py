@@ -20,6 +20,7 @@ from opentelemetry.context import (
     attach,
     create_key,
     detach,
+    get_current,
     get_value,
     set_value,
 )
@@ -32,6 +33,7 @@ from opentelemetry.sdk.trace import Event, ReadableSpan
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
 from opentelemetry.trace import Span, Status
+from wrapt import wrap_function_wrapper
 
 from traceroot.constants import (
     DEFAULT_FLUSH_AT,
@@ -197,13 +199,52 @@ def allow_local_capture() -> Iterator[None]:
 
     Only for an eval usage scope whose spans go to a provider that exports nothing: instrumentors
     build their spans again, and the sampler and processor below still drop any that reach a
-    traceroot exporter, because they read the marker too.
+    traceroot exporter, because they read the marker too. An app's own instrumentors stay
+    suppressed, so a local run sends nothing to the app's exporters either: the OpenInference ones
+    by :func:`build_local_spans_only_on`, and the others by OpenTelemetry's older spelling of the
+    flag, which they also honour and OpenInference doesn't.
     """
-    token = attach(set_value(_SUPPRESS_INSTRUMENTATION_KEY, False))
+    context = get_current()
+    if get_value(_LOCAL_EVAL_RUN_KEY):
+        context = set_value("suppress_instrumentation", True, context)
+    token = attach(set_value(_SUPPRESS_INSTRUMENTATION_KEY, False, context))
     try:
         yield
     finally:
         detach(token)
+
+
+# The span processor of the provider a local run counts LLM usage on. A tracer holds its provider's
+# span processor, not the provider, so that is what tells one provider's tracers from another's.
+_capture_processor: Any = None
+
+
+def build_local_spans_only_on(provider: Any) -> None:
+    """Let OpenInference build spans inside a local eval run only for ``provider``'s tracers.
+
+    OpenInference's wrappers read the suppression flag before they reach a tracer, so the flag can't
+    be lifted for one provider alone. Its tracer's ``start_span``, which every wrapper calls, is
+    where an app's provider can be told from the capture one.
+    """
+    global _capture_processor
+    if _capture_processor is None:
+        wrap_function_wrapper(
+            "openinference.instrumentation", "OITracer.start_span", _start_span_if_captured
+        )
+    _capture_processor = provider._active_span_processor
+
+
+def _start_span_if_captured(
+    wrapped: Callable[..., Any], instance: Any, args: Any, kwargs: Any
+) -> Any:
+    tracer = instance.__wrapped__
+    # A tracer taken before the global provider was set is a proxy for the real one.
+    tracer = getattr(tracer, "_tracer", tracer)
+    captured = getattr(tracer, "span_processor", None) is _capture_processor
+    if captured or not get_value(_LOCAL_EVAL_RUN_KEY):
+        return wrapped(*args, **kwargs)
+    with suppress_tracing():
+        return wrapped(*args, **kwargs)
 
 
 # Anthropic's SDK (>=1.14.0) starts a span of its own for each API call, on the global tracer

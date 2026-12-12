@@ -162,6 +162,26 @@ def _is_package_installed(package_name: str) -> bool:
         return False
 
 
+def instrumented_by_the_app(integrations: Sequence[Integration]) -> list[Integration]:
+    """The integrations whose library is already instrumented, before traceroot instruments it.
+
+    Instrumenting it again is a no-op, so its calls keep going to the provider it was first
+    instrumented with, and traceroot never sees them.
+    """
+    found: list[Integration] = []
+    for integration in integrations:
+        entry = _BUILTIN_REGISTRY[integration]
+        if integration is Integration.CLAUDE_AGENT_SDK:
+            continue  # traceroot's own wrapper, which nothing else installs
+        try:
+            instrumentor = getattr(importlib.import_module(entry.module_path), entry.class_name)()
+        except Exception:
+            continue  # not installed, which initialize_integrations reports
+        if getattr(instrumentor, "is_instrumented_by_opentelemetry", False) is True:
+            found.append(integration)
+    return found
+
+
 def initialize_integrations(
     tracer_provider: TracerProvider,
     integrations: Sequence[Integration],

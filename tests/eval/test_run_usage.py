@@ -16,7 +16,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from openinference.instrumentation import OITracer, TraceConfig
+from openinference.instrumentation.openai import OpenAIInstrumentor
 from opentelemetry import trace
+from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, get_value
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -38,6 +41,7 @@ from traceroot.transport.span_processor import (
     LocalEvalSampler,
     TracerootSpanProcessor,
     allow_local_capture,
+    build_local_spans_only_on,
     mark_local_eval_run,
 )
 
@@ -556,7 +560,9 @@ class TestLocalRunGuards:
             with mark_local_eval_run():
                 assert not is_instrumentation_enabled()
                 with usage.scope(case, usage.TASK):
-                    assert is_instrumentation_enabled()  # instrumentors build spans again
+                    # OpenInference builds spans again; an instrumentor outside it stays suppressed.
+                    assert not get_value(_SUPPRESS_INSTRUMENTATION_KEY)
+                    assert not is_instrumentation_enabled()
                     with _llm(provider.get_tracer("capture"), **{PROMPT: 3}):
                         pass
                     exporting.get_tracer("app").start_span("owned").end()
@@ -569,6 +575,32 @@ class TestLocalRunGuards:
             traceroot_proc.shutdown()
             exporting.shutdown()
             joined_host.shutdown()
+
+    def test_an_apps_own_instrumentor_exports_nothing_during_a_local_run(self, provider):
+        exported = InMemorySpanExporter()
+        private = TracerProvider()
+        private.add_span_processor(SimpleSpanProcessor(exported))
+
+        def tracer_of(p):
+            return OITracer(p.get_tracer("openinference"), config=TraceConfig())
+
+        build_local_spans_only_on(provider)
+        case = usage.CaseUsage("c", local=True)
+
+        with mark_local_eval_run(), usage.scope(case, usage.TASK):
+            with tracer_of(private).start_as_current_span("app", attributes={KIND: "LLM"}):
+                pass
+            with tracer_of(provider).start_as_current_span(
+                "captured", attributes={KIND: "LLM", PROMPT: 3}
+            ):
+                pass
+        assert exported.get_finished_spans() == ()
+        assert case.take()["task"]["input_tokens"] == 3
+
+        # Outside the local run the app's provider exports as before.
+        tracer_of(private).start_span("later").end()
+        assert [span.name for span in exported.get_finished_spans()] == ["later"]
+        private.shutdown()
 
     def test_allow_local_capture_outside_a_local_run_changes_nothing_for_exporters(self):
         exported = InMemorySpanExporter()
@@ -698,6 +730,16 @@ class TestCaptureActive:
             client._instrumented = []
             assert usage.capture_active(local=False) is False
 
+    def test_not_captured_when_the_app_instrumented_a_library_first(self, capture_provider):
+        p, client = capture_provider
+        client._misses_llm_calls = True
+        with (
+            usage.armed(),
+            patch("opentelemetry.trace.get_tracer_provider", return_value=p),
+        ):
+            assert usage.capture_active(local=False) is False
+            assert usage.capture_active(local=True) is False
+
     def test_local_needs_the_non_exporting_provider_to_be_global(self, capture_provider):
         p, client = capture_provider
         with usage.armed():
@@ -746,6 +788,41 @@ class TestClientWiring:
         assert client._instrumented == [Integration.OPENAI]
         assert client._provider._active_span_processor._span_processors == (usage.collector(),)
         set_global.assert_called_once_with(client._provider)
+
+    @pytest.mark.parametrize("enabled", [True, False], ids=["uploaded", "local"])
+    def test_a_library_the_app_instrumented_first_is_seen_before_it_is_instrumented_again(
+        self, monkeypatch, enabled
+    ):
+        instrumentor = OpenAIInstrumentor()
+        monkeypatch.setattr(instrumentor, "_is_instrumented_by_opentelemetry", False)
+
+        def instrument(tracer_provider, integrations):
+            instrumentor._is_instrumented_by_opentelemetry = True
+            return list(integrations)
+
+        monkeypatch.setattr(
+            "traceroot.instrumentation.registry.initialize_integrations", instrument
+        )
+
+        def misses_calls():
+            with (
+                patch("opentelemetry.trace.get_tracer_provider", return_value=TracerProvider()),
+                patch("traceroot.transport.span_processor.OTLPSpanExporter"),
+                usage.armed(),
+            ):
+                client = TracerootClient(
+                    api_key="k",
+                    host_url="http://offline.invalid",
+                    enabled=enabled,
+                    integrations=[Integration.OPENAI],
+                    git_repo="o/r",
+                    git_ref="x",
+                )
+            client.shutdown()
+            return client._misses_llm_calls
+
+        assert misses_calls() is False
+        assert misses_calls() is True  # the library is instrumented already now
 
     def test_disabled_client_is_unchanged_without_arming(self):
         client = TracerootClient(

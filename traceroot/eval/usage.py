@@ -426,7 +426,8 @@ def armed() -> Iterator[None]:
 
 def capture_active(local: bool) -> bool:
     """Whether a run can see its LLM calls: capture is armed, the client instrumented at least one
-    integration, and the collector is on that client's provider.
+    integration, the app didn't instrument one of them first, which would keep its calls out of
+    sight, and the collector is on that client's provider.
 
     A local run suppresses tracing, which stops the integrations from building spans. The
     suppression is lifted inside a usage scope only when the client exports nothing (it built a
@@ -439,6 +440,8 @@ def capture_active(local: bool) -> bool:
 
     client = getattr(traceroot, "_client", None)
     if client is None or not getattr(client, "_instrumented", None):
+        return False
+    if getattr(client, "_misses_llm_calls", False) is True:
         return False
     provider = getattr(client, "_provider", None)
     if provider is None or provider not in _attached:
