@@ -215,15 +215,21 @@ def _counted(call: Mapping[str, Any], wrapper: Mapping[str, Any] | None) -> dict
 
 class CaseUsage:
     """Records the spans one case starts, from its creation until ``take()``, which closes the case
-    and sums its leaf LLM calls, split by role.
+    and sums its LLM calls, split by role.
 
-    Only leaf LLM spans count: an LLM span with an LLM descendant wraps the provider call, whichever
-    of the two ends first. AGENT, CHAIN and TOOL spans never count, whatever token totals they
-    carry. A counted call keeps the usage it reported. One that reported no tokens, or no price,
-    takes them from its sole wrapper: its nearest LLM ancestor in the same role, provided that
-    ancestor wraps no other counted call. A wrapper around several calls has a total for all of
-    them, so it lends nothing. TraceRoot derives a run's usage from the same spans by this rule, and
-    the TypeScript SDK counts the same way.
+    Each model call counts once. A model-call span (LLM) wraps a call only when that call is reached
+    without passing a TOOL or AGENT span. A span that wraps a call is not a call of its own: two
+    instrumentors on one call count once, and a step around several calls counts as those calls. A
+    call beneath a tool or an agent is another call, made while the span above it stayed open
+    (Google ADK runs its tools and sub-agents that way), so that span is a call of its own if it
+    reported usage or a price, and isn't counted if it reported neither. AGENT, CHAIN and TOOL spans
+    never count, whatever token totals they carry.
+
+    A counted call keeps the usage it reported. One that reported no tokens, or no price, takes them
+    from its sole wrapper: its nearest LLM ancestor in the same role, provided that ancestor wraps
+    this call and no other. A wrapper around several calls has a total for all of them, so it lends
+    nothing. TraceRoot derives a run's usage from the same spans by this rule, and the TypeScript
+    SDK counts the same way.
 
     A span still running when the case is taken is not counted, as a call or as a wrapper.
     """
@@ -238,8 +244,9 @@ class CaseUsage:
         self._roles: dict[int, str] = {}
         self._parents: dict[int, int | None] = {}
         self._open: set[int] = set()
-        # What each ended LLM span reported.
+        # What each ended LLM span reported, and the ended tool and agent spans.
         self._calls: dict[int, dict[str, Any]] = {}
+        self._nested_work: set[int] = set()
 
     def started(self, span_id: int, parent_id: int | None, role: str) -> bool:
         """Record a span started under ``role``. False once the case has been taken."""
@@ -255,8 +262,12 @@ class CaseUsage:
     def ended(self, span_id: int, attrs: Mapping[str, Any]) -> None:
         with self._lock:
             self._open.discard(span_id)
-            if not self._closed and _is_llm_span(attrs):
+            if self._closed:
+                return
+            if _is_llm_span(attrs):
                 self._calls[span_id] = read_call(attrs)
+            elif _is_tool_or_agent_span(attrs):
+                self._nested_work.add(span_id)
 
     def take(self) -> dict[str, Any]:
         with self._lock:
@@ -264,35 +275,47 @@ class CaseUsage:
             still_open, self._open = self._open, set()
         collector().forget(still_open)
         # Nothing is recorded any more, so the rest needs no lock.
-        wrappers = {p for i in self._calls for p in self._ancestors(i) if p in self._calls}
-        leaves = [i for i in self._calls if i not in wrappers]
-        # The counted calls beneath each span, so a call only takes figures from an ancestor whose
-        # figures are that call's alone.
-        calls_under = Counter(p for i in leaves for p in self._ancestors(i))
+        # A span is recorded after its parent, so this order takes it before its parent.
+        # ``calls_under`` is how many calls each span wraps, so a call only takes figures from an
+        # ancestor whose figures are that call's alone. ``above_a_call`` also has the spans whose
+        # calls are all beneath a tool or an agent.
+        counted: set[int] = set()
+        calls_under: Counter[int] = Counter()
+        above_a_call: set[int] = set()
+        for i in reversed(self._parents):
+            call, parent = self._calls.get(i), self._parents[i]
+            if (
+                call is not None
+                and not calls_under[i]
+                and (i not in above_a_call or _has_usage(call) or _price(call) is not None)
+            ):
+                counted.add(i)
+            if parent is None:
+                continue
+            if i in counted:
+                calls_under[parent] += 1
+            elif i not in self._nested_work:
+                calls_under[parent] += calls_under[i]
+            if i in counted or i in above_a_call:
+                above_a_call.add(parent)
         calls: dict[str, list[dict[str, Any]]] = {"task": [], "scorers": []}
-        for i in leaves:
-            call = _counted(self._calls[i], self._sole_wrapper(i, calls_under))
-            calls[_BUCKET_OF_ROLE[self._roles[i]]].append(call)
-        return {bucket: bucket_of(counted) for bucket, counted in calls.items()}
-
-    def _ancestors(self, span_id: int) -> list[int]:
-        """The span's ancestors within its role, nearest first."""
-        found: list[int] = []
-        parent = self._parents[span_id]
-        while parent is not None and parent not in found:
-            found.append(parent)
-            parent = self._parents[parent]
-        return found
+        for i, call in self._calls.items():
+            if i in counted:
+                usage = _counted(call, self._sole_wrapper(i, calls_under))
+                calls[_BUCKET_OF_ROLE[self._roles[i]]].append(usage)
+        return {bucket: bucket_of(of_role) for bucket, of_role in calls.items()}
 
     def _sole_wrapper(self, span_id: int, calls_under: Mapping[int, int]) -> dict[str, Any] | None:
         """What the counted call's nearest LLM ancestor reported when it wraps this call alone, else
-        None. The walk stops at the first ancestor above another counted call too, and the nearest
-        LLM ancestor decides: nothing above it is this call's alone."""
-        for ancestor in self._ancestors(span_id):
-            if calls_under[ancestor] != 1:
-                return None
+        None. The walk stops at the first ancestor above another counted call too, and at a tool or
+        an agent. The nearest LLM ancestor decides: nothing above it is this call's alone."""
+        ancestor = self._parents[span_id]
+        while ancestor is not None and calls_under[ancestor] == 1:
             if ancestor in self._calls:
                 return self._calls[ancestor]
+            if ancestor in self._nested_work:
+                return None
+            ancestor = self._parents[ancestor]
         return None
 
 
@@ -333,6 +356,14 @@ def _is_llm_span(attrs: Mapping[str, Any]) -> bool:
     return (
         attrs.get("openinference.span.kind") == "LLM" or attrs.get("traceroot.span.type") == "llm"
     )
+
+
+def _is_tool_or_agent_span(attrs: Mapping[str, Any]) -> bool:
+    """Read from the attributes, and in the order, that TraceRoot reads a span's kind from."""
+    kind = attrs.get("traceroot.span.type") or attrs.get("openinference.span.kind")
+    if kind:
+        return str(kind).upper() in ("TOOL", "AGENT")
+    return attrs.get("gen_ai.operation.name") in ("execute_tool", "invoke_agent")
 
 
 class UsageCollector(SpanProcessor):
@@ -414,7 +445,9 @@ def armed() -> Iterator[None]:
     _armed_depth += 1
     try:
         import traceroot
+        from traceroot.instrumentation.registry import record_providers
 
+        record_providers()
         client = getattr(traceroot, "_client", None)
         provider = getattr(client, "_provider", None)
         if provider is not None:
@@ -426,8 +459,8 @@ def armed() -> Iterator[None]:
 
 def capture_active(local: bool) -> bool:
     """Whether a run can see its LLM calls: capture is armed, the client instrumented at least one
-    integration, the app didn't instrument one of them first, which would keep its calls out of
-    sight, and the collector is on that client's provider.
+    integration, the collector is on that client's provider, and the spans of every library it was
+    asked to instrument reach a provider the collector is on.
 
     A local run suppresses tracing, which stops the integrations from building spans. The
     suppression is lifted inside a usage scope only when the client exports nothing (it built a
@@ -437,14 +470,15 @@ def capture_active(local: bool) -> bool:
     if not is_armed():
         return False
     import traceroot
+    from traceroot.instrumentation.registry import spans_reach
 
     client = getattr(traceroot, "_client", None)
     if client is None or not getattr(client, "_instrumented", None):
         return False
-    if getattr(client, "_misses_llm_calls", False) is True:
-        return False
     provider = getattr(client, "_provider", None)
     if provider is None or provider not in _attached:
+        return False
+    if not all(spans_reach(integration, _attached) for integration in client._instrumented):
         return False
     if local:
         return bool(getattr(client, "_capture_only", False)) and (

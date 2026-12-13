@@ -1,4 +1,4 @@
-"""LLM usage per case and per run: bucket math, leaf-only span counting, task/scorer attribution,
+"""LLM usage per case and per run: bucket math, which spans count, task/scorer attribution,
 artifacts and events, client wiring, and the runner end to end (local and capture-off)."""
 
 import asyncio
@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,7 +37,7 @@ from traceroot.eval.runner import (
     _run_one,
     write_artifacts,
 )
-from traceroot.instrumentation import Integration
+from traceroot.instrumentation import Integration, registry
 from traceroot.transport.span_processor import (
     LocalEvalSampler,
     TracerootSpanProcessor,
@@ -313,7 +314,7 @@ class TestBuckets:
 # The collector: which spans count, and to whom
 # =============================================================================
 class TestCollector:
-    def test_only_the_leaf_llm_span_counts(self, tracer):
+    def test_two_spans_for_one_call_count_once(self, tracer):
         case = usage.CaseUsage("c")
         with usage.scope(case, usage.TASK):
             # An LLM wrapper whose provider call sits under a CHAIN span: one call, not two.
@@ -376,6 +377,90 @@ class TestCollector:
                 **_covered(1, input_tokens=11, output_tokens=7, total_tokens=18, cost=0.001),
             ),
         }
+
+    def test_a_call_that_stays_open_over_a_sub_agent_is_a_call_of_its_own(self, tracer):
+        # Google ADK 1.39 and 2.9 run a tool, and the agent it calls, inside the model call that
+        # asked for it: three calls here, and each is counted.
+        case = usage.CaseUsage("c")
+        reply = {PROMPT: 1000, COMPLETION: 100, COST: 0.25}
+        with usage.scope(case, usage.TASK):
+            with (
+                _llm(tracer, "asks", **reply),
+                tracer.start_as_current_span("child", attributes={KIND: "TOOL"}),
+                tracer.start_as_current_span("run", attributes={KIND: "CHAIN"}),
+                tracer.start_as_current_span("agent_run", attributes={KIND: "AGENT"}),
+                _llm(tracer, "answers", **reply),
+            ):
+                pass
+            with _llm(tracer, "final", **reply):
+                pass
+        sums = dict(input_tokens=3000, output_tokens=300, total_tokens=3300, cost=0.75)
+        assert case.take()["task"] == _bucket(llm_calls=3, currency="USD", **_covered(3, **sums))
+
+    @pytest.mark.parametrize(
+        "attrs",
+        [
+            {KIND: "TOOL"},
+            {KIND: "AGENT"},
+            {"traceroot.span.type": "tool"},
+            {"traceroot.span.type": "agent"},
+            {"gen_ai.operation.name": "execute_tool"},
+            {"gen_ai.operation.name": "invoke_agent"},
+        ],
+        ids=lambda attrs: "-".join(attrs.values()),
+    )
+    def test_a_call_beneath_a_tool_or_an_agent_is_another_call(self, tracer, attrs):
+        case = usage.CaseUsage("c")
+        with usage.scope(case, usage.TASK):
+            # Each is seen twice: by a framework, which has the usage, and by its client.
+            with _llm(tracer, "outer", **{PROMPT: 5, COMPLETION: 3}):
+                with _llm(tracer, "outer client"):
+                    pass
+                with (
+                    tracer.start_as_current_span("nested", attributes=attrs),
+                    _llm(tracer, "inner", **{PROMPT: 20, COMPLETION: 10}),
+                    _llm(tracer, "inner client"),
+                ):
+                    pass
+            # One that reported nothing has nothing to borrow from above the tool or the agent.
+            with (
+                _llm(tracer, "outer", **{PROMPT: 5, COMPLETION: 3}),
+                tracer.start_as_current_span("nested", attributes=attrs),
+                _llm(tracer, "inner"),
+            ):
+                pass
+        assert case.take()["task"] == _bucket(
+            llm_calls=4, **_covered(3, input_tokens=30, output_tokens=16, total_tokens=46)
+        )
+
+    @pytest.mark.parametrize(
+        ("reported", "counted"), [({}, 1), ({PROMPT: 5}, 2), ({COST: 0.5}, 2), ({COST: 0}, 1)]
+    )
+    def test_a_span_whose_calls_are_all_beneath_a_tool_counts_if_it_reported_something(
+        self, tracer, reported, counted
+    ):
+        case = usage.CaseUsage("c")
+        with (
+            usage.scope(case, usage.TASK),
+            _llm(tracer, "outer", **reported),
+            tracer.start_as_current_span("tool", attributes={KIND: "TOOL"}),
+            _llm(tracer, "inner", **{PROMPT: 20}),
+        ):
+            pass
+        assert case.take()["task"]["llm_calls"] == counted
+
+    def test_usage_on_the_framework_span_alone_keeps_a_call_that_stays_open(self, tracer):
+        # The client's span is the one left open over the tool, and it reported nothing.
+        case = usage.CaseUsage("c")
+        with (
+            usage.scope(case, usage.TASK),
+            _llm(tracer, "framework", **{PROMPT: 5}),
+            _llm(tracer, "client"),
+            tracer.start_as_current_span("tool", attributes={KIND: "TOOL"}),
+            _llm(tracer, "inner", **{PROMPT: 20}),
+        ):
+            pass
+        assert case.take()["task"] == _bucket(llm_calls=2, **_covered(2, input_tokens=25))
 
     def test_a_wrapper_around_several_calls_lends_nothing(self, tracer):
         # Its figures are a total for both calls, so neither takes them, although one reported
@@ -576,30 +661,76 @@ class TestLocalRunGuards:
             exporting.shutdown()
             joined_host.shutdown()
 
-    def test_an_apps_own_instrumentor_exports_nothing_during_a_local_run(self, provider):
+    @pytest.mark.parametrize(
+        ("scope", "openinference"),
+        [
+            ("openinference.instrumentation.anthropic", True),
+            ("my.app", True),  # its own spans, written with OpenInference's tracer
+            ("opentelemetry.instrumentation.anthropic", False),
+        ],
+    )
+    def test_an_apps_own_instrumentor_exports_nothing_during_a_local_run(
+        self, provider, scope, openinference
+    ):
         exported = InMemorySpanExporter()
         private = TracerProvider()
         private.add_span_processor(SimpleSpanProcessor(exported))
 
         def tracer_of(p):
-            return OITracer(p.get_tracer("openinference"), config=TraceConfig())
+            tracer = p.get_tracer(scope)
+            return OITracer(tracer, config=TraceConfig()) if openinference else tracer
 
         build_local_spans_only_on(provider)
         case = usage.CaseUsage("c", local=True)
 
-        with mark_local_eval_run(), usage.scope(case, usage.TASK):
-            with tracer_of(private).start_as_current_span("app", attributes={KIND: "LLM"}):
-                pass
-            with tracer_of(provider).start_as_current_span(
-                "captured", attributes={KIND: "LLM", PROMPT: 3}
-            ):
-                pass
+        # A call seen by both providers: the app's builds nothing, and the span beneath it keeps its
+        # place, so the two captured spans still count as one call.
+        with (
+            mark_local_eval_run(),
+            usage.scope(case, usage.TASK),
+            tracer_of(provider).start_as_current_span("framework", attributes={KIND: "LLM"}),
+            tracer_of(private).start_as_current_span("app", attributes={KIND: "LLM"}),
+            tracer_of(provider).start_as_current_span(
+                "client", attributes={KIND: "LLM", PROMPT: 3}
+            ),
+        ):
+            pass
         assert exported.get_finished_spans() == ()
-        assert case.take()["task"]["input_tokens"] == 3
+        assert case.take()["task"] == _bucket(llm_calls=1, **_covered(1, input_tokens=3))
 
         # Outside the local run the app's provider exports as before.
         tracer_of(private).start_span("later").end()
         assert [span.name for span in exported.get_finished_spans()] == ["later"]
+        private.shutdown()
+
+    def test_an_apps_hand_written_spans_know_nothing_of_the_capture(self, provider):
+        # They are exported in a local run, as without usage capture, and none of them hangs off a
+        # capture span, which the app's backend never receives.
+        exported = InMemorySpanExporter()
+        private = TracerProvider()
+        private.add_span_processor(SimpleSpanProcessor(exported))
+        app, capture = private.get_tracer("app"), provider.get_tracer("capture")
+        build_local_spans_only_on(provider)
+        case = usage.CaseUsage("c", local=True)
+
+        with (
+            mark_local_eval_run(),
+            usage.scope(case, usage.TASK),
+            _llm(capture),
+            _llm(capture),
+            app.start_as_current_span("top"),
+        ):
+            with _llm(capture), _llm(capture), app.start_as_current_span("nested"):
+                pass
+            with app.start_as_current_span("beside"):
+                pass
+        spans = {span.name: span for span in exported.get_finished_spans()}
+        top = spans["top"]
+        assert top.parent is None
+        assert {name: span.parent for name, span in spans.items() if name != "top"} == {
+            "nested": top.context,
+            "beside": top.context,
+        }
         private.shutdown()
 
     def test_allow_local_capture_outside_a_local_run_changes_nothing_for_exporters(self):
@@ -719,6 +850,10 @@ class TestCaptureActive:
             _instrumented=[Integration.OPENAI], _provider=p, _capture_only=True
         )
         monkeypatch.setattr(traceroot, "_client", client)
+        # The instrumentor is one object for the whole process, so other tests leave their mark on it.
+        instrumentor = OpenAIInstrumentor()
+        monkeypatch.setattr(instrumentor, "_is_instrumented_by_opentelemetry", True)
+        monkeypatch.setitem(registry._provider_of, OpenAIInstrumentor, p)
         yield p, client
         p.shutdown()
 
@@ -729,16 +864,6 @@ class TestCaptureActive:
             assert usage.capture_active(local=False) is True
             client._instrumented = []
             assert usage.capture_active(local=False) is False
-
-    def test_not_captured_when_the_app_instrumented_a_library_first(self, capture_provider):
-        p, client = capture_provider
-        client._misses_llm_calls = True
-        with (
-            usage.armed(),
-            patch("opentelemetry.trace.get_tracer_provider", return_value=p),
-        ):
-            assert usage.capture_active(local=False) is False
-            assert usage.capture_active(local=True) is False
 
     def test_local_needs_the_non_exporting_provider_to_be_global(self, capture_provider):
         p, client = capture_provider
@@ -789,40 +914,89 @@ class TestClientWiring:
         assert client._provider._active_span_processor._span_processors == (usage.collector(),)
         set_global.assert_called_once_with(client._provider)
 
-    @pytest.mark.parametrize("enabled", [True, False], ids=["uploaded", "local"])
-    def test_a_library_the_app_instrumented_first_is_seen_before_it_is_instrumented_again(
-        self, monkeypatch, enabled
-    ):
+    @pytest.fixture
+    def openai_instrumentor(self):
         instrumentor = OpenAIInstrumentor()
-        monkeypatch.setattr(instrumentor, "_is_instrumented_by_opentelemetry", False)
+        if instrumentor.is_instrumented_by_opentelemetry:
+            instrumentor.uninstrument()
+        yield instrumentor
+        if instrumentor.is_instrumented_by_opentelemetry:
+            instrumentor.uninstrument()
 
-        def instrument(tracer_provider, integrations):
-            instrumentor._is_instrumented_by_opentelemetry = True
-            return list(integrations)
+    @staticmethod
+    def _captures(enabled, app=lambda: None):
+        """Whether a run captures usage when the app does ``app()`` before traceroot.initialize()
+        instruments OpenAI."""
+        current = [trace.ProxyTracerProvider()]
+        with (
+            patch("opentelemetry.trace.get_tracer_provider", side_effect=lambda: current[0]),
+            patch(
+                "opentelemetry.trace.set_tracer_provider",
+                side_effect=lambda p: current.__setitem__(0, p),
+            ),
+            patch("traceroot.transport.span_processor.OTLPSpanExporter"),
+            usage.armed(),
+        ):
+            app()
+            client = traceroot.initialize(
+                api_key="k",
+                host_url="http://offline.invalid",
+                enabled=enabled,
+                integrations=[Integration.OPENAI],
+                git_repo="o/r",
+                git_ref="x",
+            )
+            assert client._instrumented == [Integration.OPENAI]  # what llm_judge reads
+            return usage.capture_active(local=not enabled)
 
-        monkeypatch.setattr(
-            "traceroot.instrumentation.registry.initialize_integrations", instrument
-        )
+    @pytest.mark.parametrize("enabled", [True, False], ids=["uploaded", "local"])
+    def test_an_app_that_instrumented_first_on_the_global_provider_is_captured(
+        self, openai_instrumentor, enabled
+    ):
+        # No provider is global yet, so its tracer follows the one traceroot then installs.
+        assert self._captures(enabled, openai_instrumentor.instrument) is True
 
-        def misses_calls():
-            with (
-                patch("opentelemetry.trace.get_tracer_provider", return_value=TracerProvider()),
-                patch("traceroot.transport.span_processor.OTLPSpanExporter"),
-                usage.armed(),
-            ):
-                client = TracerootClient(
-                    api_key="k",
-                    host_url="http://offline.invalid",
-                    enabled=enabled,
-                    integrations=[Integration.OPENAI],
-                    git_repo="o/r",
-                    git_ref="x",
-                )
-            client.shutdown()
-            return client._misses_llm_calls
+    @pytest.mark.parametrize("enabled", [True, False], ids=["uploaded", "local"])
+    def test_an_app_that_instrumented_first_on_its_own_provider_is_not_captured(
+        self, openai_instrumentor, enabled
+    ):
+        def app():
+            openai_instrumentor.instrument(tracer_provider=TracerProvider())
 
-        assert misses_calls() is False
-        assert misses_calls() is True  # the library is instrumented already now
+        assert self._captures(enabled, app) is False
+
+    def test_an_app_that_instrumented_first_on_the_provider_traceroot_joins_is_captured(
+        self, openai_instrumentor
+    ):
+        def app():
+            host = TracerProvider()
+            trace.set_tracer_provider(host)
+            openai_instrumentor.instrument(tracer_provider=host)
+
+        assert self._captures(True, app) is True
+
+    @pytest.mark.parametrize("enabled", [True, False], ids=["uploaded", "local"])
+    def test_a_library_whose_version_the_instrumentor_refused_is_not_captured(
+        self, openai_instrumentor, enabled
+    ):
+        # It logs the conflict and patches nothing, so the run's calls would read as 0.
+        with patch.object(
+            OpenAIInstrumentor, "instrumentation_dependencies", return_value=["openai >= 9999"]
+        ):
+            assert self._captures(enabled) is False
+
+    def test_google_adk_reports_what_its_openinference_instrumentor_does(self):
+        adk = pytest.importorskip("traceroot.instrumentation.google_adk")
+        reaches = partial(registry.spans_reach, Integration.GOOGLE_ADK)
+        with patch.object(adk._OIInstrumentor, "_is_instrumented_by_opentelemetry", False):
+            assert reaches([]) is False
+        private, instrumentor = TracerProvider(), adk._OIInstrumentor
+        with (
+            patch.object(instrumentor, "_is_instrumented_by_opentelemetry", True),
+            patch.dict(registry._provider_of, {instrumentor: private}),
+        ):
+            assert reaches([private]) is True
+            assert reaches([TracerProvider()]) is False
 
     def test_disabled_client_is_unchanged_without_arming(self):
         client = TracerootClient(

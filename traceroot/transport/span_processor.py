@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
-from openinference.instrumentation import suppress_tracing
+from openinference.instrumentation import OITracer, suppress_tracing
 from opentelemetry import trace as otel_trace
 from opentelemetry.context import (
     _SUPPRESS_INSTRUMENTATION_KEY,
@@ -32,7 +32,7 @@ from opentelemetry.instrumentation.utils import is_instrumentation_enabled
 from opentelemetry.sdk.trace import Event, ReadableSpan
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
-from opentelemetry.trace import Span, Status
+from opentelemetry.trace import NonRecordingSpan, Span, Status
 from wrapt import wrap_function_wrapper
 
 from traceroot.constants import (
@@ -199,10 +199,10 @@ def allow_local_capture() -> Iterator[None]:
 
     Only for an eval usage scope whose spans go to a provider that exports nothing: instrumentors
     build their spans again, and the sampler and processor below still drop any that reach a
-    traceroot exporter, because they read the marker too. An app's own instrumentors stay
-    suppressed, so a local run sends nothing to the app's exporters either: the OpenInference ones
-    by :func:`build_local_spans_only_on`, and the others by OpenTelemetry's older spelling of the
-    flag, which they also honour and OpenInference doesn't.
+    traceroot exporter, because they read the marker too. An app's own instrumentors still build
+    nothing, so a local run sends nothing to the app's exporters either: see
+    :func:`build_local_spans_only_on`. OpenTelemetry's older spelling of the flag stays set for the
+    instrumentors that read it and name their tracer some other way.
     """
     context = get_current()
     if get_value(_LOCAL_EVAL_RUN_KEY):
@@ -214,37 +214,62 @@ def allow_local_capture() -> Iterator[None]:
         detach(token)
 
 
+# An instrumentor names its tracer after its own package, in one of these two namespaces.
+_INSTRUMENTOR_SCOPES = ("openinference.instrumentation", "opentelemetry.instrumentation")
+
 # The span processor of the provider a local run counts LLM usage on. A tracer holds its provider's
 # span processor, not the provider, so that is what tells one provider's tracers from another's.
 _capture_processor: Any = None
 
 
 def build_local_spans_only_on(provider: Any) -> None:
-    """Let OpenInference build spans inside a local eval run only for ``provider``'s tracers.
+    """Let instrumentors build spans inside a local eval run only for ``provider``'s tracers.
 
-    OpenInference's wrappers read the suppression flag before they reach a tracer, so the flag can't
-    be lifted for one provider alone. Its tracer's ``start_span``, which every wrapper calls, is
-    where an app's provider can be told from the capture one.
+    An instrumentor reads the suppression flag before it reaches a tracer, so the flag can't be
+    lifted for one provider alone. Every span is started by the SDK's tracer, and that is where an
+    app's provider can be told from the capture one.
     """
     global _capture_processor
     if _capture_processor is None:
         wrap_function_wrapper(
-            "openinference.instrumentation", "OITracer.start_span", _start_span_if_captured
+            "opentelemetry.sdk.trace", "Tracer.start_span", _start_span_in_local_run
         )
     _capture_processor = provider._active_span_processor
 
 
-def _start_span_if_captured(
+def _start_span_in_local_run(
     wrapped: Callable[..., Any], instance: Any, args: Any, kwargs: Any
 ) -> Any:
-    tracer = instance.__wrapped__
-    # A tracer taken before the global provider was set is a proxy for the real one.
-    tracer = getattr(tracer, "_tracer", tracer)
-    captured = getattr(tracer, "span_processor", None) is _capture_processor
-    if captured or not get_value(_LOCAL_EVAL_RUN_KEY):
+    """Build nothing for an app's instrumentor, and keep the capture spans out of the app's traces.
+
+    Spans the app writes by hand are built as ever. They get the parent they would have if the run
+    captured nothing: the nearest span above them that isn't a capture span.
+    """
+    if not get_value(_LOCAL_EVAL_RUN_KEY):
         return wrapped(*args, **kwargs)
-    with suppress_tracing():
-        return wrapped(*args, **kwargs)
+
+    def start(name: str, context: Any = None, *rest: Any, **options: Any) -> Any:
+        parent = otel_trace.get_current_span(context)
+        app_parent = getattr(parent, "_traceroot_app_parent", parent)
+        if instance.span_processor is _capture_processor:
+            span = wrapped(name, context, *rest, **options)
+        elif _is_instrumentors(instance):
+            span = NonRecordingSpan(parent.get_span_context())
+        else:
+            context = otel_trace.set_span_in_context(app_parent, context)
+            return wrapped(name, context, *rest, **options)
+        span._traceroot_app_parent = app_parent
+        return span
+
+    return start(*args, **kwargs)
+
+
+def _is_instrumentors(tracer: Any) -> bool:
+    # OpenInference's tracer builds nothing while tracing is suppressed, whoever uses it.
+    if isinstance(tracer, OITracer):
+        return True
+    scope = getattr(tracer, "_instrumentation_scope", None)
+    return scope is not None and any(name in scope.name for name in _INSTRUMENTOR_SCOPES)
 
 
 # Anthropic's SDK (>=1.14.0) starts a span of its own for each API call, on the global tracer

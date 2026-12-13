@@ -5,10 +5,13 @@ from __future__ import annotations
 import importlib
 import importlib.metadata
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Container, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from opentelemetry import trace
+from wrapt import wrap_function_wrapper
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace import TracerProvider
@@ -162,24 +165,48 @@ def _is_package_installed(package_name: str) -> bool:
         return False
 
 
-def instrumented_by_the_app(integrations: Sequence[Integration]) -> list[Integration]:
-    """The integrations whose library is already instrumented, before traceroot instruments it.
+# The tracer provider each library was instrumented with, by its instrumentor's class. Neither
+# OpenTelemetry nor the instrumentor keeps it.
+_provider_of: dict[type, Any] = {}
+_recording_providers = False
 
-    Instrumenting it again is a no-op, so its calls keep going to the provider it was first
-    instrumented with, and traceroot never sees them.
+
+def record_providers() -> None:
+    """From now on, note the provider a library is instrumented with, by the app or by traceroot."""
+    global _recording_providers
+    if not _recording_providers:
+        _recording_providers = True
+        wrap_function_wrapper(
+            "opentelemetry.instrumentation.instrumentor",
+            "BaseInstrumentor.instrument",
+            _record_provider,
+        )
+
+
+def _record_provider(wrapped: Callable[..., Any], instance: Any, args: Any, kwargs: Any) -> Any:
+    # Instrumenting a library again is a no-op: its spans keep going where they went.
+    if not instance.is_instrumented_by_opentelemetry:
+        _provider_of[type(instance)] = kwargs.get("tracer_provider") or trace.get_tracer_provider()
+    return wrapped(*args, **kwargs)
+
+
+def spans_reach(integration: Integration, providers: Container[Any]) -> bool:
+    """Whether the spans of a library traceroot instrumented go to one of ``providers``.
+
+    They don't when its instrumentor refused the installed version, or when the app instrumented
+    the library first, with another provider.
     """
-    found: list[Integration] = []
-    for integration in integrations:
-        entry = _BUILTIN_REGISTRY[integration]
-        if integration is Integration.CLAUDE_AGENT_SDK:
-            continue  # traceroot's own wrapper, which nothing else installs
-        try:
-            instrumentor = getattr(importlib.import_module(entry.module_path), entry.class_name)()
-        except Exception:
-            continue  # not installed, which initialize_integrations reports
-        if getattr(instrumentor, "is_instrumented_by_opentelemetry", False) is True:
-            found.append(integration)
-    return found
+    entry = _BUILTIN_REGISTRY[integration]
+    if integration is Integration.CLAUDE_AGENT_SDK:
+        return True  # traceroot's own wrapper, which nothing else installs
+    instrumentor = getattr(importlib.import_module(entry.module_path), entry.class_name)()
+    instrumentor = getattr(instrumentor, "openinference", instrumentor)
+    if getattr(instrumentor, "is_instrumented_by_opentelemetry", True) is False:
+        return False
+    provider = _provider_of.get(type(instrumentor))
+    if isinstance(provider, trace.ProxyTracerProvider):
+        provider = trace.get_tracer_provider()  # it stands for the global one, whenever it is set
+    return provider is None or provider in providers
 
 
 def initialize_integrations(
