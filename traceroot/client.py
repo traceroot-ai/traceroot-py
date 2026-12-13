@@ -6,7 +6,8 @@ import os
 import sys
 
 from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import SpanLimits, TracerProvider
+from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 
 from traceroot.constants import (
     DEFAULT_FLUSH_AT,
@@ -245,25 +246,49 @@ class TracerootClient:
         """Give a disabled client a provider that exports nothing, for evaluation usage capture.
 
         Only while an evaluation runner has armed usage capture (a local run disables export). The
-        requested integrations are instrumented against this provider as in a reported run, and
-        the eval usage collector is its only processor, so the LLM spans they create are counted
-        in-process and never leave it: there is no exporter, no API key and no network call.
-        """
-        from traceroot.eval import usage
-        from traceroot.instrumentation.registry import initialize_integrations
+        requested integrations are instrumented against this provider as in a reported run, so the
+        LLM spans they create are counted in-process and never leave it: there is no exporter, no
+        API key and no network call. It takes effect when a run starts (``start_usage_capture``).
 
-        provider = TracerProvider()
-        # Become the global provider only when none is installed, so @observe spans (an LLM
-        # judge's own span) reach the collector too. A provider someone else installed is never
-        # joined: it may export.
-        if isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider):
-            trace.set_tracer_provider(provider)
-        self._provider = provider
+        It counts every call whatever the environment says about sampling, and a long conversation
+        can't push a call's token counts off its span.
+        """
+        from traceroot.instrumentation.registry import USES_GLOBAL_PROVIDER, initialize_integrations
+
+        unlimited = SpanLimits.UNSET
+        self._provider = TracerProvider(
+            sampler=ALWAYS_ON,
+            span_limits=SpanLimits(max_attributes=unlimited, max_span_attributes=unlimited),
+        )
         self._capture_only = True
         self._instrumented = initialize_integrations(
-            tracer_provider=provider, integrations=self._integrations or []
+            tracer_provider=self._provider,
+            integrations=[i for i in self._integrations or [] if i not in USES_GLOBAL_PROVIDER],
         )
-        usage.attach(provider)
+
+    def start_usage_capture(self) -> None:
+        """As a local run starts, make the capture provider the global one, so @observe spans (an
+        LLM judge's own span) reach the eval usage collector too, its last processor.
+
+        Not when the app has installed a provider of its own, which it can do after
+        ``traceroot.initialize()``: it stays the global one, the run is left as it would be without
+        usage capture, and its usage isn't recorded.
+        """
+        from traceroot.eval import usage
+        from traceroot.instrumentation.registry import USES_GLOBAL_PROVIDER, initialize_integrations
+        from traceroot.transport.span_processor import build_local_spans_only_on
+
+        if not self._capture_only or not isinstance(
+            trace.get_tracer_provider(), trace.ProxyTracerProvider
+        ):
+            return
+        trace.set_tracer_provider(self._provider)
+        self._instrumented += initialize_integrations(
+            tracer_provider=self._provider,
+            integrations=[i for i in self._integrations or [] if i in USES_GLOBAL_PROVIDER],
+        )
+        build_local_spans_only_on(self._provider)
+        usage.attach(self._provider)
 
     @property
     def enabled(self) -> bool:

@@ -6,20 +6,23 @@ OpenTelemetry's BatchSpanProcessor with traceroot-specific configuration.
 
 import logging
 import os
+import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import cache
 from typing import Any
 
-from openinference.instrumentation import suppress_tracing
+from openinference.instrumentation import OITracer, suppress_tracing
 from opentelemetry import trace as otel_trace
 from opentelemetry.context import (
     _SUPPRESS_INSTRUMENTATION_KEY,
     attach,
     create_key,
     detach,
+    get_current,
     get_value,
     set_value,
 )
@@ -31,7 +34,8 @@ from opentelemetry.instrumentation.utils import is_instrumentation_enabled
 from opentelemetry.sdk.trace import Event, ReadableSpan
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
-from opentelemetry.trace import Span, Status
+from opentelemetry.trace import NonRecordingSpan, Span, Status
+from wrapt import wrap_function_wrapper
 
 from traceroot.constants import (
     DEFAULT_FLUSH_AT,
@@ -197,13 +201,89 @@ def allow_local_capture() -> Iterator[None]:
 
     Only for an eval usage scope whose spans go to a provider that exports nothing: instrumentors
     build their spans again, and the sampler and processor below still drop any that reach a
-    traceroot exporter, because they read the marker too.
+    traceroot exporter, because they read the marker too. An app's own instrumentors still build
+    nothing if they read the flag, so a local run sends the app's exporters nothing more: see
+    :func:`build_local_spans_only_on`. OpenTelemetry's older spelling of the flag stays set for the
+    instrumentors that read it and name their tracer some other way.
     """
-    token = attach(set_value(_SUPPRESS_INSTRUMENTATION_KEY, False))
+    context = get_current()
+    if get_value(_LOCAL_EVAL_RUN_KEY):
+        context = set_value("suppress_instrumentation", True, context)
+    token = attach(set_value(_SUPPRESS_INSTRUMENTATION_KEY, False, context))
     try:
         yield
     finally:
         detach(token)
+
+
+# The span processor of the provider a local run counts LLM usage on. A tracer holds its provider's
+# span processor, not the provider, so that is what tells one provider's tracers from another's.
+_capture_processor: Any = None
+
+
+def build_local_spans_only_on(provider: Any) -> None:
+    """Let instrumentors that tracing suppression stops build spans inside a local eval run again, but
+    only for ``provider``'s tracers.
+
+    An instrumentor reads the suppression flag before it reaches a tracer, so the flag can't be
+    lifted for one provider alone. Every span is started by the SDK's tracer, and that is where an
+    app's provider can be told from the capture one.
+    """
+    global _capture_processor
+    if _capture_processor is None:
+        wrap_function_wrapper(
+            "opentelemetry.sdk.trace", "Tracer.start_span", _start_span_in_local_run
+        )
+    _capture_processor = provider._active_span_processor
+
+
+def _start_span_in_local_run(
+    wrapped: Callable[..., Any], instance: Any, args: Any, kwargs: Any
+) -> Any:
+    """Build nothing for an app's instrumentor that the run suppresses, and keep the capture spans out
+    of the app's traces.
+
+    Any other span of the app's is built as ever. It gets the parent it would have if the run
+    captured nothing: the nearest span above it that isn't a capture span.
+    """
+    if not get_value(_LOCAL_EVAL_RUN_KEY):
+        return wrapped(*args, **kwargs)
+
+    def start(name: str, context: Any = None, *rest: Any, **options: Any) -> Any:
+        parent = otel_trace.get_current_span(context)
+        app_parent = getattr(parent, "_traceroot_app_parent", parent)
+        if instance.span_processor is _capture_processor:
+            span = wrapped(name, context, *rest, **options)
+        elif _is_suppressed(instance):
+            span = NonRecordingSpan(parent.get_span_context())
+        else:
+            context = otel_trace.set_span_in_context(app_parent, context)
+            return wrapped(name, context, *rest, **options)
+        span._traceroot_app_parent = app_parent
+        return span
+
+    return start(*args, **kwargs)
+
+
+def _is_suppressed(tracer: Any) -> bool:
+    """Whether the spans of ``tracer``, on a provider of the app's, stop while tracing is suppressed:
+    OpenInference's tracer, and those of instrumentors that read the flag a usage scope lifts."""
+    if isinstance(tracer, OITracer):
+        return True
+    scope = getattr(tracer, "_instrumentation_scope", None)
+    return scope is not None and _reads_suppression_flag(scope.name)
+
+
+@cache
+def _reads_suppression_flag(scope: str) -> bool:
+    """Whether the package that named its tracer ``scope``, after itself, imports the flag. One that
+    never reads it, such as a template engine's instrumentor, exports from a suppressed run too."""
+    package = ".".join(scope.split(".")[:3])
+    return any(
+        "_SUPPRESS_INSTRUMENTATION_KEY" in getattr(module, "__dict__", {})
+        for name, module in list(sys.modules.items())
+        if name == package or name.startswith(f"{package}.")
+    )
 
 
 # Anthropic's SDK (>=1.14.0) starts a span of its own for each API call, on the global tracer
@@ -232,7 +312,7 @@ def mark_recorded_by(span: Span | None) -> Iterator[None]:
         _recording_span.reset(token)
 
 
-def _is_duplicate_native_span(span: ReadableSpan) -> bool:
+def is_duplicate_native_span(span: ReadableSpan) -> bool:
     recording = _recording_span.get()
     # A call whose integration span is not recorded keeps its native span: it is the only record.
     if recording is None or not recording.is_recording():
@@ -390,7 +470,7 @@ class TracerootSpanProcessor(BatchSpanProcessor):
     def on_start(self, span, parent_context=None):
         if self._shut_down:
             return
-        if in_local_eval_run() or _is_duplicate_native_span(span):
+        if in_local_eval_run() or is_duplicate_native_span(span):
             with self._paths_lock:
                 self._local_eval_span_ids[span.context.span_id] = None
             return
