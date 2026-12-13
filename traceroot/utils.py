@@ -3,6 +3,7 @@
 import enum
 import json
 import math
+import os
 import re
 from collections.abc import Sequence
 from dataclasses import asdict, is_dataclass
@@ -64,6 +65,13 @@ def _serialize(value: Any, _seen: set[int]) -> Any:
         return str(value)
     if isinstance(value, bytes):
         return _serialize_bytes(value)
+    if isinstance(value, os.PathLike):
+        # pathlib paths keep their parts in private slots, so the object path below would
+        # record an empty dict instead of the path. os.fspath gives the path as str or bytes.
+        try:
+            return _serialize(os.fspath(value), _seen)
+        except Exception:
+            pass  # a custom __fspath__ that raises falls back to the object path below
     if isinstance(value, enum.Enum):
         return value.value
     if isinstance(value, (Exception, KeyboardInterrupt)):
