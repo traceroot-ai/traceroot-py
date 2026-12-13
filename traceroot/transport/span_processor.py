@@ -15,6 +15,7 @@ from typing import Any
 
 from openinference.instrumentation import suppress_tracing
 from opentelemetry import trace as otel_trace
+from opentelemetry.context import Context
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
     Compression,
     OTLPSpanExporter,
@@ -165,18 +166,25 @@ def mark_local_eval_run():
     return suppress_tracing()
 
 
-# Anthropic's SDK (>=1.14.0) starts a span of its own for each API call, on the global tracer
-# provider. An integration above the client (e.g. LangChain's ChatAnthropic) records the same call,
-# and traceroot would price both. Nothing in either span links them, and equal token counts do not
-# prove they are one call, so the integration says so while the call runs, with mark_recorded_by.
+# A model client's own spans: Anthropic's SDK (>=1.14.0) starts one for each API call, on the global
+# tracer provider, and so do the OPENAI and GROQ integrations. An integration above the client (e.g.
+# LangChain's ChatAnthropic, ChatOpenAI or ChatGroq) records the same call, and traceroot would price
+# both. Nothing in either span links them, and equal token counts do not prove they are one call, so
+# the integration says so while the call runs, with mark_recorded_by.
 # Platform clients add a suffix to the scope, e.g. "com.anthropic.sdk.python.bedrock".
 _ANTHROPIC_SCOPE = "com.anthropic.sdk.python"
+_OPENAI_SCOPE = "openinference.instrumentation.openai"
+_CLIENT_SCOPES = frozenset((_OPENAI_SCOPE, "openinference.instrumentation.groq"))
+# The OpenAI Agents SDK's model call spans (generation and response spans, both LLM spans with the
+# call's usage) are made current while the model runs, so the client span of the same call starts
+# as their child, and only it does: tools run outside them.
+_OPENAI_AGENTS_SCOPE = "openinference.instrumentation.openai_agents"
 _recording_span: ContextVar[Span | None] = ContextVar("traceroot_recording_span", default=None)
 
 
 @contextmanager
 def mark_recorded_by(span: Span | None) -> Iterator[None]:
-    """Keep Anthropic's native spans started in the block out of traceroot's export.
+    """Keep model client spans started in the block out of traceroot's export.
 
     ``span`` records the call.
 
@@ -191,14 +199,35 @@ def mark_recorded_by(span: Span | None) -> Iterator[None]:
         _recording_span.reset(token)
 
 
-def _is_duplicate_native_span(span: ReadableSpan) -> bool:
+def _is_duplicate_native_span(span: ReadableSpan, parent_context: Context | None = None) -> bool:
+    scope = span.instrumentation_scope
+    if scope is None:
+        return False
+    if scope.name == _OPENAI_SCOPE and _is_in_agents_model_call(span, parent_context):
+        return True
     recording = _recording_span.get()
     # A call whose integration span is not recorded keeps its native span: it is the only record.
     if recording is None or not recording.is_recording():
         return False
-    scope = span.instrumentation_scope
-    return scope is not None and (
-        scope.name == _ANTHROPIC_SCOPE or scope.name.startswith(f"{_ANTHROPIC_SCOPE}.")
+    return (
+        scope.name in _CLIENT_SCOPES
+        or scope.name == _ANTHROPIC_SCOPE
+        or scope.name.startswith(f"{_ANTHROPIC_SCOPE}.")
+    )
+
+
+def _is_in_agents_model_call(span: ReadableSpan, parent_context: Context | None) -> bool:
+    parent = otel_trace.get_current_span(parent_context)
+    parent_scope = getattr(parent, "instrumentation_scope", None)
+    if parent_scope is None or parent_scope.name != _OPENAI_AGENTS_SCOPE:
+        return False
+    # A recorded parent only: an unrecorded one leaves the client span as the only record.
+    if not parent.is_recording() or span.parent is None:
+        return False
+    attributes = getattr(parent, "attributes", None) or {}
+    return (
+        parent.get_span_context().span_id == span.parent.span_id
+        and attributes.get("openinference.span.kind") == "LLM"
     )
 
 
@@ -348,7 +377,7 @@ class TracerootSpanProcessor(BatchSpanProcessor):
     def on_start(self, span, parent_context=None):
         if self._shut_down:
             return
-        if not is_instrumentation_enabled() or _is_duplicate_native_span(span):
+        if not is_instrumentation_enabled() or _is_duplicate_native_span(span, parent_context):
             with self._paths_lock:
                 self._local_eval_span_ids[span.context.span_id] = None
             return
