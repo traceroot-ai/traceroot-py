@@ -200,7 +200,8 @@ def mark_recorded_by(span: Span | None) -> Iterator[None]:
 
 
 def _is_duplicate_native_span(span: ReadableSpan, parent_context: Context | None = None) -> bool:
-    scope = span.instrumentation_scope
+    # A non-recording span has no scope.
+    scope = getattr(span, "instrumentation_scope", None)
     if scope is None:
         return False
     if scope.name == _OPENAI_SCOPE and _is_in_agents_model_call(span, parent_context):
