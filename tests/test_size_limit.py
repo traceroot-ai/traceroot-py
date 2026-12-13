@@ -2,6 +2,7 @@
 
 import gzip
 import logging
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar
@@ -13,9 +14,18 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTrace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import Link, Status, StatusCode
+from opentelemetry.trace import (
+    Link,
+    NonRecordingSpan,
+    SpanContext,
+    Status,
+    StatusCode,
+    TraceFlags,
+    TraceState,
+    set_span_in_context,
+)
 
-from traceroot.transport.size_limit import SizeLimitedExporter, estimated_size
+from traceroot.transport.size_limit import MAX_REQUEST_BYTES, SizeLimitedExporter, estimated_size
 
 
 def make_spans(*sizes, name="span"):
@@ -100,8 +110,17 @@ def test_the_estimate_never_undercounts_the_encoded_size():
 
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     tracer = provider.get_tracer("test")
-    with tracer.start_as_current_span("parent") as parent:
-        link = Link(parent.get_span_context(), {"link.key": "v" * 30})
+    # The longest tracestate W3C allows: 32 members, carried by each span and each link.
+    trace_state = TraceState([(f"vendor{i}", "v" * 240) for i in range(32)])
+    remote = SpanContext(
+        0x1,
+        0x2,
+        is_remote=True,
+        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+        trace_state=trace_state,
+    )
+    parent_context = set_span_in_context(NonRecordingSpan(remote))
+    link = Link(remote, {"link.key": "v" * 30})
     shapes = [
         {},
         {"a": "x"},
@@ -113,13 +132,17 @@ def test_the_estimate_never_undercounts_the_encoded_size():
         {f"key.{i}": "" for i in range(300)},
     ]
     for index, attributes in enumerate(shapes):
-        with tracer.start_as_current_span(f"s{index}", links=[link]) as span:
+        with tracer.start_as_current_span(
+            f"s{index}", context=parent_context, links=[link]
+        ) as span:
             span.set_attributes(attributes)
             span.add_event("event", {"event.text": "e" * 100, "event.n": 3})
             span.set_status(Status(StatusCode.ERROR, "boom " * 20))
-    for span in exporter.get_finished_spans():
-        assert estimated_size(span) >= encode_spans([span]).ByteSize(), span.name
     spans = exporter.get_finished_spans()
+    assert len(spans) == len(shapes)  # every shape was recorded and is checked
+    for span in spans:
+        assert span.context.trace_state == trace_state
+        assert estimated_size(span) >= encode_spans([span]).ByteSize(), span.name
     assert sum(estimated_size(s) for s in spans) >= encode_spans(spans).ByteSize()
 
 
@@ -189,3 +212,9 @@ def test_a_large_batch_and_an_unrelated_small_trace_all_arrive(ingest):
     assert sorted(Ingest.received) == sorted(
         [f"long-chat-{i}" for i in range(20)] + ["unrelated-small-trace"]
     )
+
+
+def test_a_request_at_the_limit_stays_under_the_compressed_limit_even_if_gzip_grows_it():
+    # Random bytes do not compress: gzip makes them slightly larger, the worst case.
+    payload = os.urandom(MAX_REQUEST_BYTES)
+    assert len(gzip.compress(payload)) <= 16 * 1024 * 1024

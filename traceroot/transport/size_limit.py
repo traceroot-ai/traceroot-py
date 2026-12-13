@@ -17,8 +17,9 @@ from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
 logger = logging.getLogger(__name__)
 
-# Serialized size, before compression, so a request also stays under the compressed limit.
-MAX_REQUEST_BYTES = 16 * 1024 * 1024
+# Serialized size, before compression. 1 MiB under the 16 MiB compressed limit, because gzip can
+# make incompressible data slightly larger (about 0.03%), and far under the 32 MiB decompressed one.
+MAX_REQUEST_BYTES = 15 * 1024 * 1024
 
 # Generous per-item allowances for protobuf framing, ids, timestamps and enum fields, so the
 # estimate stays above the encoded size; measured against encode_spans in the tests.
@@ -51,6 +52,11 @@ def _attributes_size(attributes: Mapping[str, Any] | None) -> int:
     )
 
 
+def _trace_state_size(context: Any) -> int:
+    trace_state = getattr(context, "trace_state", None)
+    return _text_size(trace_state.to_header()) if trace_state else 0
+
+
 def estimated_size(span: ReadableSpan) -> int:
     """An upper bound on the span's serialized size, without encoding it.
 
@@ -58,6 +64,7 @@ def estimated_size(span: ReadableSpan) -> int:
     hundred bytes counted per span, so the sum of a batch's estimates bounds its request too.
     """
     size = _SPAN_OVERHEAD + _text_size(span.name or "") + _attributes_size(span.attributes)
+    size += _trace_state_size(span.context)
     if span.resource is not None:
         size += _ITEM_OVERHEAD + _attributes_size(span.resource.attributes)
     scope = span.instrumentation_scope
@@ -67,7 +74,7 @@ def estimated_size(span: ReadableSpan) -> int:
     for event in span.events:
         size += _ITEM_OVERHEAD + _text_size(event.name or "") + _attributes_size(event.attributes)
     for link in span.links:
-        size += _ITEM_OVERHEAD + _attributes_size(link.attributes)
+        size += _ITEM_OVERHEAD + _attributes_size(link.attributes) + _trace_state_size(link.context)
     description = span.status.description if span.status else None
     if description:
         size += _text_size(description)
