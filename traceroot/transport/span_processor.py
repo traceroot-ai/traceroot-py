@@ -6,11 +6,13 @@ OpenTelemetry's BatchSpanProcessor with traceroot-specific configuration.
 
 import logging
 import os
+import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import cache
 from typing import Any
 
 from openinference.instrumentation import OITracer, suppress_tracing
@@ -200,7 +202,7 @@ def allow_local_capture() -> Iterator[None]:
     Only for an eval usage scope whose spans go to a provider that exports nothing: instrumentors
     build their spans again, and the sampler and processor below still drop any that reach a
     traceroot exporter, because they read the marker too. An app's own instrumentors still build
-    nothing, so a local run sends nothing to the app's exporters either: see
+    nothing if they read the flag, so a local run sends the app's exporters nothing more: see
     :func:`build_local_spans_only_on`. OpenTelemetry's older spelling of the flag stays set for the
     instrumentors that read it and name their tracer some other way.
     """
@@ -214,16 +216,14 @@ def allow_local_capture() -> Iterator[None]:
         detach(token)
 
 
-# An instrumentor names its tracer after its own package, in one of these two namespaces.
-_INSTRUMENTOR_SCOPES = ("openinference.instrumentation", "opentelemetry.instrumentation")
-
 # The span processor of the provider a local run counts LLM usage on. A tracer holds its provider's
 # span processor, not the provider, so that is what tells one provider's tracers from another's.
 _capture_processor: Any = None
 
 
 def build_local_spans_only_on(provider: Any) -> None:
-    """Let instrumentors build spans inside a local eval run only for ``provider``'s tracers.
+    """Let instrumentors that tracing suppression stops build spans inside a local eval run again, but
+    only for ``provider``'s tracers.
 
     An instrumentor reads the suppression flag before it reaches a tracer, so the flag can't be
     lifted for one provider alone. Every span is started by the SDK's tracer, and that is where an
@@ -240,10 +240,11 @@ def build_local_spans_only_on(provider: Any) -> None:
 def _start_span_in_local_run(
     wrapped: Callable[..., Any], instance: Any, args: Any, kwargs: Any
 ) -> Any:
-    """Build nothing for an app's instrumentor, and keep the capture spans out of the app's traces.
+    """Build nothing for an app's instrumentor that the run suppresses, and keep the capture spans out
+    of the app's traces.
 
-    Spans the app writes by hand are built as ever. They get the parent they would have if the run
-    captured nothing: the nearest span above them that isn't a capture span.
+    Any other span of the app's is built as ever. It gets the parent it would have if the run
+    captured nothing: the nearest span above it that isn't a capture span.
     """
     if not get_value(_LOCAL_EVAL_RUN_KEY):
         return wrapped(*args, **kwargs)
@@ -253,7 +254,7 @@ def _start_span_in_local_run(
         app_parent = getattr(parent, "_traceroot_app_parent", parent)
         if instance.span_processor is _capture_processor:
             span = wrapped(name, context, *rest, **options)
-        elif _is_instrumentors(instance):
+        elif _is_suppressed(instance):
             span = NonRecordingSpan(parent.get_span_context())
         else:
             context = otel_trace.set_span_in_context(app_parent, context)
@@ -264,12 +265,25 @@ def _start_span_in_local_run(
     return start(*args, **kwargs)
 
 
-def _is_instrumentors(tracer: Any) -> bool:
-    # OpenInference's tracer builds nothing while tracing is suppressed, whoever uses it.
+def _is_suppressed(tracer: Any) -> bool:
+    """Whether the spans of ``tracer``, on a provider of the app's, stop while tracing is suppressed:
+    OpenInference's tracer, and those of instrumentors that read the flag a usage scope lifts."""
     if isinstance(tracer, OITracer):
         return True
     scope = getattr(tracer, "_instrumentation_scope", None)
-    return scope is not None and any(name in scope.name for name in _INSTRUMENTOR_SCOPES)
+    return scope is not None and _reads_suppression_flag(scope.name)
+
+
+@cache
+def _reads_suppression_flag(scope: str) -> bool:
+    """Whether the package that named its tracer ``scope``, after itself, imports the flag. One that
+    never reads it, such as a template engine's instrumentor, exports from a suppressed run too."""
+    package = ".".join(scope.split(".")[:3])
+    return any(
+        "_SUPPRESS_INSTRUMENTATION_KEY" in getattr(module, "__dict__", {})
+        for name, module in list(sys.modules.items())
+        if name == package or name.startswith(f"{package}.")
+    )
 
 
 # Anthropic's SDK (>=1.14.0) starts a span of its own for each API call, on the global tracer
@@ -298,7 +312,7 @@ def mark_recorded_by(span: Span | None) -> Iterator[None]:
         _recording_span.reset(token)
 
 
-def _is_duplicate_native_span(span: ReadableSpan) -> bool:
+def is_duplicate_native_span(span: ReadableSpan) -> bool:
     recording = _recording_span.get()
     # A call whose integration span is not recorded keeps its native span: it is the only record.
     if recording is None or not recording.is_recording():
@@ -456,7 +470,7 @@ class TracerootSpanProcessor(BatchSpanProcessor):
     def on_start(self, span, parent_context=None):
         if self._shut_down:
             return
-        if in_local_eval_run() or _is_duplicate_native_span(span):
+        if in_local_eval_run() or is_duplicate_native_span(span):
             with self._paths_lock:
                 self._local_eval_span_ids[span.context.span_id] = None
             return

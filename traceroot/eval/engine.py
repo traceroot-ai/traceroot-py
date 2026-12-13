@@ -1131,7 +1131,7 @@ async def _run_async_inner(
                 _next(item, duration_ms)
 
     # Usage is recorded only when this run can see its LLM calls; otherwise every usage is None.
-    capture_usage = _usage.capture_active(local)
+    capture_usage = _usage.start_capture(local)
 
     semaphore = asyncio.Semaphore(max_concurrency)
     # Reuse the process-wide bounded pool (not a fresh per-run one) so timed-out, uncancellable sync

@@ -156,6 +156,12 @@ _BUILTIN_REGISTRY: dict[Integration, InstrumentorEntry] = {
 }
 
 
+# These write to the global provider, whichever one they are given.
+USES_GLOBAL_PROVIDER = frozenset(
+    {Integration.AUTOGEN, Integration.PYDANTIC_AI, Integration.AGENT_FRAMEWORK}
+)
+
+
 def _is_package_installed(package_name: str) -> bool:
     """Check if a Python package is installed."""
     try:

@@ -13,7 +13,7 @@ import time
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -44,6 +44,7 @@ from traceroot.transport.span_processor import (
     allow_local_capture,
     build_local_spans_only_on,
     mark_local_eval_run,
+    mark_recorded_by,
 )
 
 KIND = "openinference.span.kind"
@@ -117,6 +118,23 @@ class TestReadCall:
     def test_float_token_count_is_rounded_half_up(self):
         assert _call(**{PROMPT: 2.5})["input_tokens"] == 3
         assert _call(**{PROMPT: 2.4})["input_tokens"] == 2
+
+    @pytest.mark.parametrize(
+        "attrs",
+        [
+            {KIND: "EMBEDDING", PROMPT: 9},
+            {"gen_ai.operation.name": "embeddings", "gen_ai.usage.input_tokens": 9},
+        ],
+    )
+    def test_an_embedding_has_an_output_of_zero(self, attrs):
+        call = _call(**attrs)
+        assert (call["input_tokens"], call["output_tokens"], call["total_tokens"]) == (9, 0, 9)
+        reported_nothing = _call(**{KIND: "EMBEDDING"})
+        assert reported_nothing["output_tokens"] is None
+
+    def test_a_decisions_own_token_counts_are_read(self):
+        call = _call(**{"decision.token_count.input": 12, "decision.token_count.output": 4})
+        assert (call["input_tokens"], call["output_tokens"], call["total_tokens"]) == (12, 4, 16)
 
     def test_total_falls_back_to_input_plus_output_only_when_both_present(self):
         assert _call(**{PROMPT: 3, COMPLETION: 4})["total_tokens"] == 7
@@ -560,6 +578,72 @@ class TestCollector:
                 pass
         assert case.take()["task"]["input_tokens"] == 20
 
+    @pytest.mark.parametrize(
+        ("attrs", "calls"),
+        [
+            ({KIND: "EMBEDDING"}, 1),
+            ({KIND: "DECISION"}, 1),
+            ({"traceroot.span.type": "decision"}, 1),
+            ({"gen_ai.operation.name": "chat"}, 1),
+            ({"gen_ai.operation.name": "embeddings"}, 1),
+            ({"gen_ai.request.model": "m"}, 1),
+            # The kind a span declares comes before what its other attributes suggest.
+            ({"traceroot.span.type": "span", KIND: "LLM"}, 0),
+            ({KIND: "CHAIN", "llm.model_name": "m"}, 0),
+            ({"gen_ai.operation.name": "invoke_agent", "gen_ai.request.model": "m"}, 0),
+            ({"gen_ai.operation.name": "retrieval"}, 0),
+        ],
+        ids=lambda value: "-".join(value.values()) if isinstance(value, dict) else None,
+    )
+    def test_a_span_is_a_call_when_traceroot_stores_it_as_one(self, tracer, attrs, calls):
+        case = usage.CaseUsage("c")
+        with (
+            usage.scope(case, usage.TASK),
+            tracer.start_as_current_span("span", attributes=attrs),
+        ):
+            pass
+        assert case.take()["task"]["llm_calls"] == calls
+
+    def test_an_embedding_seen_twice_counts_once(self, tracer):
+        case = usage.CaseUsage("c")
+        embedding = {KIND: "EMBEDDING", PROMPT: 9}
+        with (
+            usage.scope(case, usage.TASK),
+            tracer.start_as_current_span("framework", attributes=embedding),
+            tracer.start_as_current_span("client", attributes=embedding),
+        ):
+            pass
+        assert case.take()["task"] == _bucket(
+            llm_calls=1, **_covered(1, input_tokens=9, output_tokens=0, total_tokens=9)
+        )
+
+    def test_the_totals_on_an_agents_step_are_its_calls_not_its_own(self, tracer):
+        # TraceRoot leaves them off too, so a step whose only call is a sub-agent's isn't a call.
+        case = usage.CaseUsage("c")
+        step = {"gen_ai.operation.name": "agent_step", "gen_ai.request.model": "m"}
+        with (
+            usage.scope(case, usage.TASK),
+            tracer.start_as_current_span("step", attributes={**step, PROMPT: 20, COST: 0.5}),
+            tracer.start_as_current_span("tool", attributes={KIND: "TOOL"}),
+            _llm(tracer, **{PROMPT: 20}),
+        ):
+            pass
+        assert case.take()["task"] == _bucket(llm_calls=1, **_covered(1, input_tokens=20))
+
+    def test_a_clients_own_span_for_a_recorded_call_is_left_out(self, provider, tracer):
+        # Anthropic's client starts one on the global provider. TraceRoot's export drops it when an
+        # integration records the call, so it isn't a second call here either.
+        case = usage.CaseUsage("c")
+        native = provider.get_tracer("com.anthropic.sdk.python")
+        with (
+            usage.scope(case, usage.TASK),
+            _llm(tracer, **{PROMPT: 5}) as recorded,
+            mark_recorded_by(recorded),
+        ):
+            beside = trace.set_span_in_context(trace.INVALID_SPAN)
+            native.start_span("chat", beside, attributes={"gen_ai.operation.name": "chat"}).end()
+        assert case.take()["task"] == _bucket(llm_calls=1, **_covered(1, input_tokens=5))
+
     def test_judge_span_typed_llm_counts(self, tracer):
         case = usage.CaseUsage("c")
         with (
@@ -666,12 +750,15 @@ class TestLocalRunGuards:
         [
             ("openinference.instrumentation.anthropic", True),
             ("my.app", True),  # its own spans, written with OpenInference's tracer
-            ("opentelemetry.instrumentation.anthropic", False),
+            ("opentelemetry.instrumentation.fake_llm.v1", False),
         ],
     )
     def test_an_apps_own_instrumentor_exports_nothing_during_a_local_run(
-        self, provider, scope, openinference
+        self, provider, scope, openinference, monkeypatch
     ):
+        reads_the_flag = ModuleType("opentelemetry.instrumentation.fake_llm")
+        reads_the_flag._SUPPRESS_INSTRUMENTATION_KEY = _SUPPRESS_INSTRUMENTATION_KEY
+        monkeypatch.setitem(sys.modules, reads_the_flag.__name__, reads_the_flag)
         exported = InMemorySpanExporter()
         private = TracerProvider()
         private.add_span_processor(SimpleSpanProcessor(exported))
@@ -701,6 +788,20 @@ class TestLocalRunGuards:
         # Outside the local run the app's provider exports as before.
         tracer_of(private).start_span("later").end()
         assert [span.name for span in exported.get_finished_spans()] == ["later"]
+        private.shutdown()
+
+    def test_an_instrumentor_that_never_reads_the_flag_exports_as_ever(self, provider, monkeypatch):
+        # A template engine's, say. Suppressing tracing doesn't stop it, so capture doesn't either.
+        name = "opentelemetry.instrumentation.fake_templates"
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+        exported = InMemorySpanExporter()
+        private = TracerProvider()
+        private.add_span_processor(SimpleSpanProcessor(exported))
+        build_local_spans_only_on(provider)
+        case = usage.CaseUsage("c", local=True)
+        with mark_local_eval_run(), usage.scope(case, usage.TASK):
+            private.get_tracer(name).start_span("render").end()
+        assert [span.name for span in exported.get_finished_spans()] == ["render"]
         private.shutdown()
 
     def test_an_apps_hand_written_spans_know_nothing_of_the_capture(self, provider):
@@ -903,16 +1004,42 @@ class TestClientWiring:
             client = TracerootClient(
                 api_key="",
                 enabled=False,
+                integrations=[Integration.OPENAI, Integration.PYDANTIC_AI],
+                git_repo="o/r",
+                git_ref="x",
+            )
+            assert client.enabled is False
+            assert client._capture_only is True
+            assert client._span_processor is None
+            assert client._instrumented == [Integration.OPENAI]
+            set_global.assert_not_called()  # the app may still install its own
+
+            client.start_usage_capture()
+        assert client._instrumented == [Integration.OPENAI, Integration.PYDANTIC_AI]
+        assert client._provider._active_span_processor._span_processors == (usage.collector(),)
+        set_global.assert_called_once_with(client._provider)
+
+    def test_the_capture_provider_records_every_call_and_all_its_attributes(self, monkeypatch):
+        monkeypatch.setenv("OTEL_TRACES_SAMPLER", "parentbased_always_off")
+        monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "128")
+        with usage.armed():
+            client = TracerootClient(
+                api_key="",
+                enabled=False,
                 integrations=[Integration.OPENAI],
                 git_repo="o/r",
                 git_ref="x",
             )
-        assert client.enabled is False
-        assert client._capture_only is True
-        assert client._span_processor is None
-        assert client._instrumented == [Integration.OPENAI]
-        assert client._provider._active_span_processor._span_processors == (usage.collector(),)
-        set_global.assert_called_once_with(client._provider)
+        usage.attach(client._provider)
+        case = usage.CaseUsage("c")
+        with (
+            usage.scope(case, usage.TASK),
+            _llm(client._provider.get_tracer("test")) as span,
+        ):
+            for i in range(300):
+                span.set_attribute(f"llm.input_messages.{i}.message.content", "hi")
+            span.set_attribute(PROMPT, 7)
+        assert case.take()["task"] == _bucket(llm_calls=1, **_covered(1, input_tokens=7))
 
     @pytest.fixture
     def openai_instrumentor(self):
@@ -924,9 +1051,9 @@ class TestClientWiring:
             instrumentor.uninstrument()
 
     @staticmethod
-    def _captures(enabled, app=lambda: None):
+    def _captures(enabled, app=lambda: None, after=lambda: None):
         """Whether a run captures usage when the app does ``app()`` before traceroot.initialize()
-        instruments OpenAI."""
+        instruments OpenAI, and ``after()`` after it."""
         current = [trace.ProxyTracerProvider()]
         with (
             patch("opentelemetry.trace.get_tracer_provider", side_effect=lambda: current[0]),
@@ -947,7 +1074,8 @@ class TestClientWiring:
                 git_ref="x",
             )
             assert client._instrumented == [Integration.OPENAI]  # what llm_judge reads
-            return usage.capture_active(local=not enabled)
+            after()
+            return usage.start_capture(local=not enabled)
 
     @pytest.mark.parametrize("enabled", [True, False], ids=["uploaded", "local"])
     def test_an_app_that_instrumented_first_on_the_global_provider_is_captured(
@@ -974,6 +1102,25 @@ class TestClientWiring:
             openai_instrumentor.instrument(tracer_provider=host)
 
         assert self._captures(True, app) is True
+
+    def test_an_app_that_installs_its_provider_after_initialize_keeps_it(self, openai_instrumentor):
+        host = TracerProvider()
+        seen = []
+
+        def after():
+            trace.set_tracer_provider(host)
+            seen.append(trace.get_tracer_provider())
+
+        assert self._captures(False, after=after) is False
+        assert seen == [host]
+        assert traceroot._client._provider not in usage._attached
+
+    @pytest.mark.parametrize("enabled", [True, False], ids=["uploaded", "local"])
+    def test_not_captured_when_opentelemetry_is_switched_off(
+        self, openai_instrumentor, monkeypatch, enabled
+    ):
+        monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
+        assert self._captures(enabled) is False
 
     @pytest.mark.parametrize("enabled", [True, False], ids=["uploaded", "local"])
     def test_a_library_whose_version_the_instrumentor_refused_is_not_captured(

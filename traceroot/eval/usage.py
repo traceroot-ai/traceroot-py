@@ -5,11 +5,11 @@ span processor) hands every span started in that scope to the case, which sums i
 its ``task`` and ``scorers`` buckets once it completes. Usage is never inferred from what a task
 returns.
 
-Capture is opt-in per process: the evaluation runner arms it around a suite (``armed()``). An
-armed client adds the collector to its provider, and a client that does not export (a local run)
-builds a provider whose only job is to feed the collector. ``capture_active()`` says whether a run
-can see its LLM calls at all; when it can't, every usage field is ``None`` ("not captured"), never
-zeros, since 0 would read as "made no LLM calls".
+Capture is opt-in per process: the evaluation runner arms it around a suite (``armed()``). An armed
+client adds the collector to its provider, and a client that does not export (a local run) builds a
+provider whose only job is to feed the collector, used from the run's start (``start_capture()``).
+``capture_active()`` says whether a run can see its LLM calls at all; when it can't, every usage
+field is ``None`` ("not captured"), never zeros, since 0 would read as "made no LLM calls".
 """
 
 from __future__ import annotations
@@ -26,20 +26,47 @@ from typing import Any
 from opentelemetry import trace
 from opentelemetry.sdk.trace import SpanProcessor
 
-# Attribute names, first valid one wins per field (never summed across conventions).
-_INPUT_KEYS = ("llm.token_count.prompt", "gen_ai.usage.input_tokens")
-_OUTPUT_KEYS = ("llm.token_count.completion", "gen_ai.usage.output_tokens")
+from traceroot.transport.span_processor import allow_local_capture, is_duplicate_native_span
+
+# Attribute names, first valid one wins per field (never summed across conventions). They are the
+# ones TraceRoot reads, in its order.
+_INPUT_KEYS = (
+    "llm.token_count.prompt",
+    "gen_ai.usage.input_tokens",
+    "gen_ai.usage.prompt_tokens",
+    "decision.token_count.input",
+)
+_OUTPUT_KEYS = (
+    "llm.token_count.completion",
+    "gen_ai.usage.output_tokens",
+    "gen_ai.usage.completion_tokens",
+    "decision.token_count.output",
+)
 _TOTAL_KEYS = ("llm.token_count.total",)
 _CACHE_READ_KEYS = (
     "llm.token_count.prompt_details.cache_read",
+    "gen_ai.usage.cache_read.input_tokens",
     "gen_ai.usage.cache_read_input_tokens",
+    "gen_ai.usage.input_cached_tokens",
+    "gen_ai.usage.details.cache_read_tokens",
+    "gen_ai.usage.cache_read_tokens",
+    "gen_ai.usage.details.cache_read_input_tokens",
 )
 _CACHE_WRITE_KEYS = (
     "llm.token_count.prompt_details.cache_write",
     "llm.token_count.prompt_details.cache_creation",
+    "gen_ai.usage.cache_creation.input_tokens",
     "gen_ai.usage.cache_creation_input_tokens",
+    "gen_ai.usage.cache_write_input_tokens",
+    "gen_ai.usage.details.cache_write_tokens",
+    "gen_ai.usage.details.cache_creation_input_tokens",
 )
-_REASONING_KEYS = ("llm.token_count.completion_details.reasoning",)
+_REASONING_KEYS = (
+    "llm.token_count.completion_details.reasoning",
+    "gen_ai.usage.reasoning_tokens",
+    "gen_ai.usage.output_details.reasoning_tokens",
+    "gen_ai.usage.details.reasoning_tokens",
+)
 _COST_KEY = "llm.cost.total"
 
 _TOKEN_FIELDS = (
@@ -96,9 +123,16 @@ def _first_token(attrs: Mapping[str, Any], keys: tuple[str, ...]) -> int | None:
 def read_call(attrs: Mapping[str, Any]) -> dict[str, Any]:
     """The usage one LLM span reports: each token field and the cost, None where absent. The total
     is the reported one, else input + output when both are reported; a missing count is never
-    filled with 0."""
+    filled with 0. An embedding has no output, so its output is 0 once it reports its input.
+
+    A span for an agent or one of its steps repeats the usage of the calls beneath it, so it reads
+    as having reported nothing."""
+    if str(attrs.get("gen_ai.operation.name")).lower() in ("invoke_agent", "agent_step"):
+        attrs = {}
     input_tokens = _first_token(attrs, _INPUT_KEYS)
     output_tokens = _first_token(attrs, _OUTPUT_KEYS)
+    if output_tokens is None and input_tokens is not None and _is_embedding(attrs):
+        output_tokens = 0
     total_tokens = _first_token(attrs, _TOTAL_KEYS)
     if total_tokens is None and input_tokens is not None and output_tokens is not None:
         total_tokens = input_tokens + output_tokens
@@ -217,13 +251,13 @@ class CaseUsage:
     """Records the spans one case starts, from its creation until ``take()``, which closes the case
     and sums its LLM calls, split by role.
 
-    Each model call counts once. A model-call span (LLM) wraps a call only when that call is reached
-    without passing a TOOL or AGENT span. A span that wraps a call is not a call of its own: two
-    instrumentors on one call count once, and a step around several calls counts as those calls. A
-    call beneath a tool or an agent is another call, made while the span above it stayed open
-    (Google ADK runs its tools and sub-agents that way), so that span is a call of its own if it
-    reported usage or a price, and isn't counted if it reported neither. AGENT, CHAIN and TOOL spans
-    never count, whatever token totals they carry.
+    Each model call counts once, embeddings and decisions included. A model-call span wraps a call
+    only when that call is reached without passing a TOOL or AGENT span. A span that wraps a call is
+    not a call of its own: two instrumentors on one call count once, and a step around several calls
+    counts as those calls. A call beneath a tool or an agent is another call, made while the span
+    above it stayed open (Google ADK runs its tools and sub-agents that way), so that span is a call
+    of its own if it reported usage or a price, and isn't counted if it reported neither. AGENT,
+    CHAIN and TOOL spans never count, whatever token totals they carry.
 
     A counted call keeps the usage it reported. One that reported no tokens, or no price, takes them
     from its sole wrapper: its nearest LLM ancestor in the same role, provided that ancestor wraps
@@ -264,9 +298,10 @@ class CaseUsage:
             self._open.discard(span_id)
             if self._closed:
                 return
-            if _is_llm_span(attrs):
+            kind = _span_kind(attrs)
+            if kind == "LLM":
                 self._calls[span_id] = read_call(attrs)
-            elif _is_tool_or_agent_span(attrs):
+            elif kind in ("TOOL", "AGENT"):
                 self._nested_work.add(span_id)
 
     def take(self) -> dict[str, Any]:
@@ -339,8 +374,6 @@ def scope(case: CaseUsage | None, role: str) -> Iterator[None]:
     token = _SCOPE.set((case, role))
     try:
         if case.local:
-            from traceroot.transport.span_processor import allow_local_capture
-
             with allow_local_capture():
                 yield
         else:
@@ -352,18 +385,53 @@ def scope(case: CaseUsage | None, role: str) -> Iterator[None]:
 # =============================================================================
 # Span processor
 # =============================================================================
-def _is_llm_span(attrs: Mapping[str, Any]) -> bool:
-    return (
-        attrs.get("openinference.span.kind") == "LLM" or attrs.get("traceroot.span.type") == "llm"
+# The kinds TraceRoot tells apart here: a model call, work of its own, and any other span. It stores
+# an embedding as an LLM call, and a decision is a model call too.
+_TYPE_KINDS = {
+    "LLM": "LLM",
+    "DECISION": "LLM",
+    "TOOL": "TOOL",
+    "AGENT": "AGENT",
+    **dict.fromkeys(("SPAN", "EVALUATION", "TASK", "SCORER"), "SPAN"),
+}
+_OPENINFERENCE_KINDS = {
+    "LLM": "LLM",
+    "EMBEDDING": "LLM",
+    "DECISION": "LLM",
+    "TOOL": "TOOL",
+    "AGENT": "AGENT",
+    "CHAIN": "SPAN",
+}
+_OPERATION_KINDS = {
+    "chat": "LLM",
+    "text_completion": "LLM",
+    "embeddings": "LLM",
+    "execute_tool": "TOOL",
+    "invoke_agent": "AGENT",
+}
+_MODEL_KEYS = ("gen_ai.system", "gen_ai.request.model", "llm.model_name", "traceroot.llm.model")
+_TOOL_KEYS = ("gen_ai.tool.call.arguments", "gen_ai.tool.call.result")
+
+
+def _span_kind(attrs: Mapping[str, Any]) -> str:
+    """The span's kind, read from the attributes TraceRoot reads it from, in the same order."""
+    kind = (
+        _TYPE_KINDS.get(str(attrs.get("traceroot.span.type")).upper())
+        or _OPENINFERENCE_KINDS.get(str(attrs.get("openinference.span.kind")).upper())
+        or _OPERATION_KINDS.get(str(attrs.get("gen_ai.operation.name")).lower())
     )
+    if kind is None and any(attrs.get(key) for key in _MODEL_KEYS):
+        kind = "LLM"
+    if kind is None and any(attrs.get(key) is not None for key in _TOOL_KEYS):
+        kind = "TOOL"
+    return kind or "SPAN"
 
 
-def _is_tool_or_agent_span(attrs: Mapping[str, Any]) -> bool:
-    """Read from the attributes, and in the order, that TraceRoot reads a span's kind from."""
-    kind = attrs.get("traceroot.span.type") or attrs.get("openinference.span.kind")
-    if kind:
-        return str(kind).upper() in ("TOOL", "AGENT")
-    return attrs.get("gen_ai.operation.name") in ("execute_tool", "invoke_agent")
+def _is_embedding(attrs: Mapping[str, Any]) -> bool:
+    return (
+        str(attrs.get("openinference.span.kind")).upper() == "EMBEDDING"
+        or str(attrs.get("gen_ai.operation.name")).lower() == "embeddings"
+    )
 
 
 class UsageCollector(SpanProcessor):
@@ -376,7 +444,8 @@ class UsageCollector(SpanProcessor):
 
     def on_start(self, span: Any, parent_context: Any = None) -> None:
         current = _SCOPE.get()
-        if current is None:
+        # A client's own span for a call an integration records is left out of TraceRoot too.
+        if current is None or is_duplicate_native_span(span):
             return
         case, role = current
         span_id = span.context.span_id
@@ -457,10 +526,22 @@ def armed() -> Iterator[None]:
         _armed_depth -= 1
 
 
+def start_capture(local: bool) -> bool:
+    """Called as a run starts, once the evaluation and the app have set up what they need. Returns
+    ``capture_active``."""
+    import traceroot
+
+    client = getattr(traceroot, "_client", None)
+    if local and is_armed() and client is not None:
+        client.start_usage_capture()
+    return capture_active(local)
+
+
 def capture_active(local: bool) -> bool:
     """Whether a run can see its LLM calls: capture is armed, the client instrumented at least one
-    integration, the collector is on that client's provider, and the spans of every library it was
-    asked to instrument reach a provider the collector is on.
+    integration, the collector is on that client's provider, the spans of every library it was
+    asked to instrument reach a provider the collector is on, and OpenTelemetry isn't switched off
+    (``OTEL_SDK_DISABLED``).
 
     A local run suppresses tracing, which stops the integrations from building spans. The
     suppression is lifted inside a usage scope only when the client exports nothing (it built a
@@ -477,6 +558,8 @@ def capture_active(local: bool) -> bool:
         return False
     provider = getattr(client, "_provider", None)
     if provider is None or provider not in _attached:
+        return False
+    if isinstance(provider.get_tracer(__name__), trace.NoOpTracer):
         return False
     if not all(spans_reach(integration, _attached) for integration in client._instrumented):
         return False
