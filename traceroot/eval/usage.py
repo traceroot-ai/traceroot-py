@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import json
 import math
 import threading
 import weakref
@@ -26,6 +27,7 @@ from typing import Any
 from opentelemetry import trace
 from opentelemetry.sdk.trace import SpanProcessor
 
+from traceroot.span_attributes import SpanAttributes
 from traceroot.transport.span_processor import allow_local_capture, is_duplicate_native_span
 
 # Attribute names, first valid one wins per field (never summed across conventions). They are the
@@ -77,6 +79,8 @@ _TOKEN_FIELDS = (
     "cache_write_tokens",
     "reasoning_tokens",
 )
+# The counts ``update_current_span(usage=...)`` takes. It has no total.
+_MANUAL_FIELDS = tuple(field for field in _TOKEN_FIELDS if field != "total_tokens")
 # Each token sum and the cost carry the number of calls they cover, so a sum over fewer calls than
 # llm_calls reads as a lower bound instead of a complete figure.
 _COVERAGE = {field: f"llm_calls_with_{field}" for field in (*_TOKEN_FIELDS, "cost")}
@@ -120,31 +124,46 @@ def _first_token(attrs: Mapping[str, Any], keys: tuple[str, ...]) -> int | None:
     return None
 
 
+def _manual_usage(attrs: Mapping[str, Any]) -> dict[str, int]:
+    """The counts given to ``update_current_span(usage=...)``, which are stored as JSON. Empty
+    unless they have an input or an output."""
+    try:
+        usage = json.loads(attrs.get(SpanAttributes.LLM_USAGE) or "{}")
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    if not isinstance(usage, dict):
+        return {}
+    counts = {field: _token(usage.get(field)) for field in _MANUAL_FIELDS}
+    reported = {field: count for field, count in counts.items() if count is not None}
+    return reported if reported.keys() & {"input_tokens", "output_tokens"} else {}
+
+
 def read_call(attrs: Mapping[str, Any]) -> dict[str, Any]:
     """The usage one LLM span reports: each token field and the cost, None where absent. The total
     is the reported one, else input + output when both are reported; a missing count is never
     filled with 0. An embedding has no output, so its output is 0 once it reports its input.
 
-    A span for an agent or one of its steps repeats the usage of the calls beneath it, so it reads
-    as having reported nothing."""
+    The counts given to ``update_current_span(usage=...)`` are read last, for a span with neither
+    an input nor an output count among its attributes. A span for an agent or one of its steps
+    repeats the usage of the calls beneath it, so it reads as having reported nothing."""
     if str(attrs.get("gen_ai.operation.name")).lower() in ("invoke_agent", "agent_step"):
         attrs = {}
-    input_tokens = _first_token(attrs, _INPUT_KEYS)
-    output_tokens = _first_token(attrs, _OUTPUT_KEYS)
-    if output_tokens is None and input_tokens is not None and _is_embedding(attrs):
-        output_tokens = 0
-    total_tokens = _first_token(attrs, _TOTAL_KEYS)
-    if total_tokens is None and input_tokens is not None and output_tokens is not None:
-        total_tokens = input_tokens + output_tokens
-    return {
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "total_tokens": total_tokens,
+    call: dict[str, Any] = {
+        "input_tokens": _first_token(attrs, _INPUT_KEYS),
+        "output_tokens": _first_token(attrs, _OUTPUT_KEYS),
+        "total_tokens": _first_token(attrs, _TOTAL_KEYS),
         "cache_read_tokens": _first_token(attrs, _CACHE_READ_KEYS),
         "cache_write_tokens": _first_token(attrs, _CACHE_WRITE_KEYS),
         "reasoning_tokens": _first_token(attrs, _REASONING_KEYS),
         "cost": _cost(attrs.get(_COST_KEY)),
     }
+    if call["input_tokens"] is None and call["output_tokens"] is None:
+        call.update(_manual_usage(attrs))
+    if call["output_tokens"] is None and call["input_tokens"] is not None and _is_embedding(attrs):
+        call["output_tokens"] = 0
+    if call["total_tokens"] is None and None not in (call["input_tokens"], call["output_tokens"]):
+        call["total_tokens"] = call["input_tokens"] + call["output_tokens"]
+    return call
 
 
 def _has_usage(call: Mapping[str, Any]) -> bool:
@@ -418,6 +437,8 @@ def _span_kind(attrs: Mapping[str, Any]) -> str:
     kind = (
         _TYPE_KINDS.get(str(attrs.get("traceroot.span.type")).upper())
         or _OPENINFERENCE_KINDS.get(str(attrs.get("openinference.span.kind")).upper())
+        # An MCP tool call, on either side of the connection.
+        or ("TOOL" if str(attrs.get("mcp.method.name")).lower() == "tools/call" else None)
         or _OPERATION_KINDS.get(str(attrs.get("gen_ai.operation.name")).lower())
     )
     if kind is None and any(attrs.get(key) for key in _MODEL_KEYS):

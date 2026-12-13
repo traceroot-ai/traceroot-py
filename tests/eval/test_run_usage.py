@@ -50,6 +50,7 @@ from traceroot.transport.span_processor import (
 KIND = "openinference.span.kind"
 PROMPT = "llm.token_count.prompt"
 COMPLETION = "llm.token_count.completion"
+MANUAL = "traceroot.llm.usage"
 COST = "llm.cost.total"
 
 
@@ -135,6 +136,27 @@ class TestReadCall:
     def test_a_decisions_own_token_counts_are_read(self):
         call = _call(**{"decision.token_count.input": 12, "decision.token_count.output": 4})
         assert (call["input_tokens"], call["output_tokens"], call["total_tokens"]) == (12, 4, 16)
+
+    def test_manually_given_counts_are_read_last(self):
+        manual = json.dumps({"input_tokens": 7, "output_tokens": 2, "cache_read_tokens": 5})
+        call = _call(**{MANUAL: manual})
+        assert (call["input_tokens"], call["output_tokens"], call["total_tokens"]) == (7, 2, 9)
+        assert call["cache_read_tokens"] == 5
+        # A span with a count of its own keeps it, and isn't filled in from the others.
+        call = _call(**{PROMPT: 3, MANUAL: manual})
+        assert (call["input_tokens"], call["output_tokens"]) == (3, None)
+        assert call["cache_read_tokens"] is None
+        # An agent's step repeats the usage of the calls beneath it, however it was given.
+        assert (
+            _call(**{MANUAL: manual, "gen_ai.operation.name": "agent_step"})["input_tokens"] is None
+        )
+
+    @pytest.mark.parametrize(
+        "usage_json", ["", "not json", "[1]", '{"cache_read_tokens": 5}', '{"input_tokens": -1}']
+    )
+    def test_manual_counts_that_say_nothing_are_not_a_report(self, usage_json):
+        call = _call(**{MANUAL: usage_json})
+        assert {value for value in call.values()} == {None}
 
     def test_total_falls_back_to_input_plus_output_only_when_both_present(self):
         assert _call(**{PROMPT: 3, COMPLETION: 4})["total_tokens"] == 7
@@ -592,6 +614,7 @@ class TestCollector:
             ({KIND: "CHAIN", "llm.model_name": "m"}, 0),
             ({"gen_ai.operation.name": "invoke_agent", "gen_ai.request.model": "m"}, 0),
             ({"gen_ai.operation.name": "retrieval"}, 0),
+            ({"mcp.method.name": "tools/call", "gen_ai.request.model": "m"}, 0),
         ],
         ids=lambda value: "-".join(value.values()) if isinstance(value, dict) else None,
     )
