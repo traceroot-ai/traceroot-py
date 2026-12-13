@@ -38,6 +38,7 @@ from traceroot.env import (
     TRACEROOT_TIMEOUT,
 )
 from traceroot.span_attributes import SpanAttributes
+from traceroot.transport.size_limit import SizeLimitedExporter
 
 logger = logging.getLogger(__name__)
 
@@ -320,7 +321,8 @@ class TracerootSpanProcessor(BatchSpanProcessor):
 
         # Initialize parent BatchSpanProcessor
         super().__init__(
-            span_exporter=exporter,
+            # Split by size: a batch over the ingest limit would otherwise be rejected whole.
+            span_exporter=SizeLimitedExporter(exporter),
             max_export_batch_size=flush_at,
             schedule_delay_millis=int(flush_interval * 1000),
         )
