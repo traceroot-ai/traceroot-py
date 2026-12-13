@@ -10,6 +10,7 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
@@ -239,6 +240,14 @@ class TestStdlibTypes:
                 raise RuntimeError("no path")
 
         assert serialize_value(Broken()) == {"name": "broken"}
+
+    def test_magicmock_is_not_recorded_as_a_path(self):
+        # MagicMock's generated __fspath__ embeds id(self), so treating it as a path would make
+        # the output differ between otherwise identical mocks, and calling it records a call.
+        first, second = MagicMock(), MagicMock()
+        assert serialize_value(first) == serialize_value(second)
+        assert str(id(first)) not in json.dumps(serialize_value(first))
+        assert first.mock_calls == []
 
 
 # ---- Custom objects ----
