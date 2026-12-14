@@ -233,6 +233,15 @@ class LocalEvalSampler(Sampler):
         return f"LocalEvalSampler({self._inner.get_description()})"
 
 
+class _Flush:
+    """A force_flush() running on its helper thread."""
+
+    def __init__(self, started_at: float):
+        self.started_at = started_at
+        self.thread: threading.Thread
+        self.succeeded = False
+
+
 class TracerootSpanProcessor(BatchSpanProcessor):
     """OpenTelemetry span processor that exports spans to traceroot API.
 
@@ -344,7 +353,7 @@ class TracerootSpanProcessor(BatchSpanProcessor):
         # The flush started by force_flush() that may still be exporting after its caller stopped
         # waiting; a new force_flush() waits on it instead of starting another one.
         self._flush_lock = threading.Lock()
-        self._flush_thread: threading.Thread | None = None
+        self._flush: _Flush | None = None
         # Recording spans started inside a local=True eval run (joined host provider, whose sampler
         # is left alone): drop them at on_end so they never reach traceroot. Also holds the native
         # spans of a model call an integration records (see mark_recorded_by).
@@ -495,27 +504,32 @@ class TracerootSpanProcessor(BatchSpanProcessor):
         # export timeout, so an unreachable host would block the caller (a serverless handler that
         # flushes before it returns) for 30 s or more. Flush on a helper thread and stop waiting at
         # the deadline; the export carries on in the background.
-        deadline = time.monotonic() + max(timeout_millis, 0) / 1000
-        with self._flush_lock:
-            previous = self._flush_thread
-        if previous is not None and previous.is_alive():
-            previous.join(max(deadline - time.monotonic(), 0))
-            if previous.is_alive():
+        timeout_millis = max(timeout_millis, 0)
+        called_at = time.monotonic()
+        deadline = called_at + timeout_millis / 1000
+        while True:
+            # Check and start under one lock, so concurrent callers share a single helper.
+            with self._flush_lock:
+                flush = self._flush
+                if flush is None or not flush.thread.is_alive():
+                    flush = self._start_flush(timeout_millis)
+            flush.thread.join(max(deadline - time.monotonic(), 0))
+            if flush.thread.is_alive():
                 return False
+            if flush.started_at >= called_at:
+                return flush.succeeded
+            # An earlier flush finished: it may have missed spans queued since, so flush again.
 
-        result: list[bool] = []
+    def _start_flush(self, timeout_millis: int) -> "_Flush":
+        flush = _Flush(time.monotonic())
 
-        def _flush() -> None:
-            result.append(super(TracerootSpanProcessor, self).force_flush(timeout_millis))
+        def run() -> None:
+            flush.succeeded = super(TracerootSpanProcessor, self).force_flush(timeout_millis)
 
-        thread = threading.Thread(target=_flush, name="traceroot-flush", daemon=True)
-        with self._flush_lock:
-            self._flush_thread = thread
-        thread.start()
-        thread.join(max(deadline - time.monotonic(), 0))
-        if thread.is_alive():
-            return False
-        return bool(result and result[0])
+        flush.thread = threading.Thread(target=run, name="traceroot-flush", daemon=True)
+        self._flush = flush
+        flush.thread.start()
+        return flush
 
     @property
     def flush_at(self) -> int:

@@ -5,6 +5,7 @@ response for the exporter's full retry window (30 s per batch by default).
 """
 
 import socket
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -12,6 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
 from traceroot.client import TracerootClient
 from traceroot.transport.span_processor import TracerootSpanProcessor
@@ -126,3 +128,68 @@ def test_client_flush_without_processor_is_true():
     client = TracerootClient.__new__(TracerootClient)
     client._span_processor = None
     assert client.flush(timeout=1) is True
+
+
+def _slow_parent_flush(monkeypatch, seconds: float):
+    """Make the parent BatchSpanProcessor.force_flush slow, and count its calls."""
+    calls = []
+
+    def slow(self, timeout_millis=30000):
+        calls.append(time.monotonic())
+        time.sleep(seconds)
+        return True
+
+    monkeypatch.setattr(BatchSpanProcessor, "force_flush", slow)
+    return calls
+
+
+def test_concurrent_flushes_start_one_export(monkeypatch):
+    calls = _slow_parent_flush(monkeypatch, 0.5)
+    # Switch threads often so callers interleave between checking for and starting a helper.
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        for _ in range(5):
+            calls.clear()
+            processor = TracerootSpanProcessor(api_key="test-key", host_url="http://127.0.0.1:9")
+            start = threading.Barrier(16)
+            results = []
+
+            def caller(processor=processor, start=start, results=results):
+                start.wait()
+                results.append(processor.force_flush(100))
+
+            threads = [threading.Thread(target=caller) for _ in range(16)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            assert results == [False] * 16
+            assert len(calls) == 1
+            processor._flush.thread.join()
+    finally:
+        sys.setswitchinterval(interval)
+    monkeypatch.undo()
+
+
+def test_flush_waits_out_an_older_export_then_starts_its_own(monkeypatch):
+    # A flush that finds an older export still running may have spans queued after it began.
+    calls = _slow_parent_flush(monkeypatch, 0.3)
+    processor = TracerootSpanProcessor(api_key="test-key", host_url="http://127.0.0.1:9")
+    assert processor.force_flush(50) is False  # older export, still running
+    assert processor.force_flush(2000) is True
+    assert len(calls) == 2
+    monkeypatch.undo()
+    processor.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("timeout", "millis"),
+    [(-1, 0), (float("nan"), 0), (float("inf"), 24 * 60 * 60 * 1000), (0.25, 250)],
+)
+def test_client_flush_clamps_timeout(timeout, millis):
+    client = TracerootClient.__new__(TracerootClient)
+    client._span_processor = MagicMock()
+    client.flush(timeout=timeout)
+    client._span_processor.force_flush.assert_called_once_with(millis)
