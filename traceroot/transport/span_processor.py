@@ -7,6 +7,7 @@ OpenTelemetry's BatchSpanProcessor with traceroot-specific configuration.
 import logging
 import os
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -340,6 +341,10 @@ class TracerootSpanProcessor(BatchSpanProcessor):
         # stays registered after shutdown() and goes inert (best-effort: a callback already in
         # flight may still stamp attributes).
         self._shut_down = False
+        # The flush started by force_flush() that may still be exporting after its caller stopped
+        # waiting; a new force_flush() waits on it instead of starting another one.
+        self._flush_lock = threading.Lock()
+        self._flush_thread: threading.Thread | None = None
         # Recording spans started inside a local=True eval run (joined host provider, whose sampler
         # is left alone): drop them at on_end so they never reach traceroot. Also holds the native
         # spans of a model call an integration records (see mark_recorded_by).
@@ -486,7 +491,31 @@ class TracerootSpanProcessor(BatchSpanProcessor):
         # provider from flushing the processors registered after this one.
         if self._shut_down:
             return True
-        return super().force_flush(timeout_millis)
+        # Newer OTel batch processors ignore timeout_millis, and each batch can retry for the full
+        # export timeout, so an unreachable host would block the caller (a serverless handler that
+        # flushes before it returns) for 30 s or more. Flush on a helper thread and stop waiting at
+        # the deadline; the export carries on in the background.
+        deadline = time.monotonic() + max(timeout_millis, 0) / 1000
+        with self._flush_lock:
+            previous = self._flush_thread
+        if previous is not None and previous.is_alive():
+            previous.join(max(deadline - time.monotonic(), 0))
+            if previous.is_alive():
+                return False
+
+        result: list[bool] = []
+
+        def _flush() -> None:
+            result.append(super(TracerootSpanProcessor, self).force_flush(timeout_millis))
+
+        thread = threading.Thread(target=_flush, name="traceroot-flush", daemon=True)
+        with self._flush_lock:
+            self._flush_thread = thread
+        thread.start()
+        thread.join(max(deadline - time.monotonic(), 0))
+        if thread.is_alive():
+            return False
+        return bool(result and result[0])
 
     @property
     def flush_at(self) -> int:

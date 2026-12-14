@@ -142,10 +142,16 @@ def get_client() -> TracerootClient | None:
     return _client
 
 
-def flush() -> None:
-    """Flush all pending traces."""
+def flush(timeout: float | None = None) -> bool:
+    """Flush all pending traces, waiting at most ``timeout`` seconds (default 30).
+
+    Returns False if the flush didn't finish in time; the export then carries on in the
+    background. Pass a short timeout in a serverless handler so an unreachable traceroot
+    host can't hold up the response.
+    """
     if _client:
-        _client.flush()
+        return _client.flush(timeout)
+    return True
 
 
 def shutdown() -> None:

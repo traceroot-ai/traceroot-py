@@ -238,10 +238,18 @@ class TracerootClient:
         """Get the span processor for OTel integration."""
         return self._span_processor
 
-    def flush(self) -> None:
-        """Flush all pending traces."""
+    def flush(self, timeout: float | None = None) -> bool:
+        """Flush all pending traces, waiting at most ``timeout`` seconds (default 30).
+
+        Returns False if the flush didn't finish in time; the export then carries on in the
+        background. Pass a short timeout in a serverless handler so an unreachable traceroot
+        host can't hold up the response.
+        """
         if self._span_processor:
-            self._span_processor.force_flush()
+            if timeout is None:
+                return self._span_processor.force_flush()
+            return self._span_processor.force_flush(int(timeout * 1000))
+        return True
 
     def shutdown(self) -> None:
         """Shutdown the client gracefully."""
