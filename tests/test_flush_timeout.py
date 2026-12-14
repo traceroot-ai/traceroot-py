@@ -168,6 +168,7 @@ def test_concurrent_flushes_start_one_export(monkeypatch):
             assert results == [False] * 16
             assert len(calls) == 1
             processor._flush.thread.join()
+            processor.shutdown()
     finally:
         sys.setswitchinterval(interval)
     monkeypatch.undo()
