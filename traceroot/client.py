@@ -5,17 +5,12 @@ import logging
 import os
 
 from opentelemetry import trace
-from opentelemetry.sdk.environment_variables import (
-    OTEL_ATTRIBUTE_COUNT_LIMIT,
-    OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT,
-)
-from opentelemetry.sdk.trace import SpanLimits, TracerProvider
+from opentelemetry.sdk.trace import TracerProvider
 
 from traceroot.constants import (
     DEFAULT_FLUSH_AT,
     DEFAULT_FLUSH_INTERVAL,
     DEFAULT_HOST_URL,
-    DEFAULT_SPAN_ATTRIBUTE_COUNT_LIMIT,
     DEFAULT_TIMEOUT,
 )
 from traceroot.env import (
@@ -199,13 +194,7 @@ class TracerootClient:
                 "traceroot span processor to it instead of creating a new one."
             )
         else:
-            # None lets SpanLimits read OTEL_[SPAN_]ATTRIBUTE_COUNT_LIMIT when the user set one.
-            env_limit = any(
-                os.environ.get(var, "").strip()
-                for var in (OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT, OTEL_ATTRIBUTE_COUNT_LIMIT)
-            )
-            limit = None if env_limit else DEFAULT_SPAN_ATTRIBUTE_COUNT_LIMIT
-            self._provider = TracerProvider(span_limits=SpanLimits(max_span_attributes=limit))
+            self._provider = TracerProvider()
             if not isinstance(existing, trace.ProxyTracerProvider):
                 logger.warning(
                     "traceroot: the global TracerProvider (%s) is not an OpenTelemetry SDK "

@@ -1,6 +1,6 @@
 """Tests for auto-instrumentation registry and initialization."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
@@ -83,7 +83,7 @@ def test_langchain_instruments_with_only_langchain_core_installed(mock_installed
         )
 
     assert result == [Integration.LANGCHAIN]
-    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider, config=ANY)
 
 
 def test_dspy_accepts_legacy_distribution_name():
@@ -150,7 +150,7 @@ def test_integrations_with_enum_values(mock_installed):
         )
 
     assert result == [Integration.OPENAI]
-    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider, config=ANY)
 
 
 @patch("traceroot.instrumentation.registry._is_package_installed")
@@ -191,7 +191,7 @@ def test_crewai_integration_uses_crewai_instrumentor(mock_installed):
         )
 
     assert result == [Integration.CREWAI]
-    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider, config=ANY)
 
 
 @patch("traceroot.instrumentation.registry._is_package_installed")
@@ -260,7 +260,7 @@ def test_llamaindex_integration_uses_llamaindex_instrumentor(mock_installed):
 
     assert result == [Integration.LLAMA_INDEX]
     mock_cls.assert_called_once()
-    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider, config=ANY)
 
 
 @patch("traceroot.instrumentation.registry._is_package_installed")
@@ -387,7 +387,7 @@ def test_agno_integration_uses_agno_instrumentor(mock_installed):
         )
 
     assert result == [Integration.AGNO]
-    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider, config=ANY)
 
 
 @patch("traceroot.instrumentation.registry._is_package_installed")
@@ -434,7 +434,7 @@ def test_groq_integration_uses_groq_instrumentor(mock_installed):
         )
 
     assert result == [Integration.GROQ]
-    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider, config=ANY)
 
 
 @patch("traceroot.instrumentation.registry._is_package_installed")
@@ -481,7 +481,7 @@ def test_dspy_integration_uses_dspy_instrumentor(mock_installed):
         )
 
     assert result == [Integration.DSPY]
-    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider, config=ANY)
 
 
 @patch("traceroot.instrumentation.registry._is_package_installed")
@@ -528,7 +528,7 @@ def test_mistral_integration_uses_mistralai_instrumentor(mock_installed):
         )
 
     assert result == [Integration.MISTRAL]
-    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider, config=ANY)
 
 
 @patch("traceroot.instrumentation.registry._is_package_installed")
@@ -684,7 +684,9 @@ def test_pydantic_ai_can_be_requested_with_other_integrations(mock_installed):
 
     assert Integration.OPENAI in result
     assert Integration.PYDANTIC_AI in result
-    mock_openai_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+    mock_openai_instrumentor.instrument.assert_called_once_with(
+        tracer_provider=provider, config=ANY
+    )
     provider.add_span_processor.assert_called_once_with(mock_oi_processor)
     mock_agent_cls.instrument_all.assert_called_once_with()
 
@@ -715,7 +717,7 @@ def test_bedrock_integration_uses_bedrock_instrumentor(mock_installed):
         )
 
     assert result == [Integration.BEDROCK]
-    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider, config=ANY)
 
 
 @patch("traceroot.instrumentation.registry._is_package_installed")
@@ -822,3 +824,54 @@ def test_agent_framework_idempotent(mock_installed):
 
     assert provider.add_span_processor.call_count == 1
     assert mock_enable.call_count == 1
+
+
+def test_long_conversation_keeps_output_model_and_tokens_under_default_limit():
+    import httpx
+    from openai import OpenAI
+    from openinference.instrumentation.openai import OpenAIInstrumentor
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    completion = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "gpt-4o-mini",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "final answer"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 900, "completion_tokens": 5, "total_tokens": 905},
+    }
+    client = OpenAI(
+        api_key="test",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=completion))
+        ),
+    )
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    initialize_integrations(provider, [Integration.OPENAI])
+    try:
+        client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "user" if i % 2 == 0 else "assistant", "content": f"turn {i}"}
+                for i in range(200)
+            ],
+        )
+    finally:
+        OpenAIInstrumentor().uninstrument()
+
+    (span,) = exporter.get_finished_spans()
+    attrs = span.attributes
+    assert "final answer" in attrs["output.value"]
+    assert attrs["llm.model_name"] == "gpt-4o-mini"
+    assert attrs["llm.token_count.prompt"] == 900
+    assert attrs["llm.token_count.completion"] == 5
+    assert not [k for k in attrs if k.startswith(("llm.input_messages", "llm.output_messages"))]

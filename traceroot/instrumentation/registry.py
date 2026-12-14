@@ -175,6 +175,11 @@ def initialize_integrations(
     Returns:
         List of Integration values that were successfully instrumented.
     """
+    from openinference.instrumentation import TraceConfig
+
+    # TraceRoot reads input.value and output.value. The per-message attributes fill OTel's
+    # 128-attribute limit on long conversations and evict the output, model and token counts.
+    config = TraceConfig(hide_input_messages=True, hide_output_messages=True)
     instrumented: list[Integration] = []
 
     for instrument in integrations:
@@ -212,7 +217,7 @@ def initialize_integrations(
             module = importlib.import_module(entry.module_path)
             instrumentor_cls = getattr(module, entry.class_name)
             instrumentor = instrumentor_cls()
-            instrumentor.instrument(tracer_provider=tracer_provider)
+            instrumentor.instrument(tracer_provider=tracer_provider, config=config)
             logger.info("Instrumented %s via %s", instrument.value, entry.module_path)
             instrumented.append(instrument)
         except Exception:
