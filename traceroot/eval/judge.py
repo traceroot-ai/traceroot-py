@@ -7,6 +7,7 @@ lazily inside functions so importing this module never triggers a circular impor
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable
 from typing import Any
@@ -48,28 +49,80 @@ def _render_messages(messages: list[dict[str, str]], ctx: Any) -> list[dict[str,
 _NUMBER = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 
 
-def _parse_judge_output(text: str, output_type: str) -> float | str:
+# A number the judge labelled as its score: ``score: 0.7``, ``The score is 0.8``, ``**Score:** 0.7``,
+# optionally a percentage (``Score: 80%``). Any other number in prose (``step 2``, ``1 of the
+# fields``) is part of the explanation, not the verdict.
+_LABELLED_SCORE = re.compile(
+    rf"\bscore\b(?:[\s:=*]|\b(?:is|of|was)\b)*(?P<number>{_NUMBER.pattern})(?P<percent>%)?",
+    re.IGNORECASE,
+)
+_EXACT_SCORE = re.compile(rf"(?P<number>{_NUMBER.pattern})(?P<percent>%)?")
+
+
+def _validate_score_range(score_range: Any) -> tuple[float, float] | None:
+    if score_range is None:
+        return None
+    try:
+        low, high = score_range
+    except (TypeError, ValueError):
+        low = high = None
+    if (
+        isinstance(low, bool)
+        or isinstance(high, bool)
+        or not isinstance(low, int | float)
+        or not isinstance(high, int | float)
+        or not math.isfinite(low)
+        or not math.isfinite(high)
+        or low > high
+    ):
+        raise ValueError(
+            f"score_range must be a (low, high) pair of finite numbers with low <= high, "
+            f"got {score_range!r}"
+        )
+    return low, high
+
+
+def _parse_judge_output(
+    text: str, output_type: str, score_range: tuple[float, float] | None = None
+) -> float | str:
     """Parse a judge's response into a score.
 
     The judge contract is "reply with a single number and nothing else", so the response
-    itself is the number. To avoid the "first number wins" footgun (``Step 3: the score is
-    0.8`` must NOT become ``3``), we accept an exact numeric response, or a single unambiguous
-    number in prose, and otherwise raise -- a malformed/ambiguous response is an isolated
-    scorer error with the raw text preserved for diagnosis, never a wrong silent score.
+    itself is the number. A trailing ``%`` reads as a fraction (``80%`` is ``0.8``). To avoid
+    the "first number wins" footgun (``Step 3: the score is 0.8`` must NOT become ``3``), we
+    accept an exact numeric response, or a lone number in prose that follows the word "score"
+    (``Score: 0.7``), and otherwise raise -- a malformed/ambiguous response (``The answer skips
+    step 2``) is an isolated scorer error with the raw text preserved for diagnosis, never a
+    wrong silent score. With ``score_range=(low, high)``, a value outside it raises too.
     """
     if output_type == "classification":
         return (text or "").strip()
     stripped = (text or "").strip()
     candidate = stripped.rstrip(".")  # tolerate a trailing period on an exact answer
-    if _NUMBER.fullmatch(candidate):
-        return float(candidate)
-    numbers = _NUMBER.findall(stripped)
-    if len(numbers) == 1:
-        return float(numbers[0])
-    raise ValueError(
-        f"llm_judge: expected a single numeric score, found {len(numbers)} in model "
-        f"output: {stripped[:200]!r}"
-    )
+    match = _EXACT_SCORE.fullmatch(candidate)
+    if match is None:
+        numbers = _NUMBER.findall(stripped)
+        match = _LABELLED_SCORE.search(stripped) if len(numbers) == 1 else None
+        if match is None:
+            why = (
+                "the only number is not labelled 'score'"
+                if len(numbers) == 1
+                else f"found {len(numbers)}"
+            )
+            raise ValueError(
+                f"llm_judge: expected a single numeric score, {why} in model "
+                f"output: {stripped[:200]!r}"
+            )
+    value = float(match["number"])
+    if match["percent"]:
+        value /= 100
+    if score_range is not None and not score_range[0] <= value <= score_range[1]:
+        low, high = score_range
+        raise ValueError(
+            f"llm_judge: score {value:g} is outside the expected range [{low:g}, {high:g}] in "
+            f"model output: {stripped[:200]!r}"
+        )
+    return value
 
 
 def _provider_integration_traces(model: str) -> bool:
@@ -291,6 +344,7 @@ def _build_judge(
     complete: Callable | None,
     meta: dict,
     builder: Callable | None,
+    score_range: tuple[float, float] | None = None,
 ) -> _JudgeScorer:
     """Construct a (static or dynamic) judge callable that renders the prompt, invokes the model,
     parses the score, and traces the call. `builder` (dynamic) produces template variables or
@@ -343,7 +397,9 @@ def _build_judge(
         provider_traced = complete is None and _provider_integration_traces(model)
         invoke = _call if provider_traced else _call_instrumented
         text = invoke(rendered)
-        return Score(name, _parse_judge_output(text, output_type), comment=(text or "")[:2000])
+        return Score(
+            name, _parse_judge_output(text, output_type, score_range), comment=(text or "")[:2000]
+        )
 
     def make_dynamic(b: Callable) -> _JudgeScorer:
         return _build_judge(
@@ -354,6 +410,7 @@ def _build_judge(
             complete=complete,
             meta=meta,
             builder=b,
+            score_range=score_range,
         )
 
     return _JudgeScorer(
@@ -377,6 +434,7 @@ def llm_judge(
     value_type: str | None = None,
     required_inputs: list[str] | None = None,
     complete: Callable[[str, list[dict[str, str]]], str] | None = None,
+    score_range: tuple[float, float] | None = None,
 ) -> Callable:
     """A first-class LLM-judge scorer: its ``model`` + ``messages`` (the judge prompt) are
     carried as the reported definition, and calling it runs the judge over a case.
@@ -385,6 +443,10 @@ def llm_judge(
     placeholders sent verbatim in the manifest); at run time they are rendered per case and
     sent to the model. ``complete(model, messages) -> str`` overrides the model call (used in
     tests / custom providers); the default lazily dispatches to anthropic/openai.
+
+    ``score_range=(low, high)`` states the scale the judge scores on: a reply that parses to a
+    value outside it raises (an isolated scorer error) instead of being recorded. Default
+    ``None`` accepts any number.
     """
     from traceroot.eval.scorers import (
         DIRECTIONS,
@@ -403,6 +465,7 @@ def llm_judge(
         raise ValueError(f"direction must be one of {DIRECTIONS}, got {direction!r}")
     if required_inputs is not None:
         required_inputs = _validate_required_inputs(required_inputs)
+    score_range = _validate_score_range(score_range)
     # `rubric` is a shorthand for a system instruction that grades the output; `messages` is the full
     # authored template. Exactly one source of the prompt is required (no empty function needed).
     if messages is None and rubric is not None:
@@ -414,6 +477,9 @@ def llm_judge(
         raise ValueError("llm_judge requires `messages` or `rubric`")
     # The judge's declarative config IS its versioned source: hash it deterministically. An explicit
     # `version` still wins.
+    # `score_range` changes which replies are accepted, so it versions the judge too -- but only when
+    # set, so every existing judge keeps the version it already had.
+    range_config = {} if score_range is None else {"score_range": list(score_range)}
     resolved_version = version or _config_revision(
         model=model,
         messages=messages,
@@ -422,6 +488,7 @@ def llm_judge(
         direction=direction,
         value_type=value_type,
         metadata=metadata,
+        **range_config,
     )
     meta = {
         k: v
@@ -450,4 +517,5 @@ def llm_judge(
         complete=complete,
         meta=meta,
         builder=None,
+        score_range=score_range,
     )
