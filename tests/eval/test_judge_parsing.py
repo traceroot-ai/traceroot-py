@@ -5,7 +5,7 @@ preserved, never a wrong silent score."""
 import pytest
 
 from traceroot.eval import Scorer, evaluate
-from traceroot.eval.scorers import _parse_judge_output, scorer_metadata
+from traceroot.eval.scorers import _declared, _parse_judge_output, scorer_metadata
 from traceroot.eval.transport import FakeTransport
 
 
@@ -101,6 +101,9 @@ def test_score_range_leaves_existing_judge_versions_unchanged():
 
     assert version(base) == version(same)
     assert len({version(base), version(ranged), version(other)}) == 3
+    # The range is recorded in the judge's metadata when set, and absent otherwise.
+    assert _declared(ranged, "score_range") == [0, 1]
+    assert _declared(base, "score_range") is None
 
 
 def test_evaluate_records_a_judge_reply_without_a_score_as_an_error_not_a_pass():
@@ -131,6 +134,10 @@ def test_evaluate_records_a_judge_reply_without_a_score_as_an_error_not_a_pass()
     )
     scores = [[s.value for s in r.scores] for r in run.item_results]
     assert scores == [[], [], [0.8], [0.7], []]
+    # The malformed and out-of-range replies are recorded as scorer errors, so a silent abstention
+    # cannot satisfy this test; the two valid replies have none.
+    has_error = ["quality" in r.scorer_errors for r in run.item_results]
+    assert has_error == [True, True, False, False, True]
 
 
 def test_footgun_multiple_numbers_does_not_become_first():

@@ -501,6 +501,7 @@ def llm_judge(
             "messages": messages,
             "output_type": output_type,
             "threshold": threshold,
+            "score_range": None if score_range is None else list(score_range),
             "description": description,
             "metadata": metadata,
             "direction": direction,
