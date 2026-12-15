@@ -248,6 +248,30 @@ class TestPlatformTransport:
         # Comparison is the backend's job; the SDK sends no baseline linkage.
         assert "baseline_run_id" not in body
 
+    def test_record_item_result_keeps_non_ascii_text(self):
+        # The run page shows and searches these fields as stored, so dict values must not
+        # arrive as \u escapes ("caf\u00e9"). Matches the TypeScript SDK's JSON.stringify.
+        t = RecordingTransport("ds_1", scorer_names=["acc"], api_key="tr-x", host_url="https://h")
+        t.create_run("r", "d", None)
+        from traceroot.eval.results import EvalItemResult
+
+        item = EvalItemResult(
+            case_id="tc0",
+            input={"question": "Café, naïve, 你好, 🧪"},
+            output={"answer": "café ✓"},
+            expected=["15 ✓"],
+            scores=[Score("acc", 1.0)],
+            scorer_errors={},
+            error=None,
+            trace_id="abc123",
+        )
+        t.record_item_result(None, item)
+        _, _, body = t.requests[-1]
+        assert body["input"] == '{"question": "Café, naïve, 你好, 🧪"}'
+        assert body["candidate_output"] == '{"answer": "café ✓"}'
+        assert body["expected_output"] == '["15 ✓"]'
+        assert json.loads(body["input"]) == {"question": "Café, naïve, 你好, 🧪"}
+
     def test_record_item_result_payload(self):
         t = RecordingTransport("ds_1", scorer_names=["acc"], api_key="tr-x", host_url="https://h")
         t.create_run("r", "d", None)

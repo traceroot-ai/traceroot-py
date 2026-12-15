@@ -103,7 +103,8 @@ def _as_text(value: Any) -> str | None:
     """
     if value is None or isinstance(value, str):
         return value
-    return json.dumps(serialize_value(value))
+    # Keep non-ASCII as written: the run page shows and searches this text as stored.
+    return json.dumps(serialize_value(value), ensure_ascii=False)
 
 
 def _duration_ms(value: float | None) -> int | None:
