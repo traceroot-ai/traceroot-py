@@ -95,6 +95,10 @@ def _clamp_metadata(value: Any, limit: int) -> Any:
     return marker
 
 
+# A str holds a valid non-BMP character as one code point, so any surrogate in it is unpaired.
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
 def _as_text(value: Any) -> str | None:
     """Coerce a value to a string for the backend's z.string() fields.
 
@@ -103,8 +107,11 @@ def _as_text(value: Any) -> str | None:
     """
     if value is None or isinstance(value, str):
         return value
-    # Keep non-ASCII as written: the run page shows and searches this text as stored.
-    return json.dumps(serialize_value(value), ensure_ascii=False)
+    # Keep non-ASCII as written: the run page shows and searches this text as stored. An
+    # unpaired surrogate isn't valid text and the backend rejects it, so escape just those,
+    # as JSON.stringify does.
+    text = json.dumps(serialize_value(value), ensure_ascii=False)
+    return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
 
 
 def _duration_ms(value: float | None) -> int | None:

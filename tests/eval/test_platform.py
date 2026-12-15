@@ -272,6 +272,29 @@ class TestPlatformTransport:
         assert body["expected_output"] == '["15 ✓"]'
         assert json.loads(body["input"]) == {"question": "Café, naïve, 你好, 🧪"}
 
+    def test_record_item_result_escapes_unpaired_surrogates(self):
+        # An unpaired surrogate isn't valid text (the backend rejects the result), so it stays
+        # escaped while the valid characters around it are kept, as JSON.stringify does.
+        t = RecordingTransport("ds_1", scorer_names=["acc"], api_key="tr-x", host_url="https://h")
+        t.create_run("r", "d", None)
+        from traceroot.eval.results import EvalItemResult
+
+        item = EvalItemResult(
+            case_id="tc0",
+            input={"q": "x"},
+            output={"a": "caf\u00e9 \ud800 🧪 \udfff"},
+            expected=None,
+            scores=[Score("acc", 1.0)],
+            scorer_errors={},
+            error=None,
+            trace_id="abc123",
+        )
+        t.record_item_result(None, item)
+        _, _, body = t.requests[-1]
+        assert body["candidate_output"] == '{"a": "café \\ud800 🧪 \\udfff"}'
+        body["candidate_output"].encode("utf-8")  # sendable as UTF-8
+        assert json.loads(body["candidate_output"]) == {"a": "caf\u00e9 \ud800 🧪 \udfff"}
+
     def test_record_item_result_payload(self):
         t = RecordingTransport("ds_1", scorer_names=["acc"], api_key="tr-x", host_url="https://h")
         t.create_run("r", "d", None)
