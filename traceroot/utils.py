@@ -193,7 +193,7 @@ def _serialize_object(value: Any, _seen: set[int]) -> Any:
 
     # Sequence-like (after str/bytes are already handled above)
     if isinstance(value, Sequence):
-        return [_serialize(v, _seen) for v in value]
+        return _serialize_sequence_object(value, _seen)
 
     # Objects with __slots__
     if hasattr(value, "__slots__"):
@@ -217,6 +217,23 @@ def _serialize_object(value: Any, _seen: set[int]) -> Any:
 
 
 _DEFAULT_REPR_RE = re.compile(r" object at 0x[0-9A-Fa-f]+|at 0x[0-9A-Fa-f]+")
+
+
+def _serialize_sequence_object(value: Sequence, _seen: set[int]) -> Any:
+    """Serialize a custom Sequence, including one that contains itself.
+
+    A list or tuple records its id, but a Sequence subclass did not, so one that
+    holds itself (directly or through another container) recursed until Python
+    stopped it, and the span lost its whole input or output.
+    """
+    obj_id = id(value)
+    if obj_id in _seen:
+        return f"<circular ref: {type(value).__name__}>"
+    _seen.add(obj_id)
+    try:
+        return [_serialize(v, _seen) for v in value]
+    finally:
+        _seen.discard(obj_id)
 
 
 def _serialize_dict_object(value: Any, _seen: set[int]) -> Any:

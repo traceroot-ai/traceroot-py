@@ -275,6 +275,49 @@ class TestCustomObjects:
         result = serialize_value(Point(1, 2))
         assert result == {"x": 1, "y": 2}
 
+    def test_self_containing_custom_sequence_does_not_raise(self):
+        from collections.abc import Sequence
+
+        class Bag(Sequence):
+            def __init__(self):
+                self.items = [1, self]
+
+            def __getitem__(self, i):
+                return self.items[i]
+
+            def __len__(self):
+                return len(self.items)
+
+        assert serialize_value(Bag()) == [1, "<circular ref: Bag>"]
+
+    def test_custom_sequence_cycle_through_a_dict_does_not_raise(self):
+        from collections.abc import Sequence
+
+        class Bag(Sequence):
+            def __init__(self):
+                self.items = [{"parent": self}]
+
+            def __getitem__(self, i):
+                return self.items[i]
+
+            def __len__(self):
+                return len(self.items)
+
+        assert serialize_value(Bag()) == [{"parent": "<circular ref: Bag>"}]
+
+    def test_shared_custom_sequence_is_not_a_cycle(self):
+        from collections.abc import Sequence
+
+        class Pair(Sequence):
+            def __getitem__(self, i):
+                return (1, 2)[i]
+
+            def __len__(self):
+                return 2
+
+        pair = Pair()
+        assert serialize_value([pair, pair]) == [[1, 2], [1, 2]]
+
 
 # ---- MockMessage (the actual bug scenario) ----
 
