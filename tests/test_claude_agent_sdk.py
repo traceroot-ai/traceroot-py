@@ -615,9 +615,51 @@ async def test_results_after_the_same_span_are_added_up():
     assert _main(exporter) == [(OPUS, (9, 6000, 9000, 900))]
     assert _extra(exporter) == []
 
-    # Without usable totals, they could be another model's. Then only the last one is there.
+    # They are all this model's, so the totals aren't needed for that.
     exporter = await _run_with(messages, Options(resume="session"))
-    assert _main(exporter) == [(OPUS, MAIN)]
+    assert _main(exporter) == [(OPUS, (9, 6000, 9000, 900))]
+    assert _extra(exporter) == []
+
+
+async def test_after_a_fallback_only_the_last_result_counts_without_totals():
+    messages = [_answer("m1"), _answer("m2", HAIKU), _result(MAIN), _result(SUB)]
+    exporter = await _run_with(messages, Options(resume="session"))
+    assert _main(exporter) == [(HAIKU, SUB)]
+    assert _extra(exporter) == []
+
+
+async def test_results_after_a_fallback_are_added_up_with_totals():
+    first = _result(MAIN, claude_opus_5_5=MAIN)
+    second = _result(SUB, claude_opus_5_5=MAIN, claude_haiku_5_5=SUB)
+    twice = tuple(2 * n for n in SUB)
+    third = _result(SUB, claude_opus_5_5=MAIN, claude_haiku_5_5=twice)
+    exporter = await _run_with([_answer("m1"), first, _answer("m2", HAIKU), second, third])
+    assert _main(exporter) == [(OPUS, MAIN), (HAIKU, twice)]
+    assert _extra(exporter) == []
+
+
+@pytest.mark.parametrize(
+    "other",
+    [_answer("m2", "claude-opus-5-5-20261101"), _answer("s1", HAIKU, parent="t1")],
+    ids=["the same model with a date", "a subagent's model"],
+)
+async def test_what_is_not_a_fallback_does_not_stop_results_from_adding_up(other):
+    messages = [_answer("m1"), other, _result(MAIN), _result(MAIN)]
+    exporter = await _run_with(messages, Options(resume="session"))
+    assert [counts for _, counts in _main(exporter)] == [tuple(2 * n for n in MAIN)]
+    assert _extra(exporter) == []
+
+
+@pytest.mark.parametrize("totals", [None, {}], ids=["missing", "empty"])
+@pytest.mark.parametrize("usage", [MAIN, (0, 0, 0, 0)], ids=["usage", "no usage"])
+async def test_a_result_without_totals_between_others_loses_nothing(usage, totals):
+    """For example the result of a run that crashed."""
+    real = tuple(2 * main + own + sub for main, own, sub in zip(MAIN, usage, SUB, strict=True))
+    between = ResultMessage("crashed", _usage(usage), model_usage=totals)
+    last = _result(MAIN, claude_opus_5_5=real)
+    exporter = await _run_with([_answer("m1"), _result(MAIN, claude_opus_5_5=MAIN), between, last])
+    assert _main(exporter) == [(OPUS, tuple(r - s for r, s in zip(real, SUB, strict=True)))]
+    assert _extra(exporter) == [(OPUS, SUB)]
 
 
 @pytest.mark.parametrize("last", [HAIKU, "<synthetic>"], ids=["fallback", "API error"])

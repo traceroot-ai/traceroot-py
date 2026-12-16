@@ -243,6 +243,7 @@ class _QueryState:
         self.recorded_usage: _Usage = Counter()
         self.main_usage: Counter[str] = Counter()
         self.main_model = ""
+        self.main_models: set[str] = set()
         # Base model name -> the name to show
         self.model_names: dict[str, str] = {}
 
@@ -348,6 +349,7 @@ class _QueryState:
             self.model_names.setdefault(_base_model_name(model), model)
             if key is None:
                 self.main_model = model
+                self.main_models.add(_base_model_name(model))
 
         content = getattr(message, "content", None)
         if content is not None:
@@ -530,9 +532,9 @@ class _QueryState:
             # Part of it belongs to another model, e.g. after a fallback or an API error. The
             # spans for unattributed usage get all of it.
             return
-        # Several results can follow the same span, if background subagents were running. Only
-        # the totals can show that all of them are this model's, so the last one counts otherwise.
-        if rest is None:
+        # Several results can follow the same span, if background subagents were running. They add
+        # up. But after a fallback, only the totals can show whose usage the earlier ones have.
+        if rest is None and len(self.main_models) > 1:
             self.main_usage.clear()
         self.main_usage.update(counts)
         self.recorded_usage.update({(model, key): counts[key] for key in counts})
