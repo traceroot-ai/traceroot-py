@@ -9,7 +9,8 @@ import sys
 from pathlib import Path
 
 import pytest
-from mcp import Client, ClientSession, StdioServerParameters, stdio_client
+from mcp import Client, ClientSession, StdioServerParameters, stdio_client, types
+from mcp.server.lowlevel import Server
 from mcp.server.mcpserver import MCPServer
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
@@ -39,6 +40,39 @@ def get_alerts(city: str) -> str:
 STDIO_SERVER = StdioServerParameters(
     command=sys.executable, args=[str(Path(__file__).with_name("mcp_stdio_server.py"))]
 )
+
+
+async def _ask_for_roots_first(_ctx, params: types.CallToolRequestParams):
+    if params.input_responses:
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text="ten days, clear")]
+        )
+    return types.InputRequiredResult(
+        input_requests={"roots": types.ListRootsRequest(method="roots/list")}, request_state="1"
+    )
+
+
+async def _list_extended_forecast(_ctx, _params):
+    return types.ListToolsResult(
+        tools=[types.Tool(name="get_extended_forecast", input_schema={"type": "object"})]
+    )
+
+
+# Answers its first round with an InputRequiredResult, as a tool that needs input does.
+asking_server = Server(
+    "asking", on_call_tool=_ask_for_roots_first, on_list_tools=_list_extended_forecast
+)
+
+
+gateway = MCPServer("gateway")
+
+
+@gateway.tool()
+async def relay_forecast(city: str) -> str:
+    """Relays get_forecast from the weather server."""
+    async with Client(server) as downstream:
+        result = await downstream.call_tool("get_forecast", {"city": city})
+    return result.content[0].text
 
 
 @pytest.fixture
@@ -163,3 +197,50 @@ async def test_mcp_spans_outside_a_tool_call_are_left_untyped(mcp_instrumented):
         s for s in mcp_instrumented.get_finished_spans() if s.name == "MCP send tools/list"
     ]
     assert SpanAttributes.SPAN_TYPE not in listing.attributes
+
+
+async def test_a_tool_that_calls_another_mcp_server_records_both_calls(mcp_instrumented):
+    async with Client(gateway) as client:
+        result = await client.call_tool("relay_forecast", {"city": "Lima"})
+
+    assert result.content[0].text == "Lima: 21C, clear"
+    assert sorted(s.name for s in _tool_spans(mcp_instrumented)) == [
+        "get_forecast",
+        "relay_forecast",
+    ]
+
+
+@pytest.mark.parametrize(
+    "tool_attributes",
+    [
+        {"gen_ai.tool.name": "get_forecast"},
+        {"tool.name": "get_forecast"},
+        {SpanAttributes.SPAN_TYPE: "tool"},
+    ],
+    ids=["gen_ai", "openinference", "observe"],
+)
+async def test_a_call_inside_a_tool_span_for_the_same_tool_is_not_counted_again(
+    mcp_instrumented, tool_attributes
+):
+    framework = trace.get_tracer("agent-framework")
+    async with Client(server) as client:
+        with framework.start_as_current_span("get_forecast", attributes=tool_attributes):
+            await client.session.call_tool("get_forecast", {"city": "Paris"})
+
+    [call] = [
+        s
+        for s in mcp_instrumented.get_finished_spans()
+        if s.instrumentation_scope.name == "traceroot.instrumentation.mcp"
+    ]
+    assert call.attributes[SpanAttributes.SPAN_TYPE] == "span"
+    assert json.loads(call.attributes[SpanAttributes.SPAN_INPUT]) == {"city": "Paris"}
+
+
+async def test_an_input_required_round_is_not_counted_as_the_tool_call(mcp_instrumented):
+    async with Client(asking_server) as client:
+        first = await client.session.call_tool(
+            "get_extended_forecast", {"city": "Rome"}, allow_input_required=True
+        )
+
+    assert type(first).__name__ == "InputRequiredResult"
+    assert _tool_spans(mcp_instrumented) == []

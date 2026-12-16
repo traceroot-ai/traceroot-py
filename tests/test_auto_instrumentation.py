@@ -849,3 +849,18 @@ def test_mcp_missing_warns_and_skips(mock_installed, caplog):
     assert result == []
     assert "skipping" in caplog.text
     assert "pip install mcp" in caplog.text
+
+
+@patch("traceroot.instrumentation.registry._is_package_installed")
+def test_mcp_is_instrumented_before_the_integrations_listed_ahead_of_it(mock_installed):
+    mock_installed.return_value = True
+    imported = []
+
+    def import_module(path):
+        imported.append(path)
+        return MagicMock()
+
+    with patch("importlib.import_module", side_effect=import_module):
+        initialize_integrations(TracerProvider(), [Integration.GROQ, Integration.MCP])
+
+    assert imported == ["traceroot.instrumentation.mcp", "openinference.instrumentation.groq"]
