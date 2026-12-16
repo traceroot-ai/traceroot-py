@@ -255,9 +255,9 @@ class _QueryState:
         self.open_llm_ctx: dict[str | None, otel_context.Context] = {}
         # Per-context id of the in-progress turn, to detect turn boundaries.
         self.current_message_ids: dict[str | None, str | None] = {}
-        # Contexts whose next AssistantMessage must begin a fresh turn because a
-        # tool_result just closed the prior one. This makes message_id (an
-        # optional SDK field) an optimization, not the sole boundary signal.
+        # Contexts where a tool_result or a result came after the last AssistantMessage.
+        # The next one begins a fresh turn if it has no message_id (an optional SDK
+        # field) that tells.
         self.pending_turn_boundary: set[str | None] = set()
         # Accumulated assistant output blocks for the in-progress turn per context.
         self.llm_output_parts: dict[str | None, list[Any]] = {}
@@ -300,13 +300,15 @@ class _QueryState:
         key = getattr(message, "parent_tool_use_id", None)
         message_id = getattr(message, "message_id", None)
 
-        forced = key in self.pending_turn_boundary
+        after_boundary = key in self.pending_turn_boundary
         self.pending_turn_boundary.discard(key)
 
-        is_new_turn = (
-            key not in self.open_llm_spans
-            or forced
-            or (message_id is not None and self.current_message_ids.get(key) != message_id)
+        # A tool_result can also arrive between two blocks of one answer, so it only counts as the
+        # end of a turn if there is no message_id to tell.
+        is_new_turn = key not in self.open_llm_spans or (
+            self.current_message_ids.get(key) != message_id
+            if message_id is not None
+            else after_boundary
         )
 
         if is_new_turn:
