@@ -80,6 +80,15 @@ def test_files_missing_git_dir(tmp_path):
     assert r == {"git_repo": None, "git_ref": None}
 
 
+def test_files_deleted_cwd(tmp_path, monkeypatch):
+    # The process's working directory can be removed under it (e.g. an old release directory).
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    assert git_context_from_files() == {"git_repo": None, "git_ref": None}
+
+
 def test_client_warns_when_git_unresolved(monkeypatch, caplog):
     for v in (
         "TRACEROOT_GIT_REPO",

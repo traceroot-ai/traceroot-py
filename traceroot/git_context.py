@@ -110,7 +110,10 @@ def git_context_from_files(cwd: str | None = None) -> dict[str, str | None]:
     Works in containers that ship a ``.git`` dir but no ``git`` binary.
     Only inspects ``<cwd>/.git`` (does not walk parent directories).
     """
-    base = cwd if cwd is not None else os.getcwd()
+    try:
+        base = cwd if cwd is not None else os.getcwd()
+    except OSError:  # the working directory was deleted or can't be read
+        return {"git_repo": None, "git_ref": None}
     git_dir = os.path.join(base, ".git")
     result: dict[str, str | None] = {"git_repo": None, "git_ref": None}
 
