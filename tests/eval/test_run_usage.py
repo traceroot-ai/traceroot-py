@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import pytest
 from openinference.instrumentation import OITracer, TraceConfig
+from openinference.instrumentation.anthropic import AnthropicInstrumentor
 from openinference.instrumentation.openai import OpenAIInstrumentor
 from opentelemetry import trace
 from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, get_value
@@ -1065,8 +1066,8 @@ class TestClientWiring:
         assert case.take()["task"] == _bucket(llm_calls=1, **_covered(1, input_tokens=7))
 
     @pytest.fixture
-    def openai_instrumentor(self):
-        instrumentor = OpenAIInstrumentor()
+    def anthropic_instrumentor(self):
+        instrumentor = AnthropicInstrumentor()
         if instrumentor.is_instrumented_by_opentelemetry:
             instrumentor.uninstrument()
         yield instrumentor
@@ -1076,7 +1077,7 @@ class TestClientWiring:
     @staticmethod
     def _captures(enabled, app=lambda: None, after=lambda: None):
         """Whether a run captures usage when the app does ``app()`` before traceroot.initialize()
-        instruments OpenAI, and ``after()`` after it."""
+        instruments Anthropic, and ``after()`` after it."""
         current = [trace.ProxyTracerProvider()]
         with (
             patch("opentelemetry.trace.get_tracer_provider", side_effect=lambda: current[0]),
@@ -1092,41 +1093,43 @@ class TestClientWiring:
                 api_key="k",
                 host_url="http://offline.invalid",
                 enabled=enabled,
-                integrations=[Integration.OPENAI],
+                integrations=[Integration.ANTHROPIC],
                 git_repo="o/r",
                 git_ref="x",
             )
-            assert client._instrumented == [Integration.OPENAI]  # what llm_judge reads
+            assert client._instrumented == [Integration.ANTHROPIC]  # what llm_judge reads
             after()
             return usage.start_capture(local=not enabled)
 
     @pytest.mark.parametrize("enabled", [True, False], ids=["uploaded", "local"])
     def test_an_app_that_instrumented_first_on_the_global_provider_is_captured(
-        self, openai_instrumentor, enabled
+        self, anthropic_instrumentor, enabled
     ):
         # No provider is global yet, so its tracer follows the one traceroot then installs.
-        assert self._captures(enabled, openai_instrumentor.instrument) is True
+        assert self._captures(enabled, anthropic_instrumentor.instrument) is True
 
     @pytest.mark.parametrize("enabled", [True, False], ids=["uploaded", "local"])
     def test_an_app_that_instrumented_first_on_its_own_provider_is_not_captured(
-        self, openai_instrumentor, enabled
+        self, anthropic_instrumentor, enabled
     ):
         def app():
-            openai_instrumentor.instrument(tracer_provider=TracerProvider())
+            anthropic_instrumentor.instrument(tracer_provider=TracerProvider())
 
         assert self._captures(enabled, app) is False
 
     def test_an_app_that_instrumented_first_on_the_provider_traceroot_joins_is_captured(
-        self, openai_instrumentor
+        self, anthropic_instrumentor
     ):
         def app():
             host = TracerProvider()
             trace.set_tracer_provider(host)
-            openai_instrumentor.instrument(tracer_provider=host)
+            anthropic_instrumentor.instrument(tracer_provider=host)
 
         assert self._captures(True, app) is True
 
-    def test_an_app_that_installs_its_provider_after_initialize_keeps_it(self, openai_instrumentor):
+    def test_an_app_that_installs_its_provider_after_initialize_keeps_it(
+        self, anthropic_instrumentor
+    ):
         host = TracerProvider()
         seen = []
 
@@ -1140,18 +1143,20 @@ class TestClientWiring:
 
     @pytest.mark.parametrize("enabled", [True, False], ids=["uploaded", "local"])
     def test_not_captured_when_opentelemetry_is_switched_off(
-        self, openai_instrumentor, monkeypatch, enabled
+        self, anthropic_instrumentor, monkeypatch, enabled
     ):
         monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
         assert self._captures(enabled) is False
 
     @pytest.mark.parametrize("enabled", [True, False], ids=["uploaded", "local"])
     def test_a_library_whose_version_the_instrumentor_refused_is_not_captured(
-        self, openai_instrumentor, enabled
+        self, anthropic_instrumentor, enabled
     ):
         # It logs the conflict and patches nothing, so the run's calls would read as 0.
         with patch.object(
-            OpenAIInstrumentor, "instrumentation_dependencies", return_value=["openai >= 9999"]
+            AnthropicInstrumentor,
+            "instrumentation_dependencies",
+            return_value=["anthropic >= 9999"],
         ):
             assert self._captures(enabled) is False
 
