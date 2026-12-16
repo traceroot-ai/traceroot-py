@@ -125,6 +125,31 @@ class TracerootClient:
         self.git_repo = git_repo or os.environ.get(TRACEROOT_GIT_REPO) or None
         self.git_ref = git_ref or os.environ.get(TRACEROOT_GIT_REF) or None
 
+        # Git context is only stamped on exported spans. A disabled client (or one with no API
+        # key) exports nothing, so skip the probing — which can spawn `git` subprocesses on the
+        # first @observe call — and the missing-context warning. Eval provenance resolves git
+        # on its own when the client has no value.
+        if enabled and self.api_key:
+            self._resolve_git_context()
+
+        self._enabled = enabled and bool(self.api_key)
+        if enabled and not self.api_key:
+            logger.warning(
+                "traceroot: no API key provided — tracing is disabled. "
+                "Set the TRACEROOT_API_KEY environment variable or pass "
+                "api_key= to traceroot.initialize()."
+            )
+        self._span_processor: TracerootSpanProcessor | None = None
+        self._provider: TracerProvider | None = None
+        self._initialized = False
+        self._instrumented: list[Integration] = []
+
+        if self._enabled:
+            self._initialize()
+
+    def _resolve_git_context(self) -> None:
+        """Fill in git_repo / git_ref: CI vars, then .git files, then the git CLI; warn if
+        either is still missing."""
         if self.git_repo is None or self.git_ref is None:
             ci = harvest_ci_git_context()
             self.git_repo = self.git_repo or ci["git_repo"]
@@ -149,21 +174,6 @@ class TracerootClient:
                 self.git_repo or "unset",
                 self.git_ref or "unset",
             )
-
-        self._enabled = enabled and bool(self.api_key)
-        if enabled and not self.api_key:
-            logger.warning(
-                "traceroot: no API key provided — tracing is disabled. "
-                "Set the TRACEROOT_API_KEY environment variable or pass "
-                "api_key= to traceroot.initialize()."
-            )
-        self._span_processor: TracerootSpanProcessor | None = None
-        self._provider: TracerProvider | None = None
-        self._initialized = False
-        self._instrumented: list[Integration] = []
-
-        if self._enabled:
-            self._initialize()
 
     def _initialize(self) -> None:
         """Initialize TracerProvider with span processor."""
