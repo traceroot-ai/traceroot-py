@@ -589,8 +589,9 @@ class _QueryState:
             for model in model_usage if self.totals else ():
                 self.model_names.setdefault(_base_model_name(model), model.removesuffix("[1m]"))
             self._record_main_usage(getattr(message, "usage", None))
-            # What the main loop answers next is a new turn, also if message_id is absent.
+            # What the main loop answers next is a new turn, also if message_id is absent or reused.
             self.pending_turn_boundary.add(None)
+            self.current_message_ids.pop(None, None)
             result = getattr(message, "result", None)
             if isinstance(result, str):
                 self.query_span.set_attribute(OI_OUTPUT_VALUE, result)

@@ -585,10 +585,12 @@ async def test_nothing_is_added_when_nothing_is_missing():
     assert _main(exporter) == [(OPUS, MAIN)]
 
 
-async def test_a_result_ends_the_turn_when_message_id_is_absent():
+@pytest.mark.parametrize("message_id", [None, "reused"])
+async def test_a_result_ends_the_turn_when_message_id_does_not_tell(message_id):
     totals = {"claude_opus_5_5": MAIN, "claude_haiku_5_5": SUB}
     first = _result(MAIN, claude_opus_5_5=MAIN)
-    exporter = await _run_with([_answer(None), first, _answer(None, HAIKU), _result(SUB, **totals)])
+    answers = [_answer(message_id), _answer(message_id, HAIKU)]
+    exporter = await _run_with([answers[0], first, answers[1], _result(SUB, **totals)])
     assert _main(exporter) == [(OPUS, MAIN), (HAIKU, SUB)]
     assert _extra(exporter) == []
 
