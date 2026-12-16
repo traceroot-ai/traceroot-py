@@ -822,3 +822,30 @@ def test_agent_framework_idempotent(mock_installed):
 
     assert provider.add_span_processor.call_count == 1
     assert mock_enable.call_count == 1
+
+
+# =============================================================================
+# MCP integration
+# =============================================================================
+
+
+def test_mcp_integration_enum_value():
+    assert Integration.MCP == "mcp"
+
+
+@patch("traceroot.instrumentation.registry._is_package_installed")
+def test_mcp_missing_warns_and_skips(mock_installed, caplog):
+    import logging
+
+    mock_installed.return_value = False
+
+    provider = TracerProvider()
+    with caplog.at_level(logging.WARNING, logger="traceroot.instrumentation.registry"):
+        result = initialize_integrations(
+            tracer_provider=provider,
+            integrations=[Integration.MCP],
+        )
+
+    assert result == []
+    assert "skipping" in caplog.text
+    assert "pip install mcp" in caplog.text

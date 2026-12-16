@@ -36,6 +36,7 @@ class Integration(StrEnum):
     PYDANTIC_AI = "pydantic_ai"
     BEDROCK = "bedrock"
     AGENT_FRAMEWORK = "agent_framework"
+    MCP = "mcp"
 
 
 @dataclass
@@ -149,6 +150,11 @@ _BUILTIN_REGISTRY: dict[Integration, InstrumentorEntry] = {
         package="agent-framework-core",
         module_path="traceroot.instrumentation._instrumentors",
         class_name="AgentFrameworkInstrumentor",
+    ),
+    Integration.MCP: InstrumentorEntry(
+        package="mcp",
+        module_path="traceroot.instrumentation.mcp",
+        class_name="MCPInstrumentor",
     ),
 }
 
