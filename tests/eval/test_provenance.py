@@ -27,6 +27,18 @@ class TestCollectRunProvenance:
         meta = collect_run_provenance(env={"CI": "1"}, detect_dirty=False)
         assert meta == {"ci": {"provider": "ci"}}
 
+    def test_ci_flag_set_to_false_is_not_ci(self, monkeypatch):
+        monkeypatch.setattr(prov, "_resolved_git", lambda env: (None, None))
+        for value in ("false", "False", "0", "no", "off", " false ", ""):
+            meta = collect_run_provenance(env={"CI": value}, detect_dirty=False)
+            assert meta is None, value
+
+    def test_github_actions_false_falls_back_to_generic_ci(self, monkeypatch):
+        monkeypatch.setattr(prov, "_resolved_git", lambda env: (None, None))
+        env = {"GITHUB_ACTIONS": "false", "GITHUB_RUN_ID": "42", "CI": "true"}
+        meta = collect_run_provenance(env=env, detect_dirty=False)
+        assert meta == {"ci": {"provider": "ci"}}
+
     def test_git_block_repository_ref_commit(self, monkeypatch):
         # A SHA-looking ref is exposed as both ref and commit.
         monkeypatch.setattr(

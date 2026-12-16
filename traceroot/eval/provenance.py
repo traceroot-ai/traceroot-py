@@ -104,15 +104,24 @@ def _git_block(env: dict[str, str], *, detect_dirty: bool) -> dict[str, Any] | N
     return block or None
 
 
+_FLAG_OFF = ("", "0", "false", "no", "off")
+
+
+def _flag_on(value: str | None) -> bool:
+    """A CI-style boolean env var: unset, empty, or an explicit false value ("false", "0",
+    "no", "off", any case) means off. People set ``CI=false`` on purpose to opt a run out."""
+    return (value or "").strip().lower() not in _FLAG_OFF
+
+
 def _ci_block(env: dict[str, str]) -> dict[str, Any] | None:
     for flag, provider, build_var in _CI_PROVIDERS:
-        if env.get(flag):
+        if _flag_on(env.get(flag)):
             block: dict[str, Any] = {"provider": provider}
             build_id = env.get(build_var)
             if build_id:
                 block["build_id"] = build_id
             return block
-    if env.get("CI"):  # generic CI with no recognized provider
+    if _flag_on(env.get("CI")):  # generic CI with no recognized provider
         return {"provider": "ci"}
     return None
 
