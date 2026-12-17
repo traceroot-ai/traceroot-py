@@ -1034,6 +1034,14 @@ async def _run_async_inner(
     # field and nothing has set it, so a transport constructed with an explicit key keeps it.
     if evaluation_key is not None and getattr(active_transport, "evaluation_key", "unset") is None:
         active_transport.evaluation_key = evaluation_key
+    # Same seam for environment: forward evaluate()'s non-default environment when the
+    # transport left it at the default, while preserving an explicitly configured one.
+    if (
+        environment != "evaluation"
+        and hasattr(active_transport, "environment")
+        and not getattr(active_transport, "has_explicit_environment", False)
+    ):
+        active_transport.environment = environment
 
     # Client-side run id: the idempotency key for run registration AND the id carried on
     # the result (the platform run_id is separate, assigned by the backend).
@@ -1279,6 +1287,17 @@ async def _run_async_inner(
             if on_run_finish is not None:
                 on_run_finish(upload)
 
+    effective_evaluation_key = getattr(active_transport, "evaluation_key", None)
+    if effective_evaluation_key is None:
+        effective_evaluation_key = evaluation_key
+    transport_env = getattr(active_transport, "environment", None)
+    effective_environment = (
+        environment
+        if environment != "evaluation"
+        and not getattr(active_transport, "has_explicit_environment", False)
+        else (transport_env if transport_env is not None else environment)
+    )
+
     result = EvalRunResult(
         name=name,
         item_results=results_list,
@@ -1289,6 +1308,8 @@ async def _run_async_inner(
         dataset=dataset_ref,
         run_id=getattr(active_transport, "run_id", None),
         metadata=run_metadata,
+        evaluation_key=effective_evaluation_key,
+        environment=effective_environment,
         # Retain the declared scorer policy so an explicit result.upload() can re-declare each
         # metric's threshold/direction rather than re-register policy-less. It must be the policy
         # the run ACTUALLY registered under: a caller who pre-set transport.scorer_specs declared
