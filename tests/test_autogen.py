@@ -190,6 +190,21 @@ def test_each_model_request_gets_its_own_chat_span(instrumented):
     assert [s.attributes["gen_ai.usage.input_tokens"] for s in chats] == [598, 598]
 
 
+def test_constructor_telemetry_on_its_own_provider_leaves_ours(instrumented):
+    from ag2.middleware import TelemetryMiddleware
+    from opentelemetry.sdk.trace import TracerProvider
+
+    _ask(ANSWER, agent_middleware=[TelemetryMiddleware(tracer_provider=TracerProvider())])
+    assert _ops(instrumented) == ["chat", "invoke_agent"]
+
+
+def test_uninstrument_stops_tracing_existing_agents(instrumented):
+    from traceroot.instrumentation._instrumentors import AutogenInstrumentor
+
+    _ask(ANSWER, setup=lambda agent: AutogenInstrumentor().uninstrument())
+    assert _ag2_spans(instrumented) == []
+
+
 def test_uninstrument_stops_tracing_new_agents(instrumented):
     from traceroot.instrumentation._instrumentors import AutogenInstrumentor
 
