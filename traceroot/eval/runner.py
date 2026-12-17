@@ -829,23 +829,49 @@ def _stop_signals_as_ctrl_c():
                 signal.signal(signum, signal.SIG_DFL)
 
 
+# How long a cancelled run's span flush may take. The run is saved within _CANCEL_SAVE_S (8 s) of
+# the signal and traceroot-cli kills the runner 10 s after it, so the flush and the exit share the
+# last 2 s: this, then _CANCELLED_EXIT_GRACE_S, with the rest left for writing the run file. The
+# flush can't be bounded by the span processor: OpenTelemetry's force_flush ignores its timeout and
+# exports on the calling thread, each export waiting up to the exporter's timeout (30 s by default).
+_CANCELLED_FLUSH_S = 0.5
+
+
 def _flush_spans(cancelled: bool = False) -> None:
     """Drain the span exporter before the process goes away. A no-op in local-only mode (no
     client, export disabled); best-effort otherwise - a flush that fails is a lost trace, not
-    a failed run. A cancelled run is already saved, so a signal that stops its flush (the
-    SIGTERM traceroot-cli sends a runner still running at the end of its grace, say) ends only
-    the flush."""
+    a failed run. A cancelled run is already saved, so its flush runs on a daemon thread and is
+    given up after ``_CANCELLED_FLUSH_S``, and a signal that stops it (the SIGTERM traceroot-cli
+    sends a runner still running at the end of its grace, say) ends only the flush."""
+    if not cancelled:
+        try:
+            traceroot.flush()
+        except Exception as exc:
+            print(f"traceroot-eval: span flush failed: {_fmt(exc)}", file=sys.stderr)
+        return
+
+    failed: list[BaseException] = []
+
+    def flush() -> None:
+        try:
+            traceroot.flush()
+        except Exception as exc:
+            failed.append(exc)
+
+    # A daemon thread: one still exporting when the flush is given up ends with the process.
+    flushing = threading.Thread(target=flush, name="traceroot-eval-flush", daemon=True)
+    flushing.start()
     try:
-        traceroot.flush()
+        flushing.join(_CANCELLED_FLUSH_S)
     except KeyboardInterrupt:
-        if not cancelled:
-            raise
+        pass
+    if flushing.is_alive():
         print(
             "traceroot-eval: span flush stopped; some spans may not have been sent",
             file=sys.stderr,
         )
-    except Exception as exc:
-        print(f"traceroot-eval: span flush failed: {_fmt(exc)}", file=sys.stderr)
+    elif failed:
+        print(f"traceroot-eval: span flush failed: {_fmt(failed[0])}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -904,8 +930,8 @@ def _exit_cancelled_within_grace(code: int) -> None:
     """Start a daemon thread that ends the process with ``code`` if its ordinary exit hasn't
     finished within ``_CANCELLED_EXIT_GRACE_S``, then flush stdout and stderr.
 
-    An exit that finishes in time runs its atexit handlers as usual, and the thread ends with the
-    process. One held up by a thread that won't finish skips them. The thread ends the process
+    SIGINT, SIGTERM and SIGHUP are ignored from here on. An exit that finishes in time runs its atexit
+    handlers as usual, and the thread ends with the process. One held up by a thread that won't finish skips them. The thread ends the process
     without flushing anything: a flush can block for good (stdout a full pipe nobody reads, or held
     by a thread stuck writing to it), and the deadline must hold regardless. So stdout and stderr
     are flushed here, once the deadline is set. The run file and the event channel need nothing:
@@ -916,6 +942,12 @@ def _exit_cancelled_within_grace(code: int) -> None:
         time.sleep(_CANCELLED_EXIT_GRACE_S)
         os._exit(code)
 
+    # The process ends by the deadline regardless, so a stop signal now (a second Ctrl+C, as the
+    # terminal's SIGINT or the SIGTERM traceroot-cli sends, say) would only turn the 130 into a
+    # traceback or a kill.
+    for signum in (signal.SIGINT, *_STOP_SIGNALS):
+        with contextlib.suppress(ValueError):  # not on the main thread
+            signal.signal(signum, signal.SIG_IGN)
     threading.Thread(target=end, name="traceroot-eval-exit", daemon=True).start()
     for stream in (sys.stdout, sys.stderr):
         try:
