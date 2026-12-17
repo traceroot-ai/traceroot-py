@@ -20,6 +20,7 @@ from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
     OTLPSpanExporter,
 )
 from opentelemetry.instrumentation.utils import is_instrumentation_enabled
+from opentelemetry.sdk.environment_variables import OTEL_BSP_MAX_QUEUE_SIZE
 from opentelemetry.sdk.trace import Event, ReadableSpan
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
@@ -90,6 +91,16 @@ _HELD_BACK_PREFIXES = (
 # Dropped, not marked, when redact fails: ingest expects a JSON object there.
 _METADATA_KEYS = frozenset({SpanAttributes.SPAN_METADATA, SpanAttributes.TRACE_METADATA})
 _STATUS_KEY = "otel.status_description"
+
+# OTel's span queue size when OTEL_BSP_MAX_QUEUE_SIZE is unset or not an integer.
+_OTEL_MAX_QUEUE_SIZE = 2048
+
+
+def _otel_max_queue_size_setting() -> int | None:
+    try:
+        return int(os.environ[OTEL_BSP_MAX_QUEUE_SIZE])
+    except (KeyError, ValueError):
+        return None
 
 
 def _blanked(theirs: dict[str, Any], ours: dict[str, Any]) -> dict[str, Any]:
@@ -318,9 +329,28 @@ class TracerootSpanProcessor(BatchSpanProcessor):
             compression=Compression.Gzip,
         )
 
+        # OTel refuses a batch bigger than its queue, and takes a batch off the queue before
+        # exporting it. A flush_at that reaches the queue size gets a queue of two batches, so two
+        # full batches can wait while one exports; a smaller one leaves the queue to OTel, as does
+        # a queue size <= 0, which OTel refuses.
+        setting = _otel_max_queue_size_setting()
+        queue_size = _OTEL_MAX_QUEUE_SIZE if setting is None else setting
+        max_queue_size = None
+        if 0 < queue_size <= flush_at:
+            max_queue_size = 2 * flush_at
+            if setting is not None:
+                logger.warning(
+                    "traceroot: flush_at=%d needs a larger span queue than "
+                    "OTEL_BSP_MAX_QUEUE_SIZE=%d; using %d.",
+                    flush_at,
+                    setting,
+                    max_queue_size,
+                )
+
         # Initialize parent BatchSpanProcessor
         super().__init__(
             span_exporter=exporter,
+            max_queue_size=max_queue_size,
             max_export_batch_size=flush_at,
             schedule_delay_millis=int(flush_interval * 1000),
         )

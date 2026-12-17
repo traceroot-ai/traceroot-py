@@ -461,6 +461,51 @@ def test_git_attrs_on_child_spans():
     assert child.attributes.get("traceroot.git.ref") == "deadbeef" * 5
 
 
+# ── batching ───────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "otel_queue, flush_at, queue, warns",
+    [
+        (None, "100", 2048, False),  # OTel's default queue
+        ("4096", "3000", 4096, False),  # a batch that fits keeps the configured queue
+        ("abc", "100", 2048, False),  # OTel reads a bad value as 2048
+        (None, "2048", 4096, False),  # a full queue leaves no room while a batch exports
+        (None, "5000", 10000, False),  # above 2048 used to raise ValueError
+        ("1000", "5000", 10000, True),
+        ("abc", "5000", 10000, False),
+    ],
+)
+def test_queue_holds_more_than_a_batch(monkeypatch, caplog, otel_queue, flush_at, queue, warns):
+    # OTel's batch processor refuses a batch bigger than its queue.
+    if otel_queue is None:
+        monkeypatch.delenv("OTEL_BSP_MAX_QUEUE_SIZE", raising=False)
+    else:
+        monkeypatch.setenv("OTEL_BSP_MAX_QUEUE_SIZE", otel_queue)
+    monkeypatch.setenv("TRACEROOT_FLUSH_AT", flush_at)
+    processor = TracerootSpanProcessor(api_key="test-key", host_url="http://localhost:9999")
+    try:
+        assert processor.flush_at == int(flush_at)
+        assert processor._batch_processor._max_queue_size == queue
+        ours = [
+            r.getMessage() for r in caplog.records if r.name == "traceroot.transport.span_processor"
+        ]
+        if warns:
+            [warning] = ours
+            assert flush_at in warning and otel_queue in warning
+        else:
+            assert ours == []
+    finally:
+        processor.shutdown()
+
+
+def test_queue_size_otel_refuses_is_left_to_otel(monkeypatch):
+    monkeypatch.setenv("OTEL_BSP_MAX_QUEUE_SIZE", "0")
+    monkeypatch.setenv("TRACEROOT_FLUSH_AT", "5000")
+    with pytest.raises(ValueError, match="max_queue_size"):
+        TracerootSpanProcessor(api_key="test-key", host_url="http://localhost:9999")
+
+
 # ── redact ─────────────────────────────────────────────────────────────────────
 
 
