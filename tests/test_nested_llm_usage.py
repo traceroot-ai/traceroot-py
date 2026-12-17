@@ -25,6 +25,7 @@ GROQ_SCOPE = "openinference.instrumentation.groq"
 AGNO_SCOPE = "openinference.instrumentation.agno"
 PYDANTIC_AI_SCOPE = "pydantic-ai"
 LLAMA_INDEX_SCOPE = "openinference.instrumentation.llama_index"
+AG2_SCOPE = "opentelemetry.instrumentation.ag2"
 INPUT_TOKENS = 598
 OUTPUT_TOKENS = 53
 
@@ -39,6 +40,7 @@ needs = {
         "agno",
         "pydantic_ai",
         "llama_index",
+        "ag2",
     )
 }
 
@@ -244,6 +246,41 @@ def test_raw_call_in_a_llama_index_tool_is_kept():
     assert data["usage_scopes"] == [OPENAI_SCOPE]
 
 
+@needs["ag2"]
+def test_ag2_model_call_counts_once():
+    data = run_scenario("ag2_ask")
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [AG2_SCOPE]
+    assert data["input_tokens"] == INPUT_TOKENS
+    assert data["provider_spans"] == 0
+
+
+@needs["ag2"]
+def test_two_model_requests_in_one_ag2_turn_count_twice():
+    # Middleware that asks the model again (an output validator's retry): each request is its own
+    # chat span, so dropping both client spans loses no usage.
+    data = run_scenario("ag2_ask_twice")
+    assert data["requests"] == 2
+    assert data["usage_scopes"] == [AG2_SCOPE, AG2_SCOPE]
+    assert data["input_tokens"] == 2 * INPUT_TOKENS
+
+
+@needs["ag2"]
+def test_client_span_kept_under_an_ag2_span_traceroot_does_not_export():
+    # AUTOGEN off, and the user's own TelemetryMiddleware writes to another provider: the OpenAI
+    # span is the only record traceroot gets.
+    data = run_scenario("ag2_foreign_telemetry")
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [OPENAI_SCOPE]
+
+
+@needs["ag2"]
+def test_raw_call_in_an_ag2_tool_is_kept():
+    data = run_scenario("ag2_raw_call_in_tool")
+    assert data["requests"] == 3
+    assert sorted(data["usage_scopes"]) == sorted([AG2_SCOPE, AG2_SCOPE, OPENAI_SCOPE])
+
+
 # --- Runs in the fresh process --------------------------------------------------------------------
 
 MODEL = "gpt-4o-mini"
@@ -387,14 +424,28 @@ class Offline:
         )
 
 
+def _tokens(span, oi_name, gen_ai_name):
+    attributes = span.attributes
+    if f"llm.token_count.{oi_name}" in attributes:
+        return attributes[f"llm.token_count.{oi_name}"]
+    return attributes.get(f"gen_ai.usage.{gen_ai_name}_tokens", 0)
+
+
 def summarize(offline, exporter, **extra):
     spans = exporter.get_finished_spans()
-    usage = [s for s in spans if "llm.token_count.prompt" in s.attributes]
+    # AG2's chat spans carry GenAI semconv usage, which the backend prices as an LLM span. Its
+    # record_usage spans repeat those tokens, but the backend stores no usage for them.
+    usage = [
+        s
+        for s in spans
+        if "llm.token_count.prompt" in s.attributes
+        or s.attributes.get("gen_ai.operation.name") == "chat"
+    ]
     return {
         "requests": len(offline.requests),
         "usage_scopes": [s.instrumentation_scope.name for s in usage],
-        "input_tokens": sum(s.attributes["llm.token_count.prompt"] for s in usage),
-        "output_tokens": sum(s.attributes.get("llm.token_count.completion", 0) for s in usage),
+        "input_tokens": sum(_tokens(s, "prompt", "input") for s in usage),
+        "output_tokens": sum(_tokens(s, "completion", "output") for s in usage),
         "provider_spans": sum(
             s.instrumentation_scope.name in (OPENAI_SCOPE, GROQ_SCOPE) for s in spans
         ),
@@ -665,6 +716,43 @@ def run_llama_index(scenario, offline):
         llm.chat(messages)
 
 
+def run_ag2(scenario, offline):
+    from ag2 import Agent
+
+    try:
+        from ag2.config import OpenAICompletionsConfig as ChatConfig
+    except ImportError:  # older 1.x releases named the Chat Completions config OpenAIConfig
+        from ag2.config import OpenAIConfig as ChatConfig
+    config = ChatConfig(
+        model=MODEL, api_key="offline-placeholder", max_retries=0, http_client=offline._http(True)
+    )
+    from ag2.middleware import BaseMiddleware, Middleware, TelemetryMiddleware
+    from opentelemetry.sdk.trace import TracerProvider
+
+    class AskTwice(BaseMiddleware):
+        async def on_llm_call(self, call_next, events, context):
+            await call_next(events, context)
+            return await call_next(events, context)
+
+    middleware = []
+    if scenario == "ag2_ask_twice":
+        middleware = [Middleware(AskTwice)]
+    elif scenario == "ag2_foreign_telemetry":
+        middleware = [TelemetryMiddleware(tracer_provider=TracerProvider())]
+    tools = []
+    if scenario == "ag2_raw_call_in_tool":
+        client = offline.openai()
+
+        def lookup(query: str) -> str:
+            """Look something up."""
+            return client.chat.completions.create(**RAW_CALL).choices[0].message.content
+
+        tools = [lookup]
+        offline.agent_replies.append(_tool_call_reply())
+    agent = Agent("offline-agent", config=config, tools=tools, middleware=middleware)
+    asyncio.run(agent.ask("hi"))
+
+
 def run_mock(scenario):
     from openinference.instrumentation import using_attributes
     from opentelemetry import trace
@@ -691,6 +779,10 @@ def run_mock(scenario):
         integrations = [Integration.PYDANTIC_AI, Integration.OPENAI]
     elif scenario.startswith("llama_index_"):
         integrations = [Integration.LLAMA_INDEX, Integration.OPENAI]
+    elif scenario == "ag2_foreign_telemetry":
+        integrations = [Integration.OPENAI]
+    elif scenario.startswith("ag2_"):
+        integrations = [Integration.AUTOGEN, Integration.OPENAI]
     elif scenario.startswith("groq_"):
         integrations = [Integration.LANGCHAIN, Integration.GROQ]
     elif scenario == "openai_langchain_only":
@@ -723,6 +815,8 @@ def run_mock(scenario):
                 run_pydantic_ai(scenario, offline)
             elif scenario.startswith("llama_index_"):
                 run_llama_index(scenario, offline)
+            elif scenario.startswith("ag2_"):
+                run_ag2(scenario, offline)
             else:
                 run_langchain(scenario, offline)
 

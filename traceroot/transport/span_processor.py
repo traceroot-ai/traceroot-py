@@ -197,6 +197,7 @@ _LLAMA_INDEX_MODEL_METHODS = frozenset(
 )
 _LLAMA_INDEX_OPENAI_CLASSES = frozenset(("OpenAI", "AzureOpenAI", "OpenAILike"))
 _PYDANTIC_AI_SCOPE = "pydantic-ai"
+_AG2_SCOPE = "opentelemetry.instrumentation.ag2"
 _TRACE_CONTEXT_KEYS = {
     "user.id": SpanAttributes.TRACE_USER_ID,
     "session.id": SpanAttributes.TRACE_SESSION_ID,
@@ -205,6 +206,12 @@ _TRACE_CONTEXT_KEYS = {
 
 def _is_llm_kind(parent: Any) -> bool:
     return (getattr(parent, "attributes", None) or {}).get("openinference.span.kind") == "LLM"
+
+
+def _is_ag2_chat(parent: Any) -> bool:
+    # TelemetryMiddleware sets ag2.span.type when the chat span starts; the request model
+    # may only arrive with the response.
+    return (getattr(parent, "attributes", None) or {}).get("ag2.span.type") == "llm"
 
 
 def _is_pydantic_ai_chat(parent: Any) -> bool:
@@ -224,6 +231,7 @@ _FRAMEWORK_MODEL_CALL: dict[str, Callable[[Any], bool]] = {
     "openinference.instrumentation.agno": _is_llm_kind,
     _PYDANTIC_AI_SCOPE: _is_pydantic_ai_chat,
     "openinference.instrumentation.llama_index": _is_llama_index_model_method,
+    _AG2_SCOPE: _is_ag2_chat,
 }
 _recording_span: ContextVar[Span | None] = ContextVar("traceroot_recording_span", default=None)
 
@@ -245,12 +253,18 @@ def mark_recorded_by(span: Span | None) -> Iterator[None]:
         _recording_span.reset(token)
 
 
-def _is_duplicate_native_span(span: ReadableSpan, parent_context: Context | None = None) -> bool:
+def _is_duplicate_native_span(
+    span: ReadableSpan,
+    parent_context: Context | None = None,
+    started_here: Callable[[Any], bool] = lambda _parent: True,
+) -> bool:
     # A non-recording span has no scope.
     scope = getattr(span, "instrumentation_scope", None)
     if scope is None:
         return False
-    if scope.name == _OPENAI_SCOPE and _is_in_framework_model_call(span, parent_context):
+    if scope.name == _OPENAI_SCOPE and _is_in_framework_model_call(
+        span, parent_context, started_here
+    ):
         return True
     recording = _recording_span.get()
     # A call whose integration span is not recorded keeps its native span: it is the only record.
@@ -263,14 +277,18 @@ def _is_duplicate_native_span(span: ReadableSpan, parent_context: Context | None
     )
 
 
-def _is_in_framework_model_call(span: ReadableSpan, parent_context: Context | None) -> bool:
+def _is_in_framework_model_call(
+    span: ReadableSpan, parent_context: Context | None, started_here: Callable[[Any], bool]
+) -> bool:
     parent = otel_trace.get_current_span(parent_context)
     parent_scope = getattr(parent, "instrumentation_scope", None)
     is_model_call = _FRAMEWORK_MODEL_CALL.get(parent_scope.name) if parent_scope else None
     if is_model_call is None:
         return False
-    # A recorded parent only: an unrecorded one leaves the client span as the only record.
-    if not parent.is_recording() or span.parent is None:
+    # A recorded parent that traceroot exports only: an unrecorded one, or one from another
+    # provider (an AG2 TelemetryMiddleware the user points at their own), leaves the client
+    # span as the only record traceroot gets.
+    if not parent.is_recording() or span.parent is None or not started_here(parent):
         return False
     return parent.get_span_context().span_id == span.parent.span_id and is_model_call(parent)
 
@@ -421,7 +439,9 @@ class TracerootSpanProcessor(BatchSpanProcessor):
     def on_start(self, span, parent_context=None):
         if self._shut_down:
             return
-        if not is_instrumentation_enabled() or _is_duplicate_native_span(span, parent_context):
+        if not is_instrumentation_enabled() or _is_duplicate_native_span(
+            span, parent_context, self._started_here
+        ):
             with self._paths_lock:
                 self._local_eval_span_ids[span.context.span_id] = None
             return
@@ -513,6 +533,12 @@ class TracerootSpanProcessor(BatchSpanProcessor):
                 logger.debug("TracerootSpanProcessor: failed to set path attributes: %s", exc)
 
         super().on_start(span, parent_context)
+
+    def _started_here(self, span: Any) -> bool:
+        """Whether this processor saw ``span`` start, and so will export it."""
+        span_id_hex = format(span.get_span_context().span_id, "016x")
+        with self._paths_lock:
+            return span_id_hex in self._ids_path_by_span_id
 
     def on_end(self, span):
         if self._shut_down:
