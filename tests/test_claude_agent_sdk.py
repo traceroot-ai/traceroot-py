@@ -3,6 +3,7 @@
 Focus areas:
   1. Token/cost: authoritative token usage comes from the ResultMessage and lands
      on an LLM span (not the parent agent/query span); cost is not computed here.
+     What it leaves out, such as subagents, comes from its totals per model.
   2. Timeline: subagent task spans are created from task system messages
      (including TaskProgress, not only TaskStarted) and parents cover children.
 
@@ -13,13 +14,16 @@ emits (the instrumentor dispatches on ``type(message).__name__``).
 from __future__ import annotations
 
 import asyncio
+import sys
+from types import SimpleNamespace
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from traceroot.instrumentation.claude_agent_sdk import wrap_client, wrap_query
+from traceroot.instrumentation import claude_agent_sdk
+from traceroot.instrumentation.claude_agent_sdk import wrap_client, wrap_connect, wrap_query
 
 LLM_COMPLETION = "llm.token_count.completion"
 LLM_PROMPT = "llm.token_count.prompt"
@@ -65,13 +69,20 @@ class UserMessage:
 
 class ResultMessage:
     def __init__(
-        self, result=None, usage=None, total_cost_usd=None, num_turns=None, session_id=None
+        self,
+        result=None,
+        usage=None,
+        total_cost_usd=None,
+        num_turns=None,
+        session_id=None,
+        model_usage=None,
     ):
         self.result = result
         self.usage = usage
         self.total_cost_usd = total_cost_usd
         self.num_turns = num_turns
         self.session_id = session_id
+        self.model_usage = model_usage
 
 
 class TaskStartedMessage:
@@ -440,6 +451,354 @@ async def test_all_spans_share_single_root():
     assert roots[0].name == "ClaudeAgent.query"
 
 
+# --- usage that no LLM span has ----------------------------------------------
+
+
+class Options:
+    def __init__(self, **options):
+        self.__dict__.update(options)
+
+
+OPUS, HAIKU = "claude-opus-5-5", "claude-haiku-5-5"
+MAIN = (3, 2000, 3000, 300)  # input, output, cache read, cache creation
+SUB = (200, 1200, 200_000, 20_000)
+BOTH = tuple(a + b for a, b in zip(MAIN, SUB))
+
+
+def _usage(counts):
+    keys = ("input_tokens", "output_tokens", "cache_read_input_tokens")
+    return dict(zip((*keys, "cache_creation_input_tokens"), counts))
+
+
+def _model_usage(**by_model):
+    keys = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")
+    return {name.replace("_", "-"): dict(zip(keys, counts)) for name, counts in by_model.items()}
+
+
+def _answer(message_id, model=OPUS, parent=None):
+    return AssistantMessage([TextBlock("a")], model, message_id, parent_tool_use_id=parent)
+
+
+def _result(main, **by_model):
+    return ResultMessage("done", _usage(main), model_usage=_model_usage(**by_model))
+
+
+def _counts(span):
+    read = span.attributes.get("llm.token_count.prompt_details.cache_read", 0)
+    creation = span.attributes.get("llm.token_count.prompt_details.cache_creation", 0)
+    prompt = span.attributes.get(LLM_PROMPT, 0)
+    return (prompt - read - creation, span.attributes.get(LLM_COMPLETION, 0), read, creation)
+
+
+def _recorded(exporter, name):
+    """(model, counts) of the spans with this name that have usage."""
+    spans = [s for s in exporter.get_finished_spans() if s.name == name]
+    return [(s.attributes["llm.model_name"], _counts(s)) for s in spans if any(_counts(s))]
+
+
+def _main(exporter):
+    return _recorded(exporter, "anthropic.messages.create")
+
+
+def _extra(exporter):
+    return _recorded(exporter, "ClaudeAgent.unattributed_usage")
+
+
+async def _run_with(messages, options=None, transport=None, processor=None):
+    provider, exporter = _provider()
+    if processor is not None:
+        provider.add_span_processor(processor)
+
+    async def fake_query(*, prompt, options=None, transport=None):
+        for m in messages:
+            if isinstance(m, Exception):
+                raise m
+            yield m
+
+    wrapped = wrap_query(fake_query, provider)
+    async for _ in wrapped(prompt="hello", options=options, transport=transport):
+        pass
+    return exporter
+
+
+async def test_subagent_usage_is_recorded_on_one_marked_span_per_model():
+    exporter = await _run_with(
+        [
+            _answer("m1"),
+            _answer("s1", HAIKU, parent="t1"),
+            _answer("m2"),
+            _result(MAIN, claude_opus_5_5=BOTH, claude_haiku_5_5=SUB),
+        ]
+    )
+    assert _main(exporter) == [(OPUS, MAIN)]
+    assert _extra(exporter) == [(OPUS, SUB), (HAIKU, SUB)]
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    extra, query = spans["ClaudeAgent.unattributed_usage"], spans["ClaudeAgent.query"]
+    assert extra.parent.span_id == query.context.span_id
+    assert extra.start_time == extra.end_time <= query.end_time
+    assert extra.status.status_code.name == "OK"
+    assert dict(extra.attributes) == {
+        SPAN_KIND: "LLM",
+        "claude_agent_sdk.unattributed_usage": True,
+        "output.value": "Usage the Agent SDK reported for the whole query, but not for any "
+        "single model call. This isn't a model response.",
+        "llm.model_name": HAIKU,
+        "gen_ai.response.model": HAIKU,
+        LLM_PROMPT: 220_200,
+        LLM_COMPLETION: 1200,
+        "llm.token_count.total": 221_400,
+        "llm.token_count.prompt_details.cache_read": 200_000,
+        "llm.token_count.prompt_details.cache_creation": 20_000,
+    }
+
+
+async def test_nothing_is_added_when_nothing_is_missing():
+    exporter = await _run_with([_answer("m1"), _result(MAIN, claude_opus_5_5=MAIN)])
+    assert [s.name for s in exporter.get_finished_spans()] == [
+        "anthropic.messages.create",
+        "ClaudeAgent.query",
+    ]
+    assert _main(exporter) == [(OPUS, MAIN)]
+
+
+async def test_a_result_ends_the_turn_when_message_id_is_absent():
+    totals = {"claude_opus_5_5": MAIN, "claude_haiku_5_5": SUB}
+    first = _result(MAIN, claude_opus_5_5=MAIN)
+    exporter = await _run_with([_answer(None), first, _answer(None, HAIKU), _result(SUB, **totals)])
+    assert _main(exporter) == [(OPUS, MAIN), (HAIKU, SUB)]
+    assert _extra(exporter) == []
+
+
+async def test_the_last_of_several_results_has_the_totals():
+    exporter = await _run_with(
+        [
+            _answer("m1"),
+            _result(MAIN, claude_opus_5_5=MAIN),
+            _answer("s1", HAIKU, parent="t1"),
+            _answer("m2"),
+            _result(MAIN, claude_opus_5_5=(6, 4000, 6000, 600), claude_haiku_5_5=SUB),
+        ]
+    )
+    assert _main(exporter) == [(OPUS, MAIN), (OPUS, MAIN)]
+    assert _extra(exporter) == [(HAIKU, SUB)]
+
+
+async def test_results_after_the_same_span_are_added_up():
+    """With background subagents, query() can send the results of all turns at the end."""
+    totals = {"claude_opus_5_5": (9, 6000, 9000, 900)}
+    messages = [_answer("m1"), _answer("m2"), *(_result(MAIN, **totals) for _ in range(3))]
+    exporter = await _run_with(messages)
+    assert _main(exporter) == [(OPUS, (9, 6000, 9000, 900))]
+    assert _extra(exporter) == []
+
+    # They are all this model's, so the totals aren't needed for that.
+    exporter = await _run_with(messages, Options(resume="session"))
+    assert _main(exporter) == [(OPUS, (9, 6000, 9000, 900))]
+    assert _extra(exporter) == []
+
+
+async def test_after_a_fallback_only_the_last_result_counts_without_totals():
+    messages = [_answer("m1"), _answer("m2", HAIKU), _result(MAIN), _result(SUB)]
+    exporter = await _run_with(messages, Options(resume="session"))
+    assert _main(exporter) == [(HAIKU, SUB)]
+    assert _extra(exporter) == []
+
+
+async def test_results_after_a_fallback_are_added_up_with_totals():
+    first = _result(MAIN, claude_opus_5_5=MAIN)
+    second = _result(SUB, claude_opus_5_5=MAIN, claude_haiku_5_5=SUB)
+    twice = tuple(2 * n for n in SUB)
+    third = _result(SUB, claude_opus_5_5=MAIN, claude_haiku_5_5=twice)
+    exporter = await _run_with([_answer("m1"), first, _answer("m2", HAIKU), second, third])
+    assert _main(exporter) == [(OPUS, MAIN), (HAIKU, twice)]
+    assert _extra(exporter) == []
+
+
+@pytest.mark.parametrize(
+    "other",
+    [_answer("m2", "claude-opus-5-5-20261101"), _answer("s1", HAIKU, parent="t1")],
+    ids=["the same model with a date", "a subagent's model"],
+)
+async def test_what_is_not_a_fallback_does_not_stop_results_from_adding_up(other):
+    messages = [_answer("m1"), other, _result(MAIN), _result(MAIN)]
+    exporter = await _run_with(messages, Options(resume="session"))
+    assert [counts for _, counts in _main(exporter)] == [tuple(2 * n for n in MAIN)]
+    assert _extra(exporter) == []
+
+
+@pytest.mark.parametrize("totals", [None, {}], ids=["missing", "empty"])
+@pytest.mark.parametrize("usage", [MAIN, (0, 0, 0, 0)], ids=["usage", "no usage"])
+async def test_a_result_without_totals_between_others_loses_nothing(usage, totals):
+    """For example the result of a run that crashed."""
+    real = tuple(2 * main + own + sub for main, own, sub in zip(MAIN, usage, SUB, strict=True))
+    between = ResultMessage("crashed", _usage(usage), model_usage=totals)
+    last = _result(MAIN, claude_opus_5_5=real)
+    exporter = await _run_with([_answer("m1"), _result(MAIN, claude_opus_5_5=MAIN), between, last])
+    assert _main(exporter) == [(OPUS, tuple(r - s for r, s in zip(real, SUB, strict=True)))]
+    assert _extra(exporter) == [(OPUS, SUB)]
+
+
+@pytest.mark.parametrize("last", [HAIKU, "<synthetic>"], ids=["fallback", "API error"])
+async def test_a_turns_usage_is_not_given_to_another_model(last):
+    own = {"claude_haiku_5_5": (1, 500, 1000, 100)} if last == HAIKU else {}
+    totals = {"claude_opus_5_5": (2, 1500, 2000, 200), **own} if own else {"claude_opus_5_5": MAIN}
+    messages = [_answer("m1"), _answer("m2", last), _result(MAIN, **totals)]
+
+    exporter = await _run_with(messages)
+    assert _main(exporter) == []
+    assert _extra(exporter) == [(name.replace("_", "-"), n) for name, n in totals.items()]
+
+    # Without usable totals, the turn's usage stays where it was.
+    exporter = await _run_with(messages, Options(resume="session"))
+    assert _main(exporter) == [(last, MAIN)]
+    assert _extra(exporter) == []
+
+
+async def test_a_subagent_that_answers_last_changes_nothing_for_the_main_loop():
+    exporter = await _run_with(
+        [
+            _answer("m1"),
+            _result(MAIN, claude_opus_5_5=MAIN),
+            _answer("s1", HAIKU, parent="t1"),
+            _result(MAIN, claude_opus_5_5=(6, 4000, 6000, 600), claude_haiku_5_5=SUB),
+        ]
+    )
+    assert _main(exporter) == [(OPUS, (6, 4000, 6000, 600))]
+    assert _extra(exporter) == [(HAIKU, SUB)]
+
+
+async def test_usage_without_any_message_is_recorded():
+    """For example /compact, whose call isn't sent as a message."""
+    totals = {"claude-opus-5-5[1m]": next(iter(_model_usage(m=SUB).values()))}
+    exporter = await _run_with([ResultMessage("", _usage((0, 0, 0, 0)), model_usage=totals)])
+    assert _extra(exporter) == [(OPUS, SUB)]
+
+
+@pytest.mark.parametrize(
+    ("asked_for", "answered"),
+    [
+        ("claude-opus-4-5", "claude-opus-4-5-20251101"),
+        ("claude-opus-4-5@20251101", "claude-opus-4-5-20251101"),
+        ("us.anthropic.claude-opus-4-5-20251101-v1:0", "claude-opus-4-5-20251101"),
+        ("us.anthropic.claude-opus-4-6-v1[1m]", "claude-opus-4-6"),
+        ("claude-opus-5-5[1m]", "claude-opus-5-5"),
+        ("claude-opus-5-5", "my-gateway/claude-opus-5-5"),
+    ],
+)
+async def test_models_are_matched_by_base_name(asked_for, answered):
+    totals = {asked_for: next(iter(_model_usage(m=BOTH).values()))}
+    result = ResultMessage("done", _usage(MAIN), model_usage=totals)
+    exporter = await _run_with([_answer("m1", answered), result])
+    assert _main(exporter) == [(answered, MAIN)]
+    assert _extra(exporter) == [(answered, SUB)]
+
+
+async def test_a_gateways_own_names_are_not_shortened():
+    totals = {"my-model-v1": _model_usage(m=MAIN)["m"], "my-model-v2": _model_usage(m=SUB)["m"]}
+    result = ResultMessage("done", _usage(MAIN), model_usage=totals)
+    exporter = await _run_with([_answer("m1", "my-model-v1"), result])
+    assert _main(exporter) == [("my-model-v1", MAIN)]
+    assert _extra(exporter) == [("my-model-v2", SUB)]
+
+
+async def test_two_entries_for_one_model_are_added_up():
+    totals = _model_usage(a=MAIN, b=SUB)
+    totals = {"claude-opus-5-5[1m]": totals["a"], "claude-opus-5-5": totals["b"]}
+    result = ResultMessage("done", _usage(MAIN), model_usage=totals)
+    exporter = await _run_with([_answer("m1"), result])
+    assert _main(exporter) == [(OPUS, MAIN)]
+    assert _extra(exporter) == [(OPUS, SUB)]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"resume": "session"},
+        {"continue_conversation": True},
+        {"extra_args": {"resume": "session"}},
+        {"cli_path": "/usr/local/bin/claude"},
+        {"transport": object()},
+    ],
+    ids=lambda options: next(iter(options)),
+)
+async def test_nothing_is_added_if_the_totals_can_have_an_earlier_session(options):
+    transport = options.get("transport")
+    messages = [_answer("m1"), _result(MAIN, claude_opus_5_5=BOTH)]
+    exporter = await _run_with(messages, Options(**options), transport)
+    assert _main(exporter) == [(OPUS, MAIN)]
+    assert _extra(exporter) == []
+
+
+@pytest.mark.parametrize(
+    "model_usage",
+    [
+        None,
+        {},
+        {OPUS: None},
+        {OPUS: {"inputTokens": "403"}},
+        _model_usage(claude_opus_5_5=(float("nan"),) * 4),
+        _model_usage(claude_opus_5_5=(-1, -1, -1, -1)),
+        _model_usage(another_model=BOTH),
+        _model_usage(claude_opus_5_5=(3, 2000, 3000, 0), claude_haiku_5_5=SUB),
+    ],
+    ids=["missing", "empty", "null", "text", "nan", "negative", "other name", "less than recorded"],
+)
+async def test_totals_that_cannot_be_used_add_nothing(model_usage):
+    first = _result(MAIN, claude_opus_5_5=MAIN)
+    last = ResultMessage("last", _usage((0, 0, 0, 0)), model_usage=model_usage)
+    exporter = await _run_with([_answer("m1"), first, last])
+    assert _main(exporter) == [(OPUS, MAIN)]
+    assert _extra(exporter) == []
+    query = next(s for s in exporter.get_finished_spans() if s.name == "ClaudeAgent.query")
+    assert query.attributes["output.value"] == "last"
+
+
+async def test_a_model_the_totals_do_not_name_keeps_its_usage():
+    """A gateway can answer with a name of its own. Then the two can't be compared."""
+    exporter = await _run_with([_answer("m1", "proxy"), _result(MAIN, claude_opus_5_5=BOTH)])
+    assert _main(exporter) == [("proxy", MAIN)]
+    assert _extra(exporter) == []
+
+
+async def test_usage_is_recorded_when_the_query_fails_after_its_result():
+    """Recent Agent SDK versions raise after the result of a query that went over budget."""
+    messages = [_answer("m1"), _result(MAIN, claude_opus_5_5=BOTH), RuntimeError("over budget")]
+    provider, exporter = _provider()
+
+    async def fake_query(*, prompt, options=None, transport=None):
+        for m in messages:
+            if isinstance(m, Exception):
+                raise m
+            yield m
+
+    with pytest.raises(RuntimeError, match="over budget"):
+        async for _ in wrap_query(fake_query, provider)(prompt="hello"):
+            pass
+    assert _main(exporter) == [(OPUS, MAIN)]
+    assert _extra(exporter) == [(OPUS, SUB)]
+    query = next(s for s in exporter.get_finished_spans() if s.name == "ClaudeAgent.query")
+    assert (query.status.status_code.name, query.events[0].name) == ("ERROR", "exception")
+
+
+class _FailingProcessor(SimpleSpanProcessor):
+    """An app's own processor that can't handle some span."""
+
+    def __init__(self, name):
+        super().__init__(InMemorySpanExporter())
+        self._name = name
+
+    def on_end(self, span):
+        if span.name == self._name:
+            raise ValueError("no output")
+
+
+@pytest.mark.parametrize("name", ["anthropic.messages.create", "ClaudeAgent.unattributed_usage"])
+async def test_errors_at_the_end_do_not_reach_the_app(name):
+    messages = [_answer("m1"), _result(MAIN, claude_opus_5_5=BOTH)]
+    exporter = await _run_with(messages, processor=_FailingProcessor(name))
+    assert exporter.get_finished_spans()[-1].name == "ClaudeAgent.query"
+
+
 # --- ClaudeSDKClient (persistent streaming client) path ---------------------
 
 
@@ -456,6 +815,9 @@ def _make_fake_client_cls(receive=None, query=None):
             self.options = options
             self._msgs = msgs or []
             self.disconnected = False
+
+        async def connect(self, prompt=None):
+            self._last_prompt = prompt
 
         async def disconnect(self):
             self.disconnected = True
@@ -486,6 +848,7 @@ def _wrap_fake_client(provider, receive=None, query=None):
     cls = _make_fake_client_cls(receive=receive, query=query)
     wq, wr, wd = wrap_client(cls, provider)
     cls.query, cls.receive_response, cls.disconnect = wq, wr, wd
+    cls.connect = wrap_connect(cls.connect)
     return cls
 
 
@@ -539,6 +902,179 @@ async def test_client_multi_turn_creates_separate_roots():
 
     roots = [s for s in exporter.get_finished_spans() if s.name == "ClaudeAgent.query"]
     assert len(roots) == 2, f"expected 2 turn roots, got {len(roots)}"
+
+
+async def _turn(client, *messages):
+    client._msgs = list(messages)
+    await client.query("hi")
+    return [m async for m in client.receive_response()]
+
+
+def _times(counts, n):
+    return tuple(n * count for count in counts)
+
+
+def _first_turn(total=BOTH):
+    return _answer("m1"), _result(MAIN, claude_opus_5_5=total)
+
+
+def _second_turn():
+    """Its totals have both turns."""
+    return _answer("m2"), _result(MAIN, claude_opus_5_5=_times(BOTH, 2))
+
+
+async def _connected(options=None, prompt=None):
+    provider, exporter = _provider()
+    client = _wrap_fake_client(provider)(options=options)
+    await client.connect(prompt)
+    return client, exporter
+
+
+async def test_client_turns_do_not_count_earlier_turns_again():
+    client, exporter = await _connected()
+    await _turn(client, *_first_turn())
+    assert _extra(exporter) == [(OPUS, SUB)]
+    exporter.clear()
+    # No subagent in this turn.
+    both_and_main = tuple(a + b for a, b in zip(BOTH, MAIN))
+    await _turn(client, _answer("m2"), _result(MAIN, claude_opus_5_5=both_and_main))
+    assert (_main(exporter), _extra(exporter)) == ([(OPUS, MAIN)], [])
+    exporter.clear()
+    total = tuple(a + b for a, b in zip(both_and_main, BOTH))
+    await _turn(client, _answer("m3"), _result(MAIN, claude_opus_5_5=total))
+    assert (_main(exporter), _extra(exporter)) == ([(OPUS, MAIN)], [(OPUS, SUB)])
+
+
+@pytest.mark.parametrize(
+    ("options", "prompt"),
+    [({"resume": "session"}, None), ({"extra_args": {"continue": None}}, None), ({}, "first")],
+    ids=["resumed", "extra_args", "connected with a prompt"],
+)
+async def test_client_first_turn_adds_nothing_if_the_totals_can_have_more(options, prompt):
+    options = Options(**options)
+    client, exporter = await _connected(options, prompt)
+    # What the session started with doesn't change when the app reuses its options.
+    options.resume = options.extra_args = None
+    await _turn(client, *_first_turn())
+    assert (_main(exporter), _extra(exporter)) == ([(OPUS, MAIN)], [])
+    # From here on, the totals at the start of a turn are known.
+    exporter.clear()
+    await _turn(client, *_second_turn())
+    assert (_main(exporter), _extra(exporter)) == ([(OPUS, MAIN)], [(OPUS, SUB)])
+
+
+async def test_client_with_a_custom_transport_adds_nothing_at_first():
+    provider, exporter = _provider()
+    client = _wrap_fake_client(provider)()
+    client._custom_transport = object()
+    await client.connect()
+    await _turn(client, *_first_turn())
+    assert (_main(exporter), _extra(exporter)) == ([(OPUS, MAIN)], [])
+
+
+async def test_instrumented_clients_have_their_own_totals(monkeypatch):
+    provider, exporter = _provider()
+    module = SimpleNamespace(query=None, ClaudeSDKClient=_make_fake_client_cls())
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", module)
+    monkeypatch.setattr(claude_agent_sdk, "_WRAPPED", False)
+    claude_agent_sdk.instrument_claude_agent_sdk(provider)
+    first, second = module.ClaudeSDKClient(), module.ClaudeSDKClient()
+    await first.connect()
+    await second.connect()
+    await _turn(first, *_first_turn())
+    await _turn(second, *_first_turn())
+    await _turn(first, *_second_turn())
+    assert _extra(exporter) == [(OPUS, SUB)] * 3
+
+
+async def test_client_that_was_connected_before_instrumentation_adds_nothing_at_first():
+    provider, exporter = _provider()
+    client = _wrap_fake_client(provider)()
+    await _turn(client, *_first_turn())
+    assert (_main(exporter), _extra(exporter)) == ([(OPUS, MAIN)], [])
+
+
+async def test_client_that_cannot_be_tracked_still_connects():
+    cls = _make_fake_client_cls()
+    cls.__hash__ = None
+    client = cls()
+    await wrap_connect(cls.connect)(client, "first")
+    assert client._last_prompt == "first"
+
+
+async def _left_early(client):
+    await _turn(client, _answer("m0"))
+
+
+async def _cleared(client):
+    await _turn(client, *_first_turn())
+    await _turn(client, ResultMessage("", _usage((0, 0, 0, 0)), model_usage={}))
+
+
+async def _without_usage(client):
+    await _turn(client, _answer("m0"), ResultMessage("", model_usage={}))
+
+
+async def _with_a_missing_count(client):
+    result = _result(MAIN, claude_opus_5_5=BOTH)
+    del result.model_usage[OPUS]["inputTokens"]
+    await _turn(client, _answer("m0"), result)
+
+
+async def _untraced(client):
+    client._msgs = [_result(MAIN, claude_opus_5_5=BOTH)]
+    assert [m async for m in client.receive_response()]
+
+
+@pytest.mark.parametrize(
+    "before", [_left_early, _cleared, _without_usage, _with_a_missing_count, _untraced]
+)
+async def test_client_turn_after_an_unknown_one_adds_nothing(before):
+    client, exporter = await _connected()
+    await before(client)
+    exporter.clear()
+    await _turn(client, *_second_turn())
+    assert (_main(exporter), _extra(exporter)) == ([(OPUS, MAIN)], [])
+
+
+async def test_client_stream_that_is_closed_late_does_not_end_the_next_turn():
+    """After a break, Python closes the stream only once the event loop gets to it."""
+    client, exporter = await _connected()
+    client._msgs = list(_first_turn())
+    await client.query("one")
+    stream = client.receive_response()
+    async for message in stream:
+        if isinstance(message, ResultMessage):
+            break
+    client._msgs = list(_second_turn())
+    await client.query("two")
+    await stream.aclose()
+    assert [m async for m in client.receive_response()]
+    assert _main(exporter) == [(OPUS, MAIN)] * 2
+    assert _extra(exporter) == [(OPUS, SUB)] * 2
+
+
+async def test_client_goes_on_from_its_totals_if_connecting_again_fails():
+    async def failing_connect(self, prompt=None):
+        raise ValueError("bad options")
+
+    client, exporter = await _connected()
+    await _turn(client, *_first_turn())
+    with pytest.raises(ValueError, match="bad options"):
+        await wrap_connect(failing_connect)(client)
+    exporter.clear()
+    await _turn(client, *_second_turn())
+    assert (_main(exporter), _extra(exporter)) == ([(OPUS, MAIN)], [(OPUS, SUB)])
+
+
+async def test_client_that_connects_again_starts_from_zero():
+    client, exporter = await _connected()
+    await _turn(client, *_first_turn())
+    await client.disconnect()
+    await client.connect()
+    exporter.clear()
+    await _turn(client, *_first_turn())
+    assert (_main(exporter), _extra(exporter)) == ([(OPUS, MAIN)], [(OPUS, SUB)])
 
 
 @pytest.mark.asyncio
