@@ -241,6 +241,9 @@ class EvalRunResult:
     # which metric name). Retained so an explicit upload() re-declares it on finish_run; without it a
     # re-upload omits the manifest the platform keys each emitted metric's owner on.
     emitted_metrics: dict[str, list[str]] | None = None
+    # Keep registration identity separate from free-form run metadata.
+    evaluation_key: str | None = None
+    environment: str | None = None
 
     # --- inspection ---
     @property
@@ -278,6 +281,8 @@ class EvalRunResult:
         return {
             "schema_version": "1",
             "name": self.name,
+            "evaluation_key": self.evaluation_key,
+            "environment": self.environment,
             "local_run_id": self.local_run_id,
             "run_id": self.run_id,
             "candidate_version": self.candidate_version,
@@ -323,6 +328,8 @@ class EvalRunResult:
             metadata=d.get("metadata"),
             scorer_specs=d.get("scorer_specs"),
             emitted_metrics=d.get("emitted_metrics"),
+            evaluation_key=d.get("evaluation_key"),
+            environment=d.get("environment"),
         )
 
     @classmethod
@@ -373,6 +380,8 @@ class EvalRunResult:
             # the thresholds it was scored with (older artifacts have none -> falls back to names).
             scorer_specs=d.get("scorer_specs"),
             emitted_metrics=d.get("emitted_metrics"),
+            evaluation_key=d.get("evaluation_key"),
+            environment=d.get("environment"),
         )
 
     def save(self, path: str) -> None:
@@ -394,7 +403,7 @@ class EvalRunResult:
         Replays the item results through the reporting layer, preserving the local
         ``test_case_id``s; the ``local_run_id`` is the idempotency key so a retried
         upload does not duplicate the run. If ``transport`` is omitted, a
-        ``PlatformTransport`` is built from this run's dataset ref + scorer names
+        ``PlatformTransport`` is built from this run's dataset ref, scorer names and registration identity
         (requires credentials). Documented limitation: trace SPANS are not
         re-uploadable -- only ``trace_id`` links present from the original run are sent.
         """
@@ -429,6 +438,8 @@ class EvalRunResult:
                 # re-upload's per-score `passed` matches the original run instead of registering
                 # policy-less. None (an older/loaded run without specs) falls back to names.
                 scorer_specs=self.scorer_specs,
+                evaluation_key=self.evaluation_key,
+                environment=self.environment if self.environment is not None else "evaluation",
             )
         dataset_name = self.dataset.dataset_id if self.dataset else "<inline>"
         run = active.create_run(
