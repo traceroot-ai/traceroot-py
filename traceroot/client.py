@@ -2,6 +2,7 @@
 
 import atexit
 import logging
+import math
 import os
 
 from opentelemetry import trace
@@ -32,6 +33,9 @@ from traceroot.instrumentation.registry import Integration
 from traceroot.transport.span_processor import LocalEvalSampler, Redact, TracerootSpanProcessor
 
 logger = logging.getLogger(__name__)
+
+# Longest flush() wait, in seconds; caps timeout=math.inf.
+_MAX_FLUSH_TIMEOUT = 24 * 60 * 60
 
 
 class TracerootClient:
@@ -238,10 +242,21 @@ class TracerootClient:
         """Get the span processor for OTel integration."""
         return self._span_processor
 
-    def flush(self) -> None:
-        """Flush all pending traces."""
+    def flush(self, timeout: float | None = None) -> bool:
+        """Flush all pending traces, waiting at most ``timeout`` seconds (default 30).
+
+        Returns False if the flush didn't finish in time; the export then carries on in the
+        background. Pass a short timeout in a serverless handler so an unreachable traceroot
+        host can't hold up the response.
+        """
         if self._span_processor:
-            self._span_processor.force_flush()
+            if timeout is None:
+                return self._span_processor.force_flush()
+            # A negative or NaN timeout means don't wait; an infinite one waits up to a day.
+            if math.isnan(timeout) or timeout < 0:
+                timeout = 0
+            return self._span_processor.force_flush(int(min(timeout, _MAX_FLUSH_TIMEOUT) * 1000))
+        return True
 
     def shutdown(self) -> None:
         """Shutdown the client gracefully."""
