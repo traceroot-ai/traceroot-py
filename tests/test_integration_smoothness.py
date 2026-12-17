@@ -7,6 +7,7 @@ Covers four integration-smoothness fixes:
   4. session_id / user_id params on @observe
 """
 
+import json
 import logging
 import threading
 from unittest.mock import patch
@@ -486,3 +487,18 @@ def test_concurrent_initialize_only_one_client_created():
             t.join()
 
     assert len(creation_count) == 1
+
+
+def test_path_argument_and_return_are_recorded_as_paths(spans):
+    """A pathlib.Path input or output is recorded as its path, not as an empty object."""
+    from pathlib import PurePosixPath
+
+    @observe(name="resolve-report", type="tool")
+    def resolve_report(folder: PurePosixPath) -> PurePosixPath:
+        return folder / "report.csv"
+
+    resolve_report(PurePosixPath("exports/2026"))
+
+    span = spans.get_finished_spans()[0]
+    assert json.loads(span.attributes[SpanAttributes.SPAN_INPUT]) == {"folder": "exports/2026"}
+    assert span.attributes[SpanAttributes.SPAN_OUTPUT] == "exports/2026/report.csv"
