@@ -5,7 +5,7 @@ import json
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import asdict, is_dataclass
+from dataclasses import fields, is_dataclass
 from datetime import date, datetime
 from typing import Any
 from uuid import UUID
@@ -179,7 +179,7 @@ def _serialize_object(value: Any, _seen: set[int]) -> Any:
     # Dataclasses (check before __dict__ since dataclasses also have __dict__)
     if is_dataclass(value) and not isinstance(value, type):
         try:
-            return _serialize(asdict(value), _seen)
+            return _serialize_dataclass(value, _seen)
         except Exception:
             pass
 
@@ -193,7 +193,7 @@ def _serialize_object(value: Any, _seen: set[int]) -> Any:
 
     # Sequence-like (after str/bytes are already handled above)
     if isinstance(value, Sequence):
-        return [_serialize(v, _seen) for v in value]
+        return _serialize_sequence_object(value, _seen)
 
     # Objects with __slots__
     if hasattr(value, "__slots__"):
@@ -217,6 +217,41 @@ def _serialize_object(value: Any, _seen: set[int]) -> Any:
 
 
 _DEFAULT_REPR_RE = re.compile(r" object at 0x[0-9A-Fa-f]+|at 0x[0-9A-Fa-f]+")
+
+
+def _serialize_dataclass(value: Any, _seen: set[int]) -> Any:
+    """Serialize a dataclass field by field, with a circular ref guard.
+
+    ``asdict`` deep-copies every field that is not a dataclass, list, tuple or
+    dict. A Sequence that reached the dataclass again came back as a fresh copy
+    each time, so no guard saw the same object twice and the output nested
+    until ``asdict`` hit the recursion limit.
+    """
+    obj_id = id(value)
+    if obj_id in _seen:
+        return f"<circular ref: {type(value).__name__}>"
+    _seen.add(obj_id)
+    try:
+        return {f.name: _serialize(getattr(value, f.name), _seen) for f in fields(value)}
+    finally:
+        _seen.discard(obj_id)
+
+
+def _serialize_sequence_object(value: Sequence, _seen: set[int]) -> Any:
+    """Serialize a custom Sequence, including one that contains itself.
+
+    A list or tuple records its id, but a Sequence subclass did not, so one that
+    holds itself (directly or through another container) recursed until Python
+    stopped it, and the span lost its whole input or output.
+    """
+    obj_id = id(value)
+    if obj_id in _seen:
+        return f"<circular ref: {type(value).__name__}>"
+    _seen.add(obj_id)
+    try:
+        return [_serialize(v, _seen) for v in value]
+    finally:
+        _seen.discard(obj_id)
 
 
 def _serialize_dict_object(value: Any, _seen: set[int]) -> Any:
