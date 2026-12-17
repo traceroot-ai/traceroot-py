@@ -1,7 +1,8 @@
-"""MCP integration: a real MCP client calling a real in-process MCP server.
+"""MCP integration: a real MCP client calling a real MCP server.
 
-The server's tool records its own span, standing in for the work an MCP server does. Every
-test checks the spans both sides export through the shared in-memory exporter.
+Most tests run the server in-process, so the spans both sides record reach the shared in-memory
+exporter; the server's tool records its own span, standing in for the work an MCP server does.
+The wire-span tests run the server over stdio in another process and check the client's spans only.
 """
 
 import json
