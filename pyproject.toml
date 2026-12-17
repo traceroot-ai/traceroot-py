@@ -78,6 +78,8 @@ dev = [
     "agno>=2.5.0",
     "pydantic-ai-slim[openai]>=1.0",
     "llama-index-llms-openai>=0.5",
+    # AG2 1.x and its OpenAI client for tests/test_autogen.py and tests/test_nested_llm_usage.py.
+    "ag2[openai]>=1.0",
 ]
 
 [project.urls]
