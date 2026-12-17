@@ -13,7 +13,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
-from openinference.instrumentation import get_attributes_from_context, suppress_tracing
+from openinference.instrumentation import suppress_tracing
+from openinference.instrumentation.context_attributes import CONTEXT_ATTRIBUTES
+from opentelemetry import context as otel_context
 from opentelemetry import trace as otel_trace
 from opentelemetry.context import Context
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
@@ -198,6 +200,11 @@ _LLAMA_INDEX_MODEL_METHODS = frozenset(
 _LLAMA_INDEX_OPENAI_CLASSES = frozenset(("OpenAI", "AzureOpenAI", "OpenAILike"))
 _PYDANTIC_AI_SCOPE = "pydantic-ai"
 _AG2_SCOPE = "opentelemetry.instrumentation.ag2"
+# The spans of one AG2 agent turn, by the first word of their name. AG2's network hub shares the
+# scope, but its network.* and agent.* spans serve many users, so they get no user or session.
+_AG2_TURN_SPANS = frozenset(
+    ("invoke_agent", "chat", "execute_tool", "record_usage", "await_human_input")
+)
 _TRACE_CONTEXT_KEYS = {
     "user.id": SpanAttributes.TRACE_USER_ID,
     "session.id": SpanAttributes.TRACE_SESSION_ID,
@@ -206,6 +213,23 @@ _TRACE_CONTEXT_KEYS = {
 
 def _is_llm_kind(parent: Any) -> bool:
     return (getattr(parent, "attributes", None) or {}).get("openinference.span.kind") == "LLM"
+
+
+def _takes_trace_context(span: Any, scope_name: str) -> bool:
+    """Whether a framework span that never reads using_attributes should be given them."""
+    if scope_name == _PYDANTIC_AI_SCOPE:
+        return True
+    name = getattr(span, "name", "") or ""
+    return scope_name == _AG2_SCOPE and name.split(" ", 1)[0] in _AG2_TURN_SPANS
+
+
+def _context_attributes(parent_context: Context | None) -> Iterator[tuple[str, Any]]:
+    # get_attributes_from_context() reads only the current context. AG2 starts record_usage
+    # spans under the turn's saved context, from a stream callback that can run after the turn,
+    # under another request's using_attributes; the parent context is the turn's own.
+    for key in CONTEXT_ATTRIBUTES:
+        if (value := otel_context.get_value(key, parent_context)) is not None:
+            yield key, value
 
 
 def _is_ag2_chat(parent: Any) -> bool:
@@ -449,12 +473,12 @@ class TracerootSpanProcessor(BatchSpanProcessor):
             span.set_attribute("traceroot.sdk.name", SDK_NAME)
             span.set_attribute("traceroot.sdk.version", SDK_VERSION)
             scope = getattr(span, "instrumentation_scope", None)
-            if scope is not None and scope.name == _PYDANTIC_AI_SCOPE:
-                # Pydantic AI's own spans do not read using_attributes. A model call's client span,
-                # which does, is left out of the export, so its user and session go here instead,
-                # under traceroot's keys: OpenInference's converter overwrites session.id on these
-                # spans with Pydantic AI's conversation id when they end.
-                for key, value in get_attributes_from_context():
+            if scope is not None and _takes_trace_context(span, scope.name):
+                # Pydantic AI's and AG2's own spans do not read using_attributes. A model call's
+                # client span, which does, is left out of the export, so its user and session go
+                # here instead, under traceroot's keys: OpenInference's converter overwrites
+                # session.id on Pydantic AI's spans with its conversation id when they end.
+                for key, value in _context_attributes(parent_context):
                     span.set_attribute(_TRACE_CONTEXT_KEYS.get(key, key), value)
             if self._git_repo:
                 span.set_attribute("traceroot.git.repo", self._git_repo)

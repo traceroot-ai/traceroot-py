@@ -253,6 +253,17 @@ def test_ag2_model_call_counts_once():
     assert data["usage_scopes"] == [AG2_SCOPE]
     assert data["input_tokens"] == INPUT_TOKENS
     assert data["provider_spans"] == 0
+    # The user and session the dropped client span carried are on the surviving span.
+    assert data["trace_context_spans"] == 1
+
+
+@needs["ag2"]
+def test_ag2_spans_carry_the_user_and_session():
+    # AG2's spans do not read using_attributes, and with no OpenAI client span in the
+    # trace nothing else carries the user and session.
+    data = run_scenario("ag2_alone")
+    assert data["usage_scopes"] == [AG2_SCOPE]
+    assert data["trace_context_spans"] == 1
 
 
 @needs["ag2"]
@@ -272,6 +283,22 @@ def test_client_span_kept_under_an_ag2_span_traceroot_does_not_export():
     data = run_scenario("ag2_foreign_telemetry")
     assert data["requests"] == 1
     assert data["usage_scopes"] == [OPENAI_SCOPE]
+
+
+@needs["ag2"]
+def test_ag2_hub_spans_get_no_user_or_session():
+    # AG2's network hub shares the scope with the agent's spans, but its spans serve many users.
+    data = run_scenario("ag2_hub_span")
+    assert "invoke_agent offline-agent" in data["trace_context_names"]
+    assert "network.channel offline" not in data["trace_context_names"]
+
+
+@needs["ag2"]
+def test_late_ag2_usage_span_takes_its_turns_user_and_session():
+    # AG2 starts record_usage under the turn's saved context, from a stream callback that can run
+    # after the turn, while another request's using_attributes are current.
+    data = run_scenario("ag2_late_usage")
+    assert data["late_usage_user"] == "offline-user"
 
 
 @needs["ag2"]
@@ -456,6 +483,9 @@ def summarize(offline, exporter, **extra):
             s.attributes.get("traceroot.trace.user_id") == "offline-user"
             and s.attributes.get("traceroot.trace.session_id") == "offline-session"
             for s in usage
+        ),
+        "trace_context_names": sorted(
+            s.name for s in spans if s.attributes.get("traceroot.trace.user_id") == "offline-user"
         ),
         "context_spans": sum(
             s.attributes.get("user.id") == "offline-user"
@@ -751,6 +781,18 @@ def run_ag2(scenario, offline):
         offline.agent_replies.append(_tool_call_reply())
     agent = Agent("offline-agent", config=config, tools=tools, middleware=middleware)
     asyncio.run(agent.ask("hi"))
+    if scenario in ("ag2_hub_span", "ag2_late_usage"):
+        from openinference.instrumentation import using_attributes
+        from opentelemetry import context as otel_context
+        from opentelemetry import trace
+
+        tracer = trace.get_tracer(AG2_SCOPE)
+        if scenario == "ag2_hub_span":
+            tracer.start_span("network.channel offline").end()
+        else:
+            turn = otel_context.get_current()
+            with using_attributes(user_id="other-user", session_id="other-session"):
+                tracer.start_span("record_usage late", context=turn).end()
 
 
 def run_mock(scenario):
@@ -781,6 +823,8 @@ def run_mock(scenario):
         integrations = [Integration.LLAMA_INDEX, Integration.OPENAI]
     elif scenario == "ag2_foreign_telemetry":
         integrations = [Integration.OPENAI]
+    elif scenario == "ag2_alone":
+        integrations = [Integration.AUTOGEN]
     elif scenario.startswith("ag2_"):
         integrations = [Integration.AUTOGEN, Integration.OPENAI]
     elif scenario.startswith("groq_"):
@@ -821,6 +865,9 @@ def run_mock(scenario):
                 run_langchain(scenario, offline)
 
         traceroot.flush()
+        if scenario == "ag2_late_usage":
+            (late,) = [s for s in exporter.get_finished_spans() if s.name == "record_usage late"]
+            extra["late_usage_user"] = late.attributes.get("traceroot.trace.user_id")
         if scenario == "openai_host_provider":
             extra["host_provider_spans"] = sum(
                 s.instrumentation_scope.name == OPENAI_SCOPE
