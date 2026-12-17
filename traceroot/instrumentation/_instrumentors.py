@@ -6,27 +6,136 @@ registry can treat every integration identically via InstrumentorEntry.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import functools
+import logging
+from collections.abc import Callable
+from contextvars import ContextVar
+from importlib.metadata import version
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace import TracerProvider
 
+logger = logging.getLogger(__name__)
+
 
 class AutogenInstrumentor:
-    """Wraps openinference AutogenInstrumentor, which does not accept tracer_provider."""
+    """Traces AG2: OpenInference before 1.0, AG2's own TelemetryMiddleware from 1.0.
+
+    AG2 1.0 removed the ``autogen`` module the OpenInference instrumentors patch, and
+    they refuse ag2>=1.0. AG2 1.x ships TelemetryMiddleware (OTel GenAI semconv spans:
+    invoke_agent, chat, execute_tool), but every Agent must opt in through
+    ``middleware=``. So on 1.x we wrap ``Agent.__init__`` to add one to each new agent.
+    """
 
     _instrumented: bool = False
+    _restore: Callable[[], None] | None = None
 
     def instrument(self, tracer_provider: TracerProvider | None = None, **_kwargs: object) -> None:
         if AutogenInstrumentor._instrumented:
             return
-        from openinference.instrumentation.autogen import AutogenInstrumentor as _Inner
+        if int(version("ag2").split(".")[0]) >= 1:
+            AutogenInstrumentor._restore = _instrument_ag2(tracer_provider)
+        else:
+            from openinference.instrumentation.autogen import AutogenInstrumentor as _Inner
 
-        _Inner().instrument()
+            _Inner().instrument()
         AutogenInstrumentor._instrumented = True
 
     def uninstrument(self, **_kwargs: object) -> None:
+        if AutogenInstrumentor._restore is not None:
+            AutogenInstrumentor._restore()
+            AutogenInstrumentor._restore = None
         AutogenInstrumentor._instrumented = False
+
+
+def _instrument_ag2(tracer_provider: TracerProvider | None) -> Callable[[], None]:
+    """Add TelemetryMiddleware to every new AG2 Agent; return a function that undoes it."""
+    from ag2 import Agent
+    from ag2.middleware import BaseMiddleware, TelemetryMiddleware
+    from openinference.instrumentation import TraceConfig
+
+    # The latest turn built with a TelemetryMiddleware of the user's, and that middleware.
+    user_telemetry: ContextVar[tuple[object, TelemetryMiddleware]] = ContextVar(
+        "traceroot_ag2_user_telemetry"
+    )
+
+    class _AutoTelemetry(TelemetryMiddleware):
+        def __call__(self, event: Any, context: Any) -> Any:
+            # AG2 builds a turn's middleware in this order, in one context: per-call and plugin
+            # middleware, then the agent's own from last to first. So a TelemetryMiddleware passed
+            # per call, or added to the agent after this one, was built just before it. If it
+            # exports where this one does, two would record every span twice, so the user's
+            # wins. One with its own provider (AG2's eval runner) is left alone.
+            event_seen, theirs = user_telemetry.get((None, None))
+            if event_seen is event and _same_span_processor(theirs, self):
+                return BaseMiddleware(event, context)
+            return super().__call__(event, context)
+
+    original_call = TelemetryMiddleware.__call__
+    original_init = Agent.__init__
+
+    @functools.wraps(original_call)
+    def call(self: TelemetryMiddleware, event: Any, context: Any) -> Any:
+        if not isinstance(self, _AutoTelemetry):
+            user_telemetry.set((event, self))
+        return original_call(self, event, context)
+
+    # AG2 records message content and tool arguments unless told not to; honour the same
+    # OPENINFERENCE_HIDE_* settings the OpenInference integrations read.
+    config = TraceConfig()
+    capture_content = not (
+        config.hide_inputs
+        or config.hide_outputs
+        or config.hide_input_messages
+        or config.hide_output_messages
+    )
+
+    @functools.wraps(original_init)
+    def init(self: Agent, *args: Any, **kwargs: Any) -> None:
+        original_init(self, *args, **kwargs)
+        try:
+            # Already traced by the user's own, passed to the constructor.
+            if any(isinstance(m, TelemetryMiddleware) for m in self._middleware):
+                return
+            # Innermost, so each model request gets its own chat span with that request's usage:
+            # middleware that calls the model twice in one turn (output validation, a retry)
+            # would otherwise put both requests under one chat span holding only the last one's.
+            # No model_name: AG2 then names the chat span after the model that answered, which
+            # follows a per-call config= or a later change to agent.config.
+            self.add_middleware(
+                _AutoTelemetry(
+                    tracer_provider=tracer_provider,
+                    agent_name=self.name,
+                    capture_content=capture_content,
+                )
+            )
+        except Exception:
+            logger.warning(
+                "traceroot: could not add AG2 telemetry to agent %r", self.name, exc_info=True
+            )
+
+    TelemetryMiddleware.__call__ = call  # type: ignore[method-assign]
+    Agent.__init__ = init  # type: ignore[method-assign]
+
+    def restore() -> None:
+        TelemetryMiddleware.__call__ = original_call  # type: ignore[method-assign]
+        Agent.__init__ = original_init  # type: ignore[method-assign]
+
+    return restore
+
+
+def _same_span_processor(a: Any, b: Any) -> bool:
+    """Whether two TelemetryMiddleware export through the same provider, assuming so if unsure."""
+
+    def processor(middleware: Any) -> object | None:
+        tracer = getattr(middleware, "_tracer", None)
+        # A ProxyTracer, from before any provider was set, forwards to the global one.
+        tracer = getattr(tracer, "_real_tracer", None) or tracer
+        return getattr(tracer, "span_processor", None)
+
+    mine, theirs = processor(a), processor(b)
+    return mine is None or theirs is None or mine is theirs
 
 
 class PydanticAIInstrumentor:
