@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
-from openinference.instrumentation import suppress_tracing
+from openinference.instrumentation import get_attributes_from_context, suppress_tracing
 from opentelemetry import trace as otel_trace
 from opentelemetry.context import Context
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
@@ -180,15 +180,27 @@ _CLIENT_SCOPES = frozenset((_OPENAI_SCOPE, "openinference.instrumentation.groq")
 # tell that span from the framework's other spans when the client span starts.
 #
 # The OpenAI Agents SDK (generation and response spans) and Agno (OpenAIChat.invoke and the other
-# model classes) mark their LLM spans before the call. Pydantic AI's own span is converted to an
-# OpenInference LLM span only when it ends, but it carries gen_ai.operation.name "chat" from the
-# start. LlamaIndex sets the span kind when the span ends too; its spans are named
-# "<model class>.<method>", and only the LLM interface methods below are model calls.
+# model classes) mark their LLM spans before the call.
+#
+# Pydantic AI's own span is converted to an OpenInference LLM span only when it ends. It opens with
+# gen_ai.operation.name "chat" before the request hooks run, and gets gen_ai.request.model only once
+# they are done, just before the request: a client call made by a hook is the hook's own.
+#
+# LlamaIndex sets the span kind when the span ends too. Its spans are named "<class>.<method>". Only
+# its OpenAI classes are matched: they always report the response's usage, while a custom LLM that
+# calls the client itself may not, and its client span is then the only record of the tokens.
+# openinference-instrumentation-llama-index makes its spans current from 4.7.0 (the floor).
 _LLAMA_INDEX_MODEL_METHODS = frozenset(
     f"{prefix}{method}"
     for prefix in ("", "a", "stream_", "astream_")
     for method in ("chat", "complete")
 )
+_LLAMA_INDEX_OPENAI_CLASSES = frozenset(("OpenAI", "AzureOpenAI", "OpenAILike"))
+_PYDANTIC_AI_SCOPE = "pydantic-ai"
+_TRACE_CONTEXT_KEYS = {
+    "user.id": SpanAttributes.TRACE_USER_ID,
+    "session.id": SpanAttributes.TRACE_SESSION_ID,
+}
 
 
 def _is_llm_kind(parent: Any) -> bool:
@@ -196,17 +208,21 @@ def _is_llm_kind(parent: Any) -> bool:
 
 
 def _is_pydantic_ai_chat(parent: Any) -> bool:
-    return (getattr(parent, "attributes", None) or {}).get("gen_ai.operation.name") == "chat"
+    attributes = getattr(parent, "attributes", None) or {}
+    return (
+        attributes.get("gen_ai.operation.name") == "chat" and "gen_ai.request.model" in attributes
+    )
 
 
 def _is_llama_index_model_method(parent: Any) -> bool:
-    return getattr(parent, "name", "").rpartition(".")[2] in _LLAMA_INDEX_MODEL_METHODS
+    cls, _, method = getattr(parent, "name", "").rpartition(".")
+    return cls in _LLAMA_INDEX_OPENAI_CLASSES and method in _LLAMA_INDEX_MODEL_METHODS
 
 
 _FRAMEWORK_MODEL_CALL: dict[str, Callable[[Any], bool]] = {
     "openinference.instrumentation.openai_agents": _is_llm_kind,
     "openinference.instrumentation.agno": _is_llm_kind,
-    "pydantic-ai": _is_pydantic_ai_chat,
+    _PYDANTIC_AI_SCOPE: _is_pydantic_ai_chat,
     "openinference.instrumentation.llama_index": _is_llama_index_model_method,
 }
 _recording_span: ContextVar[Span | None] = ContextVar("traceroot_recording_span", default=None)
@@ -412,6 +428,14 @@ class TracerootSpanProcessor(BatchSpanProcessor):
         if span.is_recording():
             span.set_attribute("traceroot.sdk.name", SDK_NAME)
             span.set_attribute("traceroot.sdk.version", SDK_VERSION)
+            scope = getattr(span, "instrumentation_scope", None)
+            if scope is not None and scope.name == _PYDANTIC_AI_SCOPE:
+                # Pydantic AI's own spans do not read using_attributes. A model call's client span,
+                # which does, is left out of the export, so its user and session go here instead,
+                # under traceroot's keys: OpenInference's converter overwrites session.id on these
+                # spans with Pydantic AI's conversation id when they end.
+                for key, value in get_attributes_from_context():
+                    span.set_attribute(_TRACE_CONTEXT_KEYS.get(key, key), value)
             if self._git_repo:
                 span.set_attribute("traceroot.git.repo", self._git_repo)
             if self._git_ref:

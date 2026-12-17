@@ -4807,7 +4807,7 @@ requires-dist = [
     { name = "openinference-instrumentation-google-genai", specifier = ">=1.1.1,<2.0" },
     { name = "openinference-instrumentation-groq", specifier = ">=0.1.13,<1.0" },
     { name = "openinference-instrumentation-langchain", specifier = ">=0.1.50,<1.0" },
-    { name = "openinference-instrumentation-llama-index", specifier = ">=4.0.0,<5.0" },
+    { name = "openinference-instrumentation-llama-index", specifier = ">=4.7.0,<5.0" },
     { name = "openinference-instrumentation-mistralai", specifier = ">=2.0.1,<3.0" },
     { name = "openinference-instrumentation-openai", specifier = ">=0.1.40,<1.0" },
     { name = "openinference-instrumentation-openai-agents", specifier = ">=2.5.0,<3.0" },

@@ -196,6 +196,16 @@ def test_pydantic_ai_model_call_counts_once(scenario):
     assert data["input_tokens"] == INPUT_TOKENS
     assert data["output_tokens"] == OUTPUT_TOKENS
     assert data["provider_spans"] == 0
+    # The user and session the dropped client span carried are on the surviving span.
+    assert data["trace_context_spans"] == 1
+
+
+@needs["pydantic_ai"]
+def test_raw_call_in_a_pydantic_ai_request_hook_is_kept():
+    # A request hook runs inside the chat span before the request is made: its call is its own.
+    data = run_scenario("pydantic_ai_raw_call_in_hook")
+    assert data["requests"] == 2
+    assert sorted(data["usage_scopes"]) == sorted([PYDANTIC_AI_SCOPE, OPENAI_SCOPE])
 
 
 @needs["pydantic_ai"]
@@ -216,6 +226,14 @@ def test_llama_index_model_call_counts_once(scenario):
     assert data["input_tokens"] == INPUT_TOKENS
     assert data["output_tokens"] == OUTPUT_TOKENS
     assert data["provider_spans"] == 0
+
+
+@needs["llama_index"]
+def test_custom_llm_calling_the_client_itself_is_kept():
+    # A custom LLM's span has no token counts, so its client span is the only record of them.
+    data = run_scenario("llama_index_custom_llm")
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [OPENAI_SCOPE]
 
 
 @needs["llama_index"]
@@ -382,6 +400,11 @@ def summarize(offline, exporter, **extra):
         ),
         "content_spans": sum(
             "input.value" in s.attributes and "output.value" in s.attributes for s in usage
+        ),
+        "trace_context_spans": sum(
+            s.attributes.get("traceroot.trace.user_id") == "offline-user"
+            and s.attributes.get("traceroot.trace.session_id") == "offline-session"
+            for s in usage
         ),
         "context_spans": sum(
             s.attributes.get("user.id") == "offline-user"
@@ -567,6 +590,17 @@ def run_pydantic_ai(scenario, offline):
 
         offline.agent_replies.append(_tool_call_reply())
         agent.run_sync("hi")
+    elif scenario == "pydantic_ai_raw_call_in_hook":
+        from pydantic_ai.capabilities import AbstractCapability
+
+        client = offline.openai()
+
+        class Moderate(AbstractCapability):
+            async def before_model_request(self, ctx, request_context):
+                client.chat.completions.create(**RAW_CALL)
+                return request_context
+
+        Agent(OpenAIChatModel(MODEL, provider=provider), capabilities=[Moderate()]).run_sync("hi")
     elif scenario == "pydantic_ai_stream":
 
         async def drain():
@@ -600,6 +634,27 @@ def run_llama_index(scenario, offline):
             return client.chat.completions.create(**RAW_CALL).choices[0].message.content
 
         FunctionTool.from_defaults(fn=lookup).call(query="hi")
+    elif scenario == "llama_index_custom_llm":
+        from llama_index.core.llms import CompletionResponse, CustomLLM, LLMMetadata
+        from llama_index.core.llms.callbacks import llm_completion_callback
+
+        client = offline.openai()
+
+        class OwnClientLLM(CustomLLM):
+            @property
+            def metadata(self):
+                return LLMMetadata()
+
+            @llm_completion_callback()
+            def complete(self, prompt, formatted=False, **kwargs):
+                reply = client.chat.completions.create(**RAW_CALL)
+                return CompletionResponse(text=reply.choices[0].message.content)
+
+            @llm_completion_callback()
+            def stream_complete(self, prompt, formatted=False, **kwargs):
+                raise NotImplementedError
+
+        OwnClientLLM().complete("hi")
     elif scenario == "llama_index_achat":
         asyncio.run(llm.achat(messages))
     elif scenario == "llama_index_complete":
