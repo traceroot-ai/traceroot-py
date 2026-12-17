@@ -161,10 +161,21 @@ def test_chat_span_names_the_model_of_a_per_call_config(instrumented):
     assert chat.name == "chat gpt-4.1"
 
 
-def test_hidden_inputs_keep_content_out_of_ag2_spans(monkeypatch, memory_exporter):
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "OPENINFERENCE_HIDE_INPUTS",
+        "OPENINFERENCE_HIDE_OUTPUTS",
+        "OPENINFERENCE_HIDE_INPUT_MESSAGES",
+        "OPENINFERENCE_HIDE_OUTPUT_MESSAGES",
+        "OPENINFERENCE_HIDE_INPUT_TEXT",
+        "OPENINFERENCE_HIDE_OUTPUT_TEXT",
+    ],
+)
+def test_hidden_inputs_keep_content_out_of_ag2_spans(monkeypatch, memory_exporter, setting):
     from traceroot.instrumentation._instrumentors import AutogenInstrumentor
 
-    monkeypatch.setenv("OPENINFERENCE_HIDE_INPUTS", "true")
+    monkeypatch.setenv(setting, "true")
     AutogenInstrumentor().instrument(tracer_provider=trace.get_tracer_provider())
     try:
         _ask(TOOL_CALL, ANSWER, tools=[lookup])
