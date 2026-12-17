@@ -1299,6 +1299,15 @@ async def _run_async_inner(
         # Retain the scorer -> emitted-metric ownership so an explicit result.upload() re-declares it
         # on finish_run (the same manifest this run sent below). None when nothing was emitted.
         emitted_metrics={k: sorted(v) for k, v in emitted_ownership.items()} or None,
+        # Retain the identity the run registered under so an explicit result.upload() re-registers
+        # the same evaluation_key/environment instead of falling back to the display name and the
+        # "evaluation" default -- the platform resolves the key before client_run_id, so that
+        # fallback would file the retry under a different evaluation. Taken from the transport (the
+        # value actually sent; a key set directly on it wins over the parameter), falling back to
+        # the run parameters for transports that don't carry the fields (e.g. FakeTransport on a
+        # local "run now, upload later" run).
+        evaluation_key=getattr(active_transport, "evaluation_key", None) or evaluation_key,
+        environment=getattr(active_transport, "environment", None) or environment,
     )
 
     if cancelled_while_closing is not None:
