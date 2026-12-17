@@ -74,6 +74,10 @@ dev = [
     "langchain-openai>=1.0",
     "langchain-groq>=1.0",
     "openai-agents>=0.20.0",
+    # Agno, Pydantic AI and LlamaIndex's OpenAI model for tests/test_nested_llm_usage.py.
+    "agno>=2.5.0",
+    "pydantic-ai-slim[openai]>=1.0",
+    "llama-index-llms-openai>=0.5",
 ]
 
 [project.urls]

@@ -1,7 +1,7 @@
 """Regression tests: one model call counted by both a framework integration and its provider's.
 
-LangChain's ChatOpenAI and ChatGroq, and the OpenAI Agents SDK, record each model call as an LLM span
-with token counts. With the provider's integration also enabled (OPENAI or GROQ), the client records
+LangChain's ChatOpenAI and ChatGroq, the OpenAI Agents SDK, Agno, Pydantic AI and LlamaIndex record
+each model call as an LLM span with token counts. With the provider's integration also enabled (OPENAI or GROQ), the client records
 the same call again inside it, and traceroot would price both.
 
 Each scenario runs in a fresh process, because tracer providers and instrumentation are process-wide.
@@ -22,6 +22,9 @@ LANGCHAIN_SCOPE = "openinference.instrumentation.langchain"
 AGENTS_SCOPE = "openinference.instrumentation.openai_agents"
 OPENAI_SCOPE = "openinference.instrumentation.openai"
 GROQ_SCOPE = "openinference.instrumentation.groq"
+AGNO_SCOPE = "openinference.instrumentation.agno"
+PYDANTIC_AI_SCOPE = "pydantic-ai"
+LLAMA_INDEX_SCOPE = "openinference.instrumentation.llama_index"
 INPUT_TOKENS = 598
 OUTPUT_TOKENS = 53
 
@@ -29,7 +32,14 @@ needs = {
     module: pytest.mark.skipif(
         importlib.util.find_spec(module) is None, reason=f"{module} not installed"
     )
-    for module in ("langchain_openai", "langchain_groq", "agents")
+    for module in (
+        "langchain_openai",
+        "langchain_groq",
+        "agents",
+        "agno",
+        "pydantic_ai",
+        "llama_index",
+    )
 }
 
 
@@ -156,6 +166,64 @@ def test_raw_call_in_an_agents_tool_is_kept():
     data = run_scenario("agents_raw_call_in_tool")
     assert data["requests"] == 3
     assert sorted(data["usage_scopes"]) == sorted([AGENTS_SCOPE, AGENTS_SCOPE, OPENAI_SCOPE])
+
+
+@needs["agno"]
+@pytest.mark.parametrize("scenario", ["run", "arun", "stream"])
+def test_agno_model_call_counts_once(scenario):
+    data = run_scenario(f"agno_{scenario}")
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [AGNO_SCOPE]
+    assert data["input_tokens"] == INPUT_TOKENS
+    assert data["output_tokens"] == OUTPUT_TOKENS
+    assert data["provider_spans"] == 0
+
+
+@needs["agno"]
+def test_raw_call_in_an_agno_tool_is_kept():
+    # Agno runs a tool between its model calls, outside their spans: the tool's request is its own.
+    data = run_scenario("agno_raw_call_in_tool")
+    assert data["requests"] == 3
+    assert sorted(data["usage_scopes"]) == sorted([AGNO_SCOPE, AGNO_SCOPE, OPENAI_SCOPE])
+
+
+@needs["pydantic_ai"]
+@pytest.mark.parametrize("scenario", ["run", "stream"])
+def test_pydantic_ai_model_call_counts_once(scenario):
+    data = run_scenario(f"pydantic_ai_{scenario}")
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [PYDANTIC_AI_SCOPE]
+    assert data["input_tokens"] == INPUT_TOKENS
+    assert data["output_tokens"] == OUTPUT_TOKENS
+    assert data["provider_spans"] == 0
+
+
+@needs["pydantic_ai"]
+def test_raw_call_in_a_pydantic_ai_tool_is_kept():
+    data = run_scenario("pydantic_ai_raw_call_in_tool")
+    assert data["requests"] == 3
+    assert sorted(data["usage_scopes"]) == sorted(
+        [PYDANTIC_AI_SCOPE, PYDANTIC_AI_SCOPE, OPENAI_SCOPE]
+    )
+
+
+@needs["llama_index"]
+@pytest.mark.parametrize("scenario", ["chat", "achat", "complete", "stream_chat"])
+def test_llama_index_model_call_counts_once(scenario):
+    data = run_scenario(f"llama_index_{scenario}")
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [LLAMA_INDEX_SCOPE]
+    assert data["input_tokens"] == INPUT_TOKENS
+    assert data["output_tokens"] == OUTPUT_TOKENS
+    assert data["provider_spans"] == 0
+
+
+@needs["llama_index"]
+def test_raw_call_in_a_llama_index_tool_is_kept():
+    # A FunctionTool span is not a model call, so the request made inside it is counted.
+    data = run_scenario("llama_index_raw_call_in_tool")
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [OPENAI_SCOPE]
 
 
 # --- Runs in the fresh process --------------------------------------------------------------------
@@ -441,6 +509,107 @@ def run_agents(scenario, offline):
         Runner.run_sync(agent, "hi")
 
 
+def _tool_call_reply():
+    reply = json.loads(json.dumps(COMPLETION))
+    reply["choices"][0]["message"] = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "call_offline",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": json.dumps({"query": "hi"})},
+            }
+        ],
+    }
+    reply["choices"][0]["finish_reason"] = "tool_calls"
+    return reply
+
+
+def run_agno(scenario, offline):
+    from agno.agent import Agent
+    from agno.models.openai import OpenAIChat
+
+    model = OpenAIChat(
+        id=MODEL, client=offline.openai(), async_client=offline.openai(is_async=True)
+    )
+    if scenario == "agno_raw_call_in_tool":
+        client = offline.openai()
+
+        def lookup(query: str) -> str:
+            """Look something up."""
+            return client.chat.completions.create(**RAW_CALL).choices[0].message.content
+
+        offline.agent_replies.append(_tool_call_reply())
+        Agent(model=model, tools=[lookup]).run("hi")
+    elif scenario == "agno_arun":
+        asyncio.run(Agent(model=model).arun("hi"))
+    elif scenario == "agno_stream":
+        list(Agent(model=model).run("hi", stream=True))
+    else:
+        Agent(model=model).run("hi")
+
+
+def run_pydantic_ai(scenario, offline):
+    from pydantic_ai import Agent
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    provider = OpenAIProvider(openai_client=offline.openai(is_async=True))
+    agent = Agent(OpenAIChatModel(MODEL, provider=provider))
+    if scenario == "pydantic_ai_raw_call_in_tool":
+        client = offline.openai()
+
+        @agent.tool_plain
+        def lookup(query: str) -> str:
+            """Look something up."""
+            return client.chat.completions.create(**RAW_CALL).choices[0].message.content
+
+        offline.agent_replies.append(_tool_call_reply())
+        agent.run_sync("hi")
+    elif scenario == "pydantic_ai_stream":
+
+        async def drain():
+            async with agent.run_stream("hi") as result:
+                return await result.get_output()
+
+        asyncio.run(drain())
+    else:
+        agent.run_sync("hi")
+
+
+def run_llama_index(scenario, offline):
+    from llama_index.core.llms import ChatMessage
+    from llama_index.llms.openai import OpenAI
+
+    llm = OpenAI(
+        model=MODEL,
+        api_key="offline-placeholder",
+        max_retries=0,
+        http_client=offline._http(False),
+        async_http_client=offline._http(True),
+    )
+    messages = [ChatMessage(role="user", content="hi")]
+    if scenario == "llama_index_raw_call_in_tool":
+        from llama_index.core.tools import FunctionTool
+
+        client = offline.openai()
+
+        def lookup(query: str) -> str:
+            """Look something up."""
+            return client.chat.completions.create(**RAW_CALL).choices[0].message.content
+
+        FunctionTool.from_defaults(fn=lookup).call(query="hi")
+    elif scenario == "llama_index_achat":
+        asyncio.run(llm.achat(messages))
+    elif scenario == "llama_index_complete":
+        llm.complete("hi")
+    elif scenario == "llama_index_stream_chat":
+        list(llm.stream_chat(messages))
+    else:
+        llm.chat(messages)
+
+
 def run_mock(scenario):
     from openinference.instrumentation import using_attributes
     from opentelemetry import trace
@@ -461,6 +630,12 @@ def run_mock(scenario):
         trace.set_tracer_provider(host_provider)
     if scenario.startswith("agents_"):
         integrations = [Integration.OPENAI_AGENTS, Integration.OPENAI]
+    elif scenario.startswith("agno_"):
+        integrations = [Integration.AGNO, Integration.OPENAI]
+    elif scenario.startswith("pydantic_ai_"):
+        integrations = [Integration.PYDANTIC_AI, Integration.OPENAI]
+    elif scenario.startswith("llama_index_"):
+        integrations = [Integration.LLAMA_INDEX, Integration.OPENAI]
     elif scenario.startswith("groq_"):
         integrations = [Integration.LANGCHAIN, Integration.GROQ]
     elif scenario == "openai_langchain_only":
@@ -487,6 +662,12 @@ def run_mock(scenario):
         with using_attributes(user_id="offline-user", session_id="offline-session"):
             if scenario.startswith("agents_"):
                 run_agents(scenario, offline)
+            elif scenario.startswith("agno_"):
+                run_agno(scenario, offline)
+            elif scenario.startswith("pydantic_ai_"):
+                run_pydantic_ai(scenario, offline)
+            elif scenario.startswith("llama_index_"):
+                run_llama_index(scenario, offline)
             else:
                 run_langchain(scenario, offline)
 

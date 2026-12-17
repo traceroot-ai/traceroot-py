@@ -175,10 +175,40 @@ def mark_local_eval_run():
 _ANTHROPIC_SCOPE = "com.anthropic.sdk.python"
 _OPENAI_SCOPE = "openinference.instrumentation.openai"
 _CLIENT_SCOPES = frozenset((_OPENAI_SCOPE, "openinference.instrumentation.groq"))
-# The OpenAI Agents SDK's model call spans (generation and response spans, both LLM spans with the
-# call's usage) are made current while the model runs, so the client span of the same call starts
-# as their child, and only it does: tools run outside them.
-_OPENAI_AGENTS_SCOPE = "openinference.instrumentation.openai_agents"
+# Frameworks whose model call span is current while the model runs, so the client span of the same
+# call starts as its direct child, and only it does: tools run outside it. Each entry says how to
+# tell that span from the framework's other spans when the client span starts.
+#
+# The OpenAI Agents SDK (generation and response spans) and Agno (OpenAIChat.invoke and the other
+# model classes) mark their LLM spans before the call. Pydantic AI's own span is converted to an
+# OpenInference LLM span only when it ends, but it carries gen_ai.operation.name "chat" from the
+# start. LlamaIndex sets the span kind when the span ends too; its spans are named
+# "<model class>.<method>", and only the LLM interface methods below are model calls.
+_LLAMA_INDEX_MODEL_METHODS = frozenset(
+    f"{prefix}{method}"
+    for prefix in ("", "a", "stream_", "astream_")
+    for method in ("chat", "complete")
+)
+
+
+def _is_llm_kind(parent: Any) -> bool:
+    return (getattr(parent, "attributes", None) or {}).get("openinference.span.kind") == "LLM"
+
+
+def _is_pydantic_ai_chat(parent: Any) -> bool:
+    return (getattr(parent, "attributes", None) or {}).get("gen_ai.operation.name") == "chat"
+
+
+def _is_llama_index_model_method(parent: Any) -> bool:
+    return getattr(parent, "name", "").rpartition(".")[2] in _LLAMA_INDEX_MODEL_METHODS
+
+
+_FRAMEWORK_MODEL_CALL: dict[str, Callable[[Any], bool]] = {
+    "openinference.instrumentation.openai_agents": _is_llm_kind,
+    "openinference.instrumentation.agno": _is_llm_kind,
+    "pydantic-ai": _is_pydantic_ai_chat,
+    "openinference.instrumentation.llama_index": _is_llama_index_model_method,
+}
 _recording_span: ContextVar[Span | None] = ContextVar("traceroot_recording_span", default=None)
 
 
@@ -204,7 +234,7 @@ def _is_duplicate_native_span(span: ReadableSpan, parent_context: Context | None
     scope = getattr(span, "instrumentation_scope", None)
     if scope is None:
         return False
-    if scope.name == _OPENAI_SCOPE and _is_in_agents_model_call(span, parent_context):
+    if scope.name == _OPENAI_SCOPE and _is_in_framework_model_call(span, parent_context):
         return True
     recording = _recording_span.get()
     # A call whose integration span is not recorded keeps its native span: it is the only record.
@@ -217,19 +247,16 @@ def _is_duplicate_native_span(span: ReadableSpan, parent_context: Context | None
     )
 
 
-def _is_in_agents_model_call(span: ReadableSpan, parent_context: Context | None) -> bool:
+def _is_in_framework_model_call(span: ReadableSpan, parent_context: Context | None) -> bool:
     parent = otel_trace.get_current_span(parent_context)
     parent_scope = getattr(parent, "instrumentation_scope", None)
-    if parent_scope is None or parent_scope.name != _OPENAI_AGENTS_SCOPE:
+    is_model_call = _FRAMEWORK_MODEL_CALL.get(parent_scope.name) if parent_scope else None
+    if is_model_call is None:
         return False
     # A recorded parent only: an unrecorded one leaves the client span as the only record.
     if not parent.is_recording() or span.parent is None:
         return False
-    attributes = getattr(parent, "attributes", None) or {}
-    return (
-        parent.get_span_context().span_id == span.parent.span_id
-        and attributes.get("openinference.span.kind") == "LLM"
-    )
+    return parent.get_span_context().span_id == span.parent.span_id and is_model_call(parent)
 
 
 class LocalEvalSampler(Sampler):
