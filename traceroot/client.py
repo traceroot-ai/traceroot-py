@@ -80,11 +80,15 @@ class TracerootClient:
             git_ref: Git reference (commit SHA, tag, branch).
                 Falls back to TRACEROOT_GIT_REF env var,
                 then auto-detected from git HEAD.
-            redact: Rewrites each finished span's attributes
-                before export, so personal data never
-                reaches traceroot (other exporters still see
-                the original span). Also runs on event
-                attributes and the status message.
+            redact: Rewrites each span's attributes in the
+                Traceroot batch exporter, so personal data
+                never reaches traceroot (other exporters
+                still see the original span). It runs on the
+                exporter thread and may see attributes added
+                by integration processors, including
+                OpenInference aliases for prompt content.
+                Also runs on event attributes and the status
+                message.
                 traceroot's own bookkeeping keys are not
                 passed in; recorded input, output, metadata
                 and prompt are. Eval results are redacted

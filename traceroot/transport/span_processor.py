@@ -8,7 +8,7 @@ import logging
 import os
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -21,7 +21,7 @@ from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
 )
 from opentelemetry.instrumentation.utils import is_instrumentation_enabled
 from opentelemetry.sdk.trace import Event, ReadableSpan
-from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
 from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
 from opentelemetry.trace import Span, Status
 
@@ -90,6 +90,25 @@ _HELD_BACK_PREFIXES = (
 # Dropped, not marked, when redact fails: ingest expects a JSON object there.
 _METADATA_KEYS = frozenset({SpanAttributes.SPAN_METADATA, SpanAttributes.TRACE_METADATA})
 _STATUS_KEY = "otel.status_description"
+
+
+class _RedactingSpanExporter(SpanExporter):
+    def __init__(
+        self,
+        exporter: SpanExporter,
+        redact_span: Callable[[ReadableSpan], ReadableSpan],
+    ) -> None:
+        self._exporter = exporter
+        self._redact_span = redact_span
+
+    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        return self._exporter.export([self._redact_span(span) for span in spans])
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return self._exporter.force_flush(timeout_millis)
+
+    def shutdown(self) -> None:
+        self._exporter.shutdown()
 
 
 def _blanked(theirs: dict[str, Any], ours: dict[str, Any]) -> dict[str, Any]:
@@ -303,6 +322,8 @@ class TracerootSpanProcessor(BatchSpanProcessor):
             env_timeout = os.environ.get(TRACEROOT_TIMEOUT)
             timeout = float(env_timeout) if env_timeout else DEFAULT_TIMEOUT
 
+        self._redact = redact
+
         # Build endpoint URL
         endpoint = f"{host_url.rstrip('/')}/api/v1/public/traces"
 
@@ -317,6 +338,7 @@ class TracerootSpanProcessor(BatchSpanProcessor):
             timeout=int(timeout),
             compression=Compression.Gzip,
         )
+        exporter = _RedactingSpanExporter(exporter, self._redact_for_export)
 
         # Initialize parent BatchSpanProcessor
         super().__init__(
@@ -329,7 +351,6 @@ class TracerootSpanProcessor(BatchSpanProcessor):
         self._flush_interval = flush_interval
         self._git_repo = git_repo
         self._git_ref = git_ref
-        self._redact = redact
         self._paths_lock = threading.RLock()
         # Bounded OrderedDict: evicts oldest entry when capacity is exceeded,
         # eliminating the on_end race where a parent was removed before a
@@ -443,9 +464,14 @@ class TracerootSpanProcessor(BatchSpanProcessor):
             span_id_hex = format(span.context.span_id, "016x")
             self._ids_path_by_span_id.pop(span_id_hex, None)
             self._name_path_by_span_id.pop(span_id_hex, None)
-        super().on_end(self._redacted(span) if self._redact else span)
+        super().on_end(span)
 
-    def _redacted(self, span) -> ReadableSpan:
+    def _redact_for_export(self, span: ReadableSpan) -> ReadableSpan:
+        if self._redact is None:
+            return span
+        return self._redacted(span)
+
+    def _redacted(self, span: ReadableSpan) -> ReadableSpan:
         # Only traceroot's exporter gets this copy; other processors see the original span.
         # Attributes are a plain dict here, so dropped-attribute counts read 0 on the copy.
         # The status message rides along with the attributes and is popped back out.
