@@ -10,6 +10,7 @@ import dataclasses
 import json
 import math
 import os
+import statistics
 from pathlib import Path
 from typing import Any, Literal
 
@@ -157,6 +158,16 @@ def case_status(item: EvalItemResult) -> str:
     return "not_scored"
 
 
+def _finite_numeric_score(value: Any) -> float | None:
+    if not isinstance(value, (int, float)):
+        return None
+    try:
+        numeric = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
 def aggregate_scores(item_results: list[EvalItemResult]) -> dict[str, ScoreSummary]:
     """Aggregate every produced score by name.
 
@@ -182,19 +193,31 @@ def aggregate_scores(item_results: list[EvalItemResult]) -> dict[str, ScoreSumma
             # aggregate; it still counts as a produced score. An int too large for a float raises
             # OverflowError on the conversion itself -- treat it the same (excluded, not a crash
             # that would lose the whole finished run at the final aggregation step).
-            if isinstance(score.value, (int, float)):
-                try:
-                    fvalue = float(score.value)
-                except (OverflowError, ValueError):
-                    fvalue = None
-                if fvalue is not None and math.isfinite(fvalue):
-                    numeric_sums[score.name] = numeric_sums.get(score.name, 0.0) + fvalue
-                    numeric_counts[score.name] = numeric_counts.get(score.name, 0) + 1
+            fvalue = _finite_numeric_score(score.value)
+            if fvalue is not None:
+                numeric_sums[score.name] = numeric_sums.get(score.name, 0.0) + fvalue
+                numeric_counts[score.name] = numeric_counts.get(score.name, 0) + 1
+
+    # Finite scores can overflow their sum even when their mean is finite. Recompute
+    # only affected metrics with statistics.mean's exact-ratio accumulation.
+    overflowed: dict[str, list[float]] = {
+        name: [] for name, total in numeric_sums.items() if not math.isfinite(total)
+    }
+    if overflowed:
+        for item in item_results:
+            for score in item.scores:
+                if score.name in overflowed:
+                    fvalue = _finite_numeric_score(score.value)
+                    if fvalue is not None:
+                        overflowed[score.name].append(fvalue)
 
     summary: dict[str, ScoreSummary] = {}
     for name in order:
         n = numeric_counts.get(name, 0)
-        mean = numeric_sums[name] / n if n else None
+        if name in overflowed:
+            mean = statistics.mean(overflowed[name])
+        else:
+            mean = numeric_sums[name] / n if n else None
         summary[name] = ScoreSummary(name=name, mean=mean, count=total_counts[name])
     return summary
 
