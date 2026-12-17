@@ -1219,3 +1219,151 @@ async def test_client_query_send_error_marks_span_error_and_propagates():
     roots = [s for s in exporter.get_finished_spans() if s.name == "ClaudeAgent.query"]
     assert len(roots) == 1
     assert roots[0].status.status_code.name == "ERROR"
+
+
+# --- usage since the last result, from Agent SDK 0.2.173 on -------------------
+
+
+def _since(result, **by_model):
+    """The result with the usage since the one before, as the wrapped parser returns it."""
+    result.model_usage_since_last_result = _model_usage(**by_model)
+    return result
+
+
+EARLIER = _times(BOTH, 5)  # what the session used before the query
+ALL = tuple(a + b for a, b in zip(EARLIER, BOTH))
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"resume": "session"},
+        {"continue_conversation": True},
+        {"extra_args": {"resume": "session"}},
+        {"cli_path": "/usr/local/bin/claude"},
+        {"transport": object()},
+        {},
+    ],
+    ids=lambda options: next(iter(options), "resumed by other code"),
+)
+async def test_a_resumed_session_has_its_own_usage_only(options):
+    last = _result(MAIN, claude_opus_5_5=ALL, claude_haiku_5_5=SUB)
+    messages = [
+        _answer("m1"),
+        _answer("s1", HAIKU, parent="t1"),
+        _since(last, claude_opus_5_5=BOTH, claude_haiku_5_5=SUB),
+    ]
+    exporter = await _run_with(messages, Options(**options), options.get("transport"))
+    assert _main(exporter) == [(OPUS, MAIN)]
+    assert _extra(exporter) == [(OPUS, SUB), (HAIKU, SUB)]
+
+
+async def test_usage_since_the_last_result_adds_up():
+    totals = {"claude_opus_5_5": ALL, "claude_haiku_5_5": SUB}
+    messages = [
+        _answer("m1"),
+        _since(_result(MAIN, **totals), claude_opus_5_5=MAIN),
+        _since(_result(MAIN, **totals), claude_opus_5_5=MAIN, claude_haiku_5_5=SUB),
+        _since(_result((0, 0, 0, 0), **totals)),
+    ]
+    exporter = await _run_with(messages, Options(resume="session"))
+    assert _main(exporter) == [(OPUS, _times(MAIN, 2))]
+    assert _extra(exporter) == [(HAIKU, SUB)]
+
+
+async def test_a_model_that_only_the_usage_since_the_last_result_names_is_recorded():
+    """Its name is missing in the totals. The other models still get their usage."""
+    last = _result(MAIN, claude_opus_5_5=MAIN, claude_haiku_5_5=SUB)
+    last = _since(last, claude_opus_5_5=MAIN, claude_sonnet_5_5=SUB, claude_haiku_5_5=SUB)
+    exporter = await _run_with([_answer("m1"), last])
+    assert _main(exporter) == [(OPUS, MAIN)]
+    assert _extra(exporter) == [("claude-sonnet-5-5", SUB), (HAIKU, SUB)]
+
+
+async def test_usage_before_a_clear_is_kept():
+    """/clear sets the totals back to 0."""
+    messages = [
+        _answer("m1"),
+        _since(_result(MAIN, claude_opus_5_5=BOTH), claude_opus_5_5=BOTH),
+        _since(_result((0, 0, 0, 0))),
+        _answer("m2"),
+        _since(_result(MAIN, claude_opus_5_5=BOTH), claude_opus_5_5=BOTH),
+    ]
+    exporter = await _run_with(messages)
+    assert _main(exporter) == [(OPUS, MAIN), (OPUS, MAIN)]
+    assert _extra(exporter) == [(OPUS, _times(SUB, 2))]
+
+
+@pytest.mark.parametrize(
+    "since", [None, "text", {OPUS: None}, _model_usage(claude_opus_5_5=(-1, -1, -1, -1))]
+)
+async def test_the_totals_are_used_if_a_result_lacks_its_own_usage(since):
+    first = _since(_result(MAIN, claude_opus_5_5=BOTH), claude_opus_5_5=BOTH)
+    last = _result(MAIN, claude_opus_5_5=_times(BOTH, 2))
+    last.model_usage_since_last_result = since
+    messages = [_answer("m1"), first, _answer("m2"), last]
+
+    exporter = await _run_with(messages)
+    assert _main(exporter) == [(OPUS, MAIN), (OPUS, MAIN)]
+    assert _extra(exporter) == [(OPUS, _times(SUB, 2))]
+
+    # Those of a resumed session can't be used.
+    exporter = await _run_with(messages, Options(resume="session"))
+    assert _main(exporter) == [(OPUS, MAIN), (OPUS, MAIN)]
+    assert _extra(exporter) == []
+
+
+async def test_each_turn_of_a_resumed_client_has_its_own_usage():
+    client, exporter = await _connected(Options(resume="session"))
+    for n in range(2):
+        total = tuple(a + b for a, b in zip(EARLIER, _times(BOTH, n + 1)))
+        result = _since(_result(MAIN, claude_opus_5_5=total), claude_opus_5_5=BOTH)
+        await _turn(client, _answer(f"m{n}"), result)
+        assert (_main(exporter), _extra(exporter)) == ([(OPUS, MAIN)], [(OPUS, SUB)])
+        exporter.clear()
+
+
+def _parser(data):
+    if data["type"] == "broken":
+        raise ValueError("broken")
+    return ResultMessage("done") if data["type"] == "result" else UserMessage("hi")
+
+
+def test_the_parser_keeps_the_usage_since_the_last_result():
+    parse = claude_agent_sdk.wrap_parse_message(_parser)
+    since = _model_usage(claude_opus_5_5=MAIN)
+    message = parse({"type": "result", "model_usage_since_last_result": since})
+    assert message.model_usage_since_last_result == since
+    assert not hasattr(parse({"type": "result"}), "model_usage_since_last_result")
+    assert not hasattr(parse({"type": "user"}), "model_usage_since_last_result")
+    with pytest.raises(ValueError, match="broken"):
+        parse({"type": "broken"})
+
+
+@pytest.mark.parametrize("parsed", [None, SimpleNamespace(model_usage_since_last_result="own")])
+def test_the_parser_returns_what_the_agent_sdk_made(parsed):
+    """For example once ResultMessage has the field itself."""
+    parse = claude_agent_sdk.wrap_parse_message(lambda data: parsed)
+    assert parse({"type": "result", "model_usage_since_last_result": {}}) is parsed
+    assert parsed is None or parsed.model_usage_since_last_result == "own"
+
+
+@pytest.mark.parametrize("moved", [None, "message_parser", "client"])
+def test_every_reference_to_the_parser_is_wrapped(monkeypatch, moved):
+    modules = {
+        name: SimpleNamespace(parse_message=_parser) for name in ("message_parser", "client")
+    }
+    if moved:
+        del modules[moved].parse_message
+    sdk = SimpleNamespace(query=None, __path__=[])
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", sdk)
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk._internal", SimpleNamespace(__path__=[]))
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, f"claude_agent_sdk._internal.{name}", module)
+    monkeypatch.setattr(claude_agent_sdk, "_WRAPPED", False)
+    claude_agent_sdk.instrument_claude_agent_sdk(_provider()[0])
+    assert sdk.query is not None
+    for name, module in modules.items():
+        if name != moved:
+            message = module.parse_message({"type": "result", "model_usage_since_last_result": {}})
+            assert message.model_usage_since_last_result == {}
