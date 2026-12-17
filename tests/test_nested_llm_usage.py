@@ -299,6 +299,7 @@ def test_late_ag2_usage_span_takes_its_turns_user_and_session():
     # after the turn, while another request's using_attributes are current.
     data = run_scenario("ag2_late_usage")
     assert data["late_usage_user"] == "offline-user"
+    assert data["late_usage_session"] == "offline-session"
 
 
 @needs["ag2"]
@@ -780,19 +781,29 @@ def run_ag2(scenario, offline):
         tools = [lookup]
         offline.agent_replies.append(_tool_call_reply())
     agent = Agent("offline-agent", config=config, tools=tools, middleware=middleware)
+    turns = []
+    if scenario == "ag2_late_usage":
+        from opentelemetry import context as otel_context
+
+        class SaveTurn(BaseMiddleware):
+            async def on_turn(self, call_next, event, context):
+                # Inside traceroot's invoke_agent span, as AG2 saves it for record_usage.
+                turns.append(otel_context.get_current())
+                return await call_next(event, context)
+
+        agent.add_middleware(Middleware(SaveTurn))
     asyncio.run(agent.ask("hi"))
     if scenario in ("ag2_hub_span", "ag2_late_usage"):
         from openinference.instrumentation import using_attributes
-        from opentelemetry import context as otel_context
         from opentelemetry import trace
 
         tracer = trace.get_tracer(AG2_SCOPE)
         if scenario == "ag2_hub_span":
             tracer.start_span("network.channel offline").end()
         else:
-            turn = otel_context.get_current()
+            # A late callback, running while another request's using_attributes are current.
             with using_attributes(user_id="other-user", session_id="other-session"):
-                tracer.start_span("record_usage late", context=turn).end()
+                tracer.start_span("record_usage late", context=turns[0]).end()
 
 
 def run_mock(scenario):
@@ -868,6 +879,7 @@ def run_mock(scenario):
         if scenario == "ag2_late_usage":
             (late,) = [s for s in exporter.get_finished_spans() if s.name == "record_usage late"]
             extra["late_usage_user"] = late.attributes.get("traceroot.trace.user_id")
+            extra["late_usage_session"] = late.attributes.get("traceroot.trace.session_id")
         if scenario == "openai_host_provider":
             extra["host_provider_spans"] = sum(
                 s.instrumentation_scope.name == OPENAI_SCOPE
