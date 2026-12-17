@@ -25,6 +25,16 @@ from traceroot.transport.span_processor import _REDACTABLE_KEYS, TracerootSpanPr
 # ── Fixture ────────────────────────────────────────────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _export_to_memory(monkeypatch):
+    """Nothing listens on localhost:9999, so the real OTLP exporter retries each
+    shutdown flush for up to its 30 s timeout. These tests never read what it sends."""
+    monkeypatch.setattr(
+        "traceroot.transport.span_processor.OTLPSpanExporter",
+        lambda **_: InMemorySpanExporter(),
+    )
+
+
 @pytest.fixture
 def proc_setup():
     """Local TracerProvider with TracerootSpanProcessor + InMemorySpanExporter.
