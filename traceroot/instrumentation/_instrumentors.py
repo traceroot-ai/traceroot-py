@@ -60,8 +60,14 @@ def _instrument_ag2(tracer_provider: TracerProvider | None) -> Callable[[], None
         "traceroot_ag2_user_telemetry"
     )
 
+    # Cleared by uninstrument(): agents built before it keep their middleware, which then records
+    # nothing.
+    active = [True]
+
     class _AutoTelemetry(TelemetryMiddleware):
         def __call__(self, event: Any, context: Any) -> Any:
+            if not active[0]:
+                return BaseMiddleware(event, context)
             # AG2 builds a turn's middleware in this order, in one context: per-call and plugin
             # middleware, then the agent's own from last to first. So a TelemetryMiddleware passed
             # per call, or added to the agent after this one, was built just before it. If it
@@ -95,21 +101,24 @@ def _instrument_ag2(tracer_provider: TracerProvider | None) -> Callable[[], None
     def init(self: Agent, *args: Any, **kwargs: Any) -> None:
         original_init(self, *args, **kwargs)
         try:
-            # Already traced by the user's own, passed to the constructor.
-            if any(isinstance(m, TelemetryMiddleware) for m in self._middleware):
+            # No model_name: AG2 then names the chat span after the model that answered, which
+            # follows a per-call config= or a later change to agent.config.
+            ours = _AutoTelemetry(
+                tracer_provider=tracer_provider,
+                agent_name=self.name,
+                capture_content=capture_content,
+            )
+            # Already traced by the user's own, passed to the constructor, if it exports where
+            # ours would.
+            if any(
+                isinstance(m, TelemetryMiddleware) and _same_span_processor(m, ours)
+                for m in self._middleware
+            ):
                 return
             # Innermost, so each model request gets its own chat span with that request's usage:
             # middleware that calls the model twice in one turn (output validation, a retry)
             # would otherwise put both requests under one chat span holding only the last one's.
-            # No model_name: AG2 then names the chat span after the model that answered, which
-            # follows a per-call config= or a later change to agent.config.
-            self.add_middleware(
-                _AutoTelemetry(
-                    tracer_provider=tracer_provider,
-                    agent_name=self.name,
-                    capture_content=capture_content,
-                )
-            )
+            self.add_middleware(ours)
         except Exception:
             logger.warning(
                 "traceroot: could not add AG2 telemetry to agent %r", self.name, exc_info=True
@@ -119,6 +128,7 @@ def _instrument_ag2(tracer_provider: TracerProvider | None) -> Callable[[], None
     Agent.__init__ = init  # type: ignore[method-assign]
 
     def restore() -> None:
+        active[0] = False
         TelemetryMiddleware.__call__ = original_call  # type: ignore[method-assign]
         Agent.__init__ = original_init  # type: ignore[method-assign]
 
