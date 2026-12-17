@@ -253,6 +253,10 @@ def _subset(
     receive new generated ULIDs each import (same seed + same dataset content order ->
     same cases selected). ``first`` is already order-based.
     """
+    if first is not None and first < 0:
+        raise ValueError("first must be non-negative")
+    if sample is not None and sample < 0:
+        raise ValueError("sample must be non-negative")
     if first is None and sample is None:
         return None, "full", True
     ids = _case_ids(data)
