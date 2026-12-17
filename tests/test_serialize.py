@@ -318,6 +318,38 @@ class TestCustomObjects:
         pair = Pair()
         assert serialize_value([pair, pair]) == [[1, 2], [1, 2]]
 
+    def test_custom_sequence_cycle_through_a_dataclass_does_not_nest(self):
+        from collections.abc import Sequence
+
+        class Bag(Sequence):
+            def __init__(self):
+                self.items = []
+
+            def __getitem__(self, i):
+                return self.items[i]
+
+            def __len__(self):
+                return len(self.items)
+
+        @dataclass
+        class Holder:
+            bag: object
+
+        bag = Bag()
+        holder = Holder(bag)
+        bag.items.append(holder)
+        assert serialize_value(holder) == {"bag": ["<circular ref: Holder>"]}
+
+    def test_self_referencing_dataclass(self):
+        @dataclass
+        class Node:
+            name: str
+            child: object = None
+
+        node = Node("a")
+        node.child = node
+        assert serialize_value(node) == {"name": "a", "child": "<circular ref: Node>"}
+
 
 # ---- MockMessage (the actual bug scenario) ----
 
