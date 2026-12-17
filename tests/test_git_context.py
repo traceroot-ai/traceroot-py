@@ -1,8 +1,11 @@
 """Tests for CI/platform git-context harvesting."""
 
 import logging
+import ntpath
+import types
 
 import traceroot.client as client_mod
+import traceroot.git_context as git_context_mod
 from traceroot.git_context import git_context_from_files, harvest_ci_git_context
 
 
@@ -129,3 +132,60 @@ def test_client_treats_empty_git_env_as_unset(monkeypatch, caplog):
         c = client_mod.TracerootClient(api_key="test", git_repo=None, git_ref=None)
     assert c.git_repo is None and c.git_ref is None
     assert any("git context incomplete" in r.message for r in caplog.records)
+
+
+def _windows_os(cwd):
+    """An ``os`` stand-in with Windows path rules, so these tests run on any platform."""
+    return types.SimpleNamespace(path=ntpath, sep="\\", getcwd=lambda: cwd)
+
+
+def test_source_path_matches_forward_slash_git_root_on_windows(monkeypatch):
+    # git prints C:/repo on Windows; code frames carry C:\repo\...
+    monkeypatch.setattr(git_context_mod, "os", _windows_os(r"C:\repo\src"))
+    monkeypatch.setattr(git_context_mod, "_get_git_root", lambda: "C:/repo")
+    assert git_context_mod._relative_path(r"C:\repo\src\agent.py") == "src/agent.py"
+
+
+def test_source_path_ignores_drive_letter_case_on_windows(monkeypatch):
+    monkeypatch.setattr(git_context_mod, "os", _windows_os(r"D:\other"))
+    monkeypatch.setattr(git_context_mod, "_get_git_root", lambda: "C:/repo")
+    assert git_context_mod._relative_path(r"c:\repo\pkg\tool.py") == "pkg/tool.py"
+
+
+def test_source_path_cwd_fallback_uses_forward_slashes_on_windows(monkeypatch):
+    monkeypatch.setattr(git_context_mod, "os", _windows_os(r"C:\app"))
+    monkeypatch.setattr(git_context_mod, "_get_git_root", lambda: None)
+    assert git_context_mod._relative_path(r"C:\app\src\agent.py") == "src/agent.py"
+
+
+def test_source_path_outside_git_root_and_cwd_is_unchanged_on_windows(monkeypatch):
+    monkeypatch.setattr(git_context_mod, "os", _windows_os(r"D:\app"))
+    monkeypatch.setattr(git_context_mod, "_get_git_root", lambda: "C:/repo")
+    assert git_context_mod._relative_path(r"E:\lib\x.py") == r"E:\lib\x.py"
+
+
+def test_source_path_under_git_root_on_this_platform(tmp_path, monkeypatch):
+    monkeypatch.setattr(git_context_mod, "_get_git_root", lambda: str(tmp_path))
+    nested = tmp_path / "src" / "agent.py"
+    assert git_context_mod._relative_path(str(nested)) == "src/agent.py"
+
+
+def test_source_path_falls_back_to_cwd_when_git_root_misses_on_windows(monkeypatch):
+    monkeypatch.setattr(git_context_mod, "os", _windows_os(r"C:\app"))
+    monkeypatch.setattr(git_context_mod, "_get_git_root", lambda: "C:/repo")
+    assert git_context_mod._relative_path(r"C:\app\src\agent.py") == "src/agent.py"
+
+
+def test_source_path_sibling_of_git_root_is_not_inside_it_on_windows(monkeypatch):
+    monkeypatch.setattr(git_context_mod, "os", _windows_os(r"D:\app"))
+    monkeypatch.setattr(git_context_mod, "_get_git_root", lambda: "C:/repo")
+    assert git_context_mod._relative_path(r"C:\repo-other\x.py") == r"C:\repo-other\x.py"
+
+
+def test_source_path_sibling_of_git_root_is_not_inside_it(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.chdir(root)  # cwd is the root too, so neither base may claim the sibling
+    sibling = str(tmp_path / "repo-other" / "x.py")
+    monkeypatch.setattr(git_context_mod, "_get_git_root", lambda: str(root))
+    assert git_context_mod._relative_path(sibling) == sibling
