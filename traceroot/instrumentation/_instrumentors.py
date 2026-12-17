@@ -95,6 +95,8 @@ def _instrument_ag2(tracer_provider: TracerProvider | None) -> Callable[[], None
         or config.hide_outputs
         or config.hide_input_messages
         or config.hide_output_messages
+        or config.hide_input_text
+        or config.hide_output_text
     )
 
     @functools.wraps(original_init)
