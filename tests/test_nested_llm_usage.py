@@ -102,6 +102,7 @@ def test_chat_groq_call_counts_once(scenario):
     assert data["requests"] == 2
     assert data["usage_scopes"] == [LANGCHAIN_SCOPE, LANGCHAIN_SCOPE]
     assert data["input_tokens"] == 2 * INPUT_TOKENS
+    assert data["output_tokens"] == 2 * OUTPUT_TOKENS
     assert data["provider_spans"] == 0
 
 
