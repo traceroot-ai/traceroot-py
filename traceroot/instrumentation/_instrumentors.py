@@ -6,7 +6,11 @@ registry can treat every integration identically via InstrumentorEntry.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import functools
+import logging
+from typing import TYPE_CHECKING, Any
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace import TracerProvider
@@ -85,3 +89,104 @@ class AgentFrameworkInstrumentor:
 
     def uninstrument(self, **_kwargs: object) -> None:
         AgentFrameworkInstrumentor._instrumented = False
+
+
+_DSPY_SCOPE = "openinference.instrumentation.dspy"
+
+
+class DSPyInstrumentor:
+    """Runs OpenInference's DSPy instrumentation and puts each LM call's token usage on its span.
+
+    OpenInference's LM span carries the model, prompt and reply but no usage, so ingest estimates
+    the tokens from the text. From DSPy 3.0, every LM call ends with ``BaseLM.update_history``,
+    whose entry holds the usage, while that span is current. DSPy 2.6 has no such method, so its
+    spans keep the estimate.
+    """
+
+    _instrumented: bool = False
+    _original: Any = None
+
+    def instrument(self, tracer_provider: TracerProvider | None = None, **_kwargs: object) -> None:
+        if DSPyInstrumentor._instrumented:
+            return
+        from dspy.clients.base_lm import BaseLM
+        from openinference.instrumentation.dspy import DSPyInstrumentor as _Inner
+
+        _Inner().instrument(tracer_provider=tracer_provider)
+        original = getattr(BaseLM, "update_history", None)
+        if original is not None:
+
+            @functools.wraps(original)
+            def update_history(lm: Any, entry: Any, *args: Any, **kwargs: Any) -> Any:
+                try:
+                    _record_dspy_usage(entry.get("usage"))
+                except Exception:
+                    logger.debug("traceroot: could not record DSPy usage", exc_info=True)
+                return original(lm, entry, *args, **kwargs)
+
+            BaseLM.update_history = update_history
+        DSPyInstrumentor._original = original
+        DSPyInstrumentor._instrumented = True
+
+    def uninstrument(self, **_kwargs: object) -> None:
+        if not DSPyInstrumentor._instrumented:
+            return
+        from dspy.clients.base_lm import BaseLM
+        from openinference.instrumentation.dspy import DSPyInstrumentor as _Inner
+
+        if DSPyInstrumentor._original is not None:
+            BaseLM.update_history = DSPyInstrumentor._original
+        _Inner().uninstrument()
+        DSPyInstrumentor._instrumented = False
+
+
+def _record_dspy_usage(usage: Any) -> None:
+    from opentelemetry import trace
+
+    span = trace.get_current_span()
+    scope = getattr(span, "instrumentation_scope", None)
+    # OpenInference opens an LM span for dspy.LM only; a custom LM runs inside the adapter's span.
+    if (
+        not span.is_recording()
+        or scope is None
+        or scope.name != _DSPY_SCOPE
+        or span.attributes.get("openinference.span.kind") != "LLM"
+    ):
+        return
+    if usage == {}:
+        # DSPy clears the usage of an answer from its cache, which made no request. Zero counts
+        # also keep ingest from estimating tokens from the text.
+        span.set_attributes({"llm.token_count.prompt": 0, "llm.token_count.completion": 0})
+        return
+    if not usage:
+        return
+    # Chat Completions names, then the Responses API's (an LM with model_type="responses").
+    prompt = _field(usage, "prompt_tokens", "input_tokens")
+    completion = _field(usage, "completion_tokens", "output_tokens")
+    if prompt is None or completion is None:
+        # DSPy 3.5 keeps only the total in its history; a total alone cannot be priced.
+        return
+    prompt_details = _field(usage, "prompt_tokens_details", "input_tokens_details")
+    counts = {
+        "llm.token_count.prompt": prompt,
+        "llm.token_count.completion": completion,
+        "llm.token_count.total": _field(usage, "total_tokens"),
+        "llm.token_count.prompt_details.cache_read": _field(prompt_details, "cached_tokens"),
+        # LiteLLM reports Anthropic's cache writes here.
+        "llm.token_count.prompt_details.cache_write": _field(usage, "cache_creation_input_tokens"),
+    }
+    span.set_attributes(
+        {
+            key: int(value)
+            for key, value in counts.items()
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+        }
+    )
+
+
+def _field(obj: Any, *names: str) -> Any:
+    for name in names:
+        value = obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+        if value is not None:
+            return value
+    return None

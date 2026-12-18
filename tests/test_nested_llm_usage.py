@@ -8,6 +8,7 @@ Each scenario runs in a fresh process, because tracer providers and instrumentat
 """
 
 import asyncio
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -26,6 +27,7 @@ AGNO_SCOPE = "openinference.instrumentation.agno"
 PYDANTIC_AI_SCOPE = "pydantic-ai"
 LLAMA_INDEX_SCOPE = "openinference.instrumentation.llama_index"
 AGENT_FRAMEWORK_SCOPE = "agent_framework"
+DSPY_SCOPE = "openinference.instrumentation.dspy"
 INPUT_TOKENS = 598
 OUTPUT_TOKENS = 53
 
@@ -41,6 +43,7 @@ needs = {
         "pydantic_ai",
         "llama_index",
         "agent_framework_openai",
+        "dspy",
     )
 }
 
@@ -279,6 +282,24 @@ def test_client_span_kept_under_a_custom_agent_framework_client():
     data = run_scenario("agent_framework_custom_client")
     assert data["requests"] == 1
     assert data["usage_scopes"] == [OPENAI_SCOPE]
+
+
+@needs["dspy"]
+@pytest.mark.skipif(
+    importlib.util.find_spec("dspy") is not None
+    and (
+        not hasattr(importlib.import_module("dspy.clients.base_lm").BaseLM, "update_history")
+        or tuple(int(n) for n in importlib.metadata.version("dspy").split(".")[:2]) >= (3, 5)
+    ),
+    reason="DSPy 2.6 has no update_history, and 3.5 keeps only the total in it",
+)
+def test_dspy_lm_call_records_its_usage():
+    # Before, the LM span had no token counts and ingest estimated them from its text.
+    data = run_scenario("dspy_alone")
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [DSPY_SCOPE]
+    assert data["input_tokens"] == INPUT_TOKENS
+    assert data["output_tokens"] == OUTPUT_TOKENS
 
 
 # --- Runs in the fresh process --------------------------------------------------------------------
@@ -766,6 +787,46 @@ def run_agent_framework(scenario, offline):
     asyncio.run(stream() if scenario == "agent_framework_stream" else agent.run("hi"))
 
 
+def _serve(offline, reply):
+    """An OpenAI-compatible endpoint on localhost. DSPy deep-copies an LM call's options from 3.4,
+    so it cannot be handed an OpenAI client on a mocked transport."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            offline.requests.append(self.rfile.read(int(self.headers["content-length"])))
+            body = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{server.server_port}/v1"
+
+
+def run_dspy(scenario, offline):
+    import dspy
+
+    reply = json.loads(json.dumps(COMPLETION))
+    reply["choices"][0]["message"]["content"] = "[[ ## answer ## ]]\nParis\n\n[[ ## completed ## ]]"
+    lm = dspy.LM(
+        f"openai/{MODEL}",
+        api_key="offline-placeholder",
+        api_base=_serve(offline, reply),
+        cache=False,
+        num_retries=0,
+    )
+    with dspy.context(lm=lm):
+        dspy.Predict("question -> answer")(question="What is the capital of France?")
+
+
 def run_mock(scenario):
     from openinference.instrumentation import using_attributes
     from opentelemetry import trace
@@ -794,6 +855,8 @@ def run_mock(scenario):
         integrations = [Integration.LLAMA_INDEX, Integration.OPENAI]
     elif scenario.startswith("agent_framework_"):
         integrations = [Integration.AGENT_FRAMEWORK, Integration.OPENAI]
+    elif scenario == "dspy_alone":
+        integrations = [Integration.DSPY]
     elif scenario.startswith("groq_"):
         integrations = [Integration.LANGCHAIN, Integration.GROQ]
     elif scenario == "openai_langchain_only":
@@ -831,6 +894,8 @@ def run_mock(scenario):
                 run_llama_index(scenario, offline)
             elif scenario.startswith("agent_framework_"):
                 run_agent_framework(scenario, offline)
+            elif scenario.startswith("dspy_"):
+                run_dspy(scenario, offline)
             else:
                 run_langchain(scenario, offline)
 
