@@ -1,17 +1,19 @@
-"""LangChain integration: OpenInference's instrumentor, plus the ChatAnthropic calls it records.
+"""LangChain integration: OpenInference's instrumentor, plus the model calls it records.
 
 OpenInference creates LangChain spans from callbacks and never makes them current, so the code that
 sends a request cannot find its LLM run through the OTel context. Tracer callbacks cannot tell it
 either: on async paths they run in a copied context. And a chat model's stream methods are not
 handed the run's manager. Every path does go through ``on_chat_model_start``, in the context the
 model then runs in, so the runs are noted there. ``ChatAnthropic._create`` and ``_acreate``, which
-send the request on every path, look them up.
+send the request on every path, look them up. ChatOpenAI and ChatGroq have no such single method, so
+their generate and stream methods do; a stream is marked only while its own code runs, never while
+the caller handles a chunk.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -98,8 +100,83 @@ def _wrap_chat_anthropic(_module: Any) -> None:
         )
 
 
+def _generate(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
+    with mark_recorded_by(_llm_span()):
+        return wrapped(*args, **kwargs)
+
+
+async def _agenerate(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
+    with mark_recorded_by(_llm_span()):
+        return await wrapped(*args, **kwargs)
+
+
+def _stream(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
+    return _marked_steps(wrapped(*args, **kwargs), _llm_span())
+
+
+def _astream(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
+    return _amarked_steps(wrapped(*args, **kwargs), _llm_span())
+
+
+def _marked_steps(chunks: Iterator[Any], span: Span | None) -> Iterator[Any]:
+    try:
+        while True:
+            with mark_recorded_by(span):
+                try:
+                    chunk = next(chunks)
+                except StopIteration:
+                    return
+            yield chunk
+    finally:
+        if close := getattr(chunks, "close", None):
+            with mark_recorded_by(span):
+                close()
+
+
+async def _amarked_steps(chunks: AsyncIterator[Any], span: Span | None) -> AsyncIterator[Any]:
+    try:
+        while True:
+            with mark_recorded_by(span):
+                try:
+                    chunk = await chunks.__anext__()
+                except StopAsyncIteration:
+                    return
+            yield chunk
+    finally:
+        if aclose := getattr(chunks, "aclose", None):
+            with mark_recorded_by(span):
+                await aclose()
+
+
+def _wrap_chat_model(module: str, cls: str, provider: str) -> Callable[[Any], None]:
+    def wrap(_module: Any) -> None:
+        # Runs inside the application's import of the model's package, which must not fail.
+        try:
+            wrap_function_wrapper(module, f"{cls}._generate", _generate)
+            wrap_function_wrapper(module, f"{cls}._agenerate", _agenerate)
+            wrap_function_wrapper(module, f"{cls}._stream", _stream)
+            wrap_function_wrapper(module, f"{cls}._astream", _astream)
+        except Exception:
+            logger.warning(
+                "traceroot: could not wrap %s; with the %s integration also enabled, its calls "
+                "may be counted twice.",
+                cls,
+                provider,
+                exc_info=True,
+            )
+
+    return wrap
+
+
+# BaseChatOpenAI covers ChatOpenAI, AzureChatOpenAI and the other OpenAI-compatible models built on it.
+_wrap_chat_openai = _wrap_chat_model(
+    "langchain_openai.chat_models.base", "BaseChatOpenAI", "OPENAI"
+)
+_wrap_chat_groq = _wrap_chat_model("langchain_groq.chat_models", "ChatGroq", "GROQ")
+
+
 class LangChainInstrumentor:
-    """Installs OpenInference's LangChainInstrumentor and wraps ChatAnthropic, now or once imported."""
+    """Installs OpenInference's LangChainInstrumentor and wraps chat models, now or once imported."""
 
     _hooked: bool = False
 
@@ -113,6 +190,8 @@ class LangChainInstrumentor:
             module, "AsyncCallbackManager.on_chat_model_start", _aon_chat_model_start
         )
         register_post_import_hook(_wrap_chat_anthropic, "langchain_anthropic")
+        register_post_import_hook(_wrap_chat_openai, "langchain_openai")
+        register_post_import_hook(_wrap_chat_groq, "langchain_groq")
         LangChainInstrumentor._hooked = True
 
     def uninstrument(self, **_kwargs: object) -> None:
