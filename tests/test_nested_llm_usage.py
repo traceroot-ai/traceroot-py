@@ -302,6 +302,64 @@ def test_dspy_lm_call_records_its_usage():
     assert data["output_tokens"] == OUTPUT_TOKENS
 
 
+def _dspy_version():
+    if importlib.util.find_spec("dspy") is None:
+        return (0, 0)
+    return tuple(int(n) for n in importlib.metadata.version("dspy").split(".")[:2])
+
+
+@needs["dspy"]
+@pytest.mark.skipif(
+    _dspy_version() >= (3, 4), reason="DSPy 3.4 calls providers without the OpenAI client"
+)
+@pytest.mark.parametrize("scenario", ["call", "acall", "no_history"])
+def test_dspy_model_call_counts_once(scenario):
+    data = run_scenario(f"dspy_{scenario}")
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [DSPY_SCOPE]
+    assert data["input_tokens"] == INPUT_TOKENS
+    assert data["output_tokens"] == OUTPUT_TOKENS
+    assert data["provider_spans"] == 0
+    # DSPy's span reads using_attributes itself, so the user and session stay on the trace.
+    assert data["context_spans"] == 1
+
+
+@needs["dspy"]
+@pytest.mark.skipif(
+    _dspy_version() >= (3, 4), reason="DSPy 3.4 calls providers without the OpenAI client"
+)
+def test_two_requests_in_one_dspy_lm_call_count_twice():
+    data = run_scenario("dspy_two_requests")
+    assert data["requests"] == 2
+    assert data["usage_scopes"] == [DSPY_SCOPE]
+    assert data["input_tokens"] == 2 * INPUT_TOKENS
+    assert data["output_tokens"] == 2 * OUTPUT_TOKENS
+
+
+@needs["dspy"]
+@pytest.mark.skipif(
+    _dspy_version() >= (3, 4), reason="DSPy 3.4 calls providers without the OpenAI client"
+)
+def test_client_span_kept_under_a_dspy_span_traceroot_does_not_export():
+    # The user's own DSPy instrumentation on another provider, with only Integration.OPENAI on.
+    data = run_scenario("dspy_foreign_instrumentation")
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [OPENAI_SCOPE]
+    assert data["input_tokens"] == INPUT_TOKENS
+
+
+@needs["dspy"]
+@pytest.mark.skipif(
+    _dspy_version() >= (3, 5), reason="DSPy 3.5's adapters reject this offline reply"
+)
+def test_client_span_kept_under_a_custom_dspy_lm():
+    # OpenInference opens no LM span for a custom LM, so its client span is the record of the call.
+    data = run_scenario("dspy_custom_lm")
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [OPENAI_SCOPE]
+    assert data["input_tokens"] == INPUT_TOKENS
+
+
 # --- Runs in the fresh process --------------------------------------------------------------------
 
 MODEL = "gpt-4o-mini"
@@ -823,8 +881,42 @@ def run_dspy(scenario, offline):
         cache=False,
         num_retries=0,
     )
-    with dspy.context(lm=lm):
-        dspy.Predict("question -> answer")(question="What is the capital of France?")
+    predict = dspy.Predict("question -> answer")
+    question = "What is the capital of France?"
+    if scenario == "dspy_custom_lm":
+        offline.agent_replies.append(reply)
+        client = offline.openai()
+
+        class OwnLM(dspy.BaseLM):
+            def forward(self, prompt=None, messages=None, **kwargs):
+                return client.chat.completions.create(model=MODEL, messages=messages)
+
+        lm = OwnLM(MODEL)
+    elif scenario == "dspy_two_requests":
+
+        class TwiceLM(dspy.LM):
+            def forward(self, *args, **kwargs):
+                super().forward(*args, **kwargs)
+                return super().forward(*args, **kwargs)
+
+        lm = TwiceLM(
+            lm.model,
+            api_key="offline-placeholder",
+            api_base=lm.kwargs["api_base"],
+            cache=False,
+            num_retries=0,
+        )
+    elif scenario == "dspy_foreign_instrumentation":
+        from openinference.instrumentation.dspy import DSPyInstrumentor
+        from opentelemetry.sdk.trace import TracerProvider
+
+        DSPyInstrumentor().instrument(tracer_provider=TracerProvider())
+    # With history off, DSPy records no usage of its own: the client span's is all there is.
+    with dspy.context(lm=lm, disable_history=scenario == "dspy_no_history"):
+        if scenario == "dspy_acall":
+            asyncio.run(predict.acall(question=question))
+        else:
+            predict(question=question)
 
 
 def run_mock(scenario):
@@ -857,6 +949,10 @@ def run_mock(scenario):
         integrations = [Integration.AGENT_FRAMEWORK, Integration.OPENAI]
     elif scenario == "dspy_alone":
         integrations = [Integration.DSPY]
+    elif scenario == "dspy_foreign_instrumentation":
+        integrations = [Integration.OPENAI]
+    elif scenario.startswith("dspy_"):
+        integrations = [Integration.DSPY, Integration.OPENAI]
     elif scenario.startswith("groq_"):
         integrations = [Integration.LANGCHAIN, Integration.GROQ]
     elif scenario == "openai_langchain_only":

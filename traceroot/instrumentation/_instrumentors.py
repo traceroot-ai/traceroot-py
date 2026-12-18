@@ -153,6 +153,10 @@ def _record_dspy_usage(usage: Any) -> None:
         or span.attributes.get("openinference.span.kind") != "LLM"
     ):
         return
+    if "llm.token_count.prompt" in span.attributes:
+        # The call's OpenAI client spans already moved their usage here (see the span processor),
+        # summed over every request; DSPy's history holds the last response's only.
+        return
     if usage == {}:
         # DSPy clears the usage of an answer from its cache, which made no request. Zero counts
         # also keep ingest from estimating tokens from the text.

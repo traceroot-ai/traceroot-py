@@ -244,7 +244,38 @@ _FRAMEWORK_MODEL_CALL: dict[str, Callable[[Any], bool]] = {
     "openinference.instrumentation.llama_index": _is_llama_index_model_method,
     _AGENT_FRAMEWORK_SCOPE: _is_agent_framework_openai_call,
 }
+_DSPY_SCOPE = "openinference.instrumentation.dspy"
 _recording_span: ContextVar[Span | None] = ContextVar("traceroot_recording_span", default=None)
+
+
+def _dspy_lm_span_around(span: ReadableSpan, parent_context: Context | None) -> Span | None:
+    """The DSPy LM span an OpenAI client span runs in directly, while it records.
+
+    DSPy sends OpenAI requests through LiteLLM, which uses the OpenAI client. OpenInference's DSPy
+    LM span may have no usage of its own (DSPy 2.6, or history turned off), so the client span's
+    usage is moved onto it when the client span ends, rather than dropped when it starts.
+    OpenInference opens an LM span for dspy.LM only, so a custom LM keeps its client span.
+    """
+    scope = getattr(span, "instrumentation_scope", None)
+    if scope is None or scope.name != _OPENAI_SCOPE or span.parent is None:
+        return None
+    parent = otel_trace.get_current_span(parent_context)
+    parent_scope = getattr(parent, "instrumentation_scope", None)
+    if (
+        parent_scope is None
+        or parent_scope.name != _DSPY_SCOPE
+        or not parent.is_recording()
+        or parent.get_span_context().span_id != span.parent.span_id
+        or (parent.attributes or {}).get("openinference.span.kind") != "LLM"
+    ):
+        return None
+    return parent
+
+
+def _add_usage(span: Span, usage_from: ReadableSpan) -> None:
+    for key, value in (usage_from.attributes or {}).items():
+        if key.startswith("llm.token_count.") and isinstance(value, int):
+            span.set_attribute(key, (span.attributes or {}).get(key, 0) + value)
 
 
 @contextmanager
@@ -436,6 +467,8 @@ class TracerootSpanProcessor(BatchSpanProcessor):
         # is left alone): drop them at on_end so they never reach traceroot. Also holds the native
         # spans of a model call an integration records (see mark_recorded_by).
         self._local_eval_span_ids: OrderedDict[int, None] = OrderedDict()
+        # OpenAI client spans whose usage moves onto the DSPy LM span they run in when they end.
+        self._usage_moves_to: OrderedDict[int, Span] = OrderedDict()
 
     def on_start(self, span, parent_context=None):
         if self._shut_down:
@@ -444,6 +477,16 @@ class TracerootSpanProcessor(BatchSpanProcessor):
             with self._paths_lock:
                 self._local_eval_span_ids[span.context.span_id] = None
             return
+        lm_span = _dspy_lm_span_around(span, parent_context)
+        if lm_span is not None:
+            with self._paths_lock:
+                # Only an LM span this processor exports: one on another provider (the user's own
+                # DSPy instrumentation) leaves the client span as traceroot's record of the call.
+                lm_id_hex = format(lm_span.get_span_context().span_id, "016x")
+                if lm_id_hex in self._ids_path_by_span_id:
+                    if len(self._usage_moves_to) >= _PATH_MAP_MAX:
+                        self._usage_moves_to.popitem(last=False)
+                    self._usage_moves_to[span.context.span_id] = lm_span
         if span.is_recording():
             span.set_attribute("traceroot.sdk.name", SDK_NAME)
             span.set_attribute("traceroot.sdk.version", SDK_VERSION)
@@ -544,6 +587,11 @@ class TracerootSpanProcessor(BatchSpanProcessor):
             span_id_hex = format(span.context.span_id, "016x")
             self._ids_path_by_span_id.pop(span_id_hex, None)
             self._name_path_by_span_id.pop(span_id_hex, None)
+            lm_span = self._usage_moves_to.pop(span.context.span_id, None)
+        # An LM span that already ended cannot take the usage; the client span then keeps it.
+        if lm_span is not None and lm_span.is_recording():
+            _add_usage(lm_span, span)
+            return
         super().on_end(self._redacted(span) if self._redact else span)
 
     def _redacted(self, span) -> ReadableSpan:
@@ -580,6 +628,8 @@ class TracerootSpanProcessor(BatchSpanProcessor):
 
     def shutdown(self):
         self._shut_down = True
+        with self._paths_lock:
+            self._usage_moves_to.clear()
         super().shutdown()
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
