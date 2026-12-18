@@ -186,6 +186,7 @@ GOOGLE_GENAI_CLIENT_SCOPES = frozenset((_GOOGLE_GENAI_SCOPE,))
 _GOOGLE_GENAI_MODEL_CALLS = frozenset(
     f"{prefix}GenerateContent{suffix}" for prefix in ("", "Async") for suffix in ("", "Stream")
 )
+_ALL_CLIENT_SCOPES = _CLIENT_SCOPES | ANTHROPIC_CLIENT_SCOPES | GOOGLE_GENAI_CLIENT_SCOPES
 # Frameworks whose model call span is current while the model runs, so the client span of the same
 # call starts as its direct child, and only it does: tools run outside it. Each entry says how to
 # tell that span from the framework's other spans when the client span starts.
@@ -266,7 +267,11 @@ def _is_duplicate_native_span(span: ReadableSpan, parent_context: Context | None
     scope = getattr(span, "instrumentation_scope", None)
     if scope is None:
         return False
-    if scope.name == _OPENAI_SCOPE and _is_in_framework_model_call(span, parent_context):
+    # Anthropic's SDK traces every call by itself, so a framework's Claude call is stored twice with
+    # only the framework's integration on.
+    if _is_client_span(span, scope.name, _ALL_CLIENT_SCOPES) and _is_in_framework_model_call(
+        span, parent_context
+    ):
         return True
     recording = _recording_span.get()
     if recording is None:
@@ -275,12 +280,15 @@ def _is_duplicate_native_span(span: ReadableSpan, parent_context: Context | None
     # A call whose integration span is not recorded keeps its native span: it is the only record.
     if not recorded_by.is_recording():
         return False
-    name = scope.name
-    if name.startswith(f"{_ANTHROPIC_SCOPE}."):
-        name = _ANTHROPIC_SCOPE
-    if name not in client_scopes:
+    return _is_client_span(span, scope.name, client_scopes)
+
+
+def _is_client_span(span: ReadableSpan, scope_name: str, client_scopes: frozenset[str]) -> bool:
+    if scope_name.startswith(f"{_ANTHROPIC_SCOPE}."):
+        scope_name = _ANTHROPIC_SCOPE
+    if scope_name not in client_scopes:
         return False
-    return name != _GOOGLE_GENAI_SCOPE or span.name in _GOOGLE_GENAI_MODEL_CALLS
+    return scope_name != _GOOGLE_GENAI_SCOPE or span.name in _GOOGLE_GENAI_MODEL_CALLS
 
 
 def _is_in_framework_model_call(span: ReadableSpan, parent_context: Context | None) -> bool:
