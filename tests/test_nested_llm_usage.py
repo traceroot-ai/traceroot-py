@@ -25,6 +25,7 @@ GROQ_SCOPE = "openinference.instrumentation.groq"
 AGNO_SCOPE = "openinference.instrumentation.agno"
 PYDANTIC_AI_SCOPE = "pydantic-ai"
 LLAMA_INDEX_SCOPE = "openinference.instrumentation.llama_index"
+AGENT_FRAMEWORK_SCOPE = "agent_framework"
 INPUT_TOKENS = 598
 OUTPUT_TOKENS = 53
 
@@ -39,6 +40,7 @@ needs = {
         "agno",
         "pydantic_ai",
         "llama_index",
+        "agent_framework_openai",
     )
 }
 
@@ -245,6 +247,40 @@ def test_raw_call_in_a_llama_index_tool_is_kept():
     assert data["usage_scopes"] == [OPENAI_SCOPE]
 
 
+@needs["agent_framework_openai"]
+@pytest.mark.parametrize(
+    "scenario", ["responses", "chat_completions", "stream", "embeddings", "old_semconv"]
+)
+def test_agent_framework_model_call_counts_once(scenario):
+    data = run_scenario(f"agent_framework_{scenario}")
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [AGENT_FRAMEWORK_SCOPE]
+    assert data["input_tokens"] == INPUT_TOKENS
+    assert data["output_tokens"] == (0 if scenario == "embeddings" else OUTPUT_TOKENS)
+    assert data["provider_spans"] == 0
+    # The user and session the dropped client span carried are on the surviving span.
+    assert data["trace_context_spans"] == 1
+
+
+@needs["agent_framework_openai"]
+def test_raw_call_in_an_agent_framework_tool_is_kept():
+    # Agent Framework runs a tool between its chat spans, under the agent span: its call is its own.
+    data = run_scenario("agent_framework_raw_call_in_tool")
+    assert data["requests"] == 3
+    assert sorted(data["usage_scopes"]) == sorted(
+        [AGENT_FRAMEWORK_SCOPE, AGENT_FRAMEWORK_SCOPE, OPENAI_SCOPE]
+    )
+
+
+@needs["agent_framework_openai"]
+def test_client_span_kept_under_a_custom_agent_framework_client():
+    # A chat client of the user's own reports whatever usage it fills in, maybe none, so the
+    # client span it makes stays the record of the call.
+    data = run_scenario("agent_framework_custom_client")
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [OPENAI_SCOPE]
+
+
 # --- Runs in the fresh process --------------------------------------------------------------------
 
 MODEL = "gpt-4o-mini"
@@ -293,6 +329,12 @@ RESPONSE = {
     "tool_choice": "auto",
     "tools": [],
 }
+EMBEDDINGS = {
+    "object": "list",
+    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+    "model": "text-embedding-3-small",
+    "usage": {"prompt_tokens": INPUT_TOKENS, "total_tokens": INPUT_TOKENS},
+}
 RAW_CALL = {"model": MODEL, "messages": [{"role": "user", "content": "offline mock request"}]}
 
 
@@ -332,6 +374,8 @@ class Offline:
         body = json.loads(request.content)
         if request.url.path.endswith("/responses"):
             return httpx.Response(200, json=RESPONSE)
+        if request.url.path.endswith("/embeddings"):
+            return httpx.Response(200, json=EMBEDDINGS)
         if self.agent_replies:
             return httpx.Response(200, json=self.agent_replies.pop(0))
         if body.get("stream"):
@@ -390,7 +434,14 @@ class Offline:
 
 def summarize(offline, exporter, **extra):
     spans = exporter.get_finished_spans()
-    usage = [s for s in spans if "llm.token_count.prompt" in s.attributes]
+    # The backend takes no usage from an invoke_agent span (Agent Framework's repeats its chat
+    # spans' tokens), so neither does this count.
+    usage = [
+        s
+        for s in spans
+        if "llm.token_count.prompt" in s.attributes
+        and s.attributes.get("gen_ai.operation.name") != "invoke_agent"
+    ]
     return {
         "requests": len(offline.requests),
         "usage_scopes": [s.instrumentation_scope.name for s in usage],
@@ -666,6 +717,55 @@ def run_llama_index(scenario, offline):
         llm.chat(messages)
 
 
+def run_agent_framework(scenario, offline):
+    from agent_framework.openai import (
+        OpenAIChatClient,
+        OpenAIChatCompletionClient,
+        OpenAIEmbeddingClient,
+    )
+
+    client = offline.openai(is_async=True)
+    if scenario == "agent_framework_embeddings":
+        embedder = OpenAIEmbeddingClient(model="text-embedding-3-small", async_client=client)
+        asyncio.run(embedder.get_embeddings(["hi"]))
+        return
+    if scenario == "agent_framework_custom_client":
+        from agent_framework import BaseChatClient, ChatResponse, Message
+        from agent_framework.observability import ChatTelemetryLayer
+
+        class OwnClient(ChatTelemetryLayer, BaseChatClient):
+            OTEL_PROVIDER_NAME = "own"
+
+            async def _inner_get_response(self, *, messages, options, **kwargs):
+                reply = await client.chat.completions.create(**RAW_CALL)
+                return ChatResponse(
+                    messages=[Message("assistant", [reply.choices[0].message.content])]
+                )
+
+        asyncio.run(OwnClient().as_agent().run("hi"))
+        return
+    if scenario == "agent_framework_responses":
+        chat = OpenAIChatClient(model=MODEL, async_client=client)
+    else:
+        chat = OpenAIChatCompletionClient(model=MODEL, async_client=client)
+    tools = []
+    if scenario == "agent_framework_raw_call_in_tool":
+        raw = offline.openai()
+
+        def lookup(query: str) -> str:
+            """Look something up."""
+            return raw.chat.completions.create(**RAW_CALL).choices[0].message.content
+
+        tools = [lookup]
+        offline.agent_replies.append(_tool_call_reply())
+    agent = chat.as_agent(tools=tools)
+
+    async def stream():
+        return [update async for update in agent.run("hi", stream=True)]
+
+    asyncio.run(stream() if scenario == "agent_framework_stream" else agent.run("hi"))
+
+
 def run_mock(scenario):
     from openinference.instrumentation import using_attributes
     from opentelemetry import trace
@@ -692,12 +792,17 @@ def run_mock(scenario):
         integrations = [Integration.PYDANTIC_AI, Integration.OPENAI]
     elif scenario.startswith("llama_index_"):
         integrations = [Integration.LLAMA_INDEX, Integration.OPENAI]
+    elif scenario.startswith("agent_framework_"):
+        integrations = [Integration.AGENT_FRAMEWORK, Integration.OPENAI]
     elif scenario.startswith("groq_"):
         integrations = [Integration.LANGCHAIN, Integration.GROQ]
     elif scenario == "openai_langchain_only":
         integrations = [Integration.LANGCHAIN]
     else:
         integrations = [Integration.LANGCHAIN, Integration.OPENAI]
+    if scenario == "agent_framework_old_semconv":
+        # Agent Framework then names the provider in gen_ai.system instead of gen_ai.provider.name.
+        os.environ["OTEL_SEMCONV_STABILITY_OPT_IN"] = "http"
     if scenario == "openai_import_before_initialize":
         import langchain_openai  # noqa: F401
     with patch("traceroot.transport.span_processor.OTLPSpanExporter", return_value=exporter):
@@ -724,6 +829,8 @@ def run_mock(scenario):
                 run_pydantic_ai(scenario, offline)
             elif scenario.startswith("llama_index_"):
                 run_llama_index(scenario, offline)
+            elif scenario.startswith("agent_framework_"):
+                run_agent_framework(scenario, offline)
             else:
                 run_langchain(scenario, offline)
 

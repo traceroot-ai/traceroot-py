@@ -78,6 +78,10 @@ dev = [
     "agno>=2.5.0",
     "pydantic-ai-slim[openai]>=1.0",
     "llama-index-llms-openai>=0.5",
+    # Microsoft Agent Framework's OpenAI clients for tests/test_nested_llm_usage.py. Releases
+    # before 1.10 fail inside their own telemetry ("created in a different Context").
+    "agent-framework-openai>=1.10",
+    "openinference-instrumentation-agent-framework>=0.1.0",
 ]
 
 [project.urls]

@@ -190,6 +190,12 @@ _CLIENT_SCOPES = frozenset((_OPENAI_SCOPE, "openinference.instrumentation.groq")
 # its OpenAI classes are matched: they always report the response's usage, while a custom LLM that
 # calls the client itself may not, and its client span is then the only record of the tokens.
 # openinference-instrumentation-llama-index makes its spans current from 4.7.0 (the floor).
+#
+# Microsoft Agent Framework names its chat and embeddings spans by gen_ai.operation.name and its
+# provider right after they start, before the request. The provider is in gen_ai.system instead
+# when OTEL_SEMCONV_STABILITY_OPT_IN is set without gen_ai_latest_experimental. Only its OpenAI
+# clients are matched (a subclass keeps their provider name): they record the response's usage,
+# while a chat client of the user's own reports whatever usage it fills in, maybe none.
 _LLAMA_INDEX_MODEL_METHODS = frozenset(
     f"{prefix}{method}"
     for prefix in ("", "a", "stream_", "astream_")
@@ -197,6 +203,9 @@ _LLAMA_INDEX_MODEL_METHODS = frozenset(
 )
 _LLAMA_INDEX_OPENAI_CLASSES = frozenset(("OpenAI", "AzureOpenAI", "OpenAILike"))
 _PYDANTIC_AI_SCOPE = "pydantic-ai"
+_AGENT_FRAMEWORK_SCOPE = "agent_framework"
+_AGENT_FRAMEWORK_MODEL_OPERATIONS = frozenset(("chat", "embeddings"))
+_AGENT_FRAMEWORK_OPENAI_PROVIDERS = frozenset(("openai", "azure.ai.openai"))
 _TRACE_CONTEXT_KEYS = {
     "user.id": SpanAttributes.TRACE_USER_ID,
     "session.id": SpanAttributes.TRACE_SESSION_ID,
@@ -219,11 +228,21 @@ def _is_llama_index_model_method(parent: Any) -> bool:
     return cls in _LLAMA_INDEX_OPENAI_CLASSES and method in _LLAMA_INDEX_MODEL_METHODS
 
 
+def _is_agent_framework_openai_call(parent: Any) -> bool:
+    attributes = getattr(parent, "attributes", None) or {}
+    return (
+        attributes.get("gen_ai.operation.name") in _AGENT_FRAMEWORK_MODEL_OPERATIONS
+        and attributes.get("gen_ai.provider.name", attributes.get("gen_ai.system"))
+        in _AGENT_FRAMEWORK_OPENAI_PROVIDERS
+    )
+
+
 _FRAMEWORK_MODEL_CALL: dict[str, Callable[[Any], bool]] = {
     "openinference.instrumentation.openai_agents": _is_llm_kind,
     "openinference.instrumentation.agno": _is_llm_kind,
     _PYDANTIC_AI_SCOPE: _is_pydantic_ai_chat,
     "openinference.instrumentation.llama_index": _is_llama_index_model_method,
+    _AGENT_FRAMEWORK_SCOPE: _is_agent_framework_openai_call,
 }
 _recording_span: ContextVar[Span | None] = ContextVar("traceroot_recording_span", default=None)
 
@@ -429,11 +448,12 @@ class TracerootSpanProcessor(BatchSpanProcessor):
             span.set_attribute("traceroot.sdk.name", SDK_NAME)
             span.set_attribute("traceroot.sdk.version", SDK_VERSION)
             scope = getattr(span, "instrumentation_scope", None)
-            if scope is not None and scope.name == _PYDANTIC_AI_SCOPE:
-                # Pydantic AI's own spans do not read using_attributes. A model call's client span,
-                # which does, is left out of the export, so its user and session go here instead,
-                # under traceroot's keys: OpenInference's converter overwrites session.id on these
-                # spans with Pydantic AI's conversation id when they end.
+            if scope is not None and scope.name in (_PYDANTIC_AI_SCOPE, _AGENT_FRAMEWORK_SCOPE):
+                # Pydantic AI's and Agent Framework's own spans do not read using_attributes. A
+                # model call's client span, which does, is left out of the export, so its user and
+                # session go here instead, under traceroot's keys: OpenInference's converter
+                # overwrites session.id on Pydantic AI's spans with its conversation id when they
+                # end.
                 for key, value in get_attributes_from_context():
                     span.set_attribute(_TRACE_CONTEXT_KEYS.get(key, key), value)
             if self._git_repo:
