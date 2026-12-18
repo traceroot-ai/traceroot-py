@@ -21,7 +21,12 @@ from uuid import UUID
 from openinference.instrumentation.langchain import LangChainInstrumentor as _Inner
 from wrapt import register_post_import_hook, wrap_function_wrapper
 
-from traceroot.transport.span_processor import ANTHROPIC_CLIENT_SCOPES, mark_recorded_by
+from traceroot.transport.span_processor import (
+    ANTHROPIC_CLIENT_SCOPES,
+    GROQ_CLIENT_SCOPES,
+    OPENAI_CLIENT_SCOPES,
+    mark_recorded_by,
+)
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace import TracerProvider
@@ -100,28 +105,12 @@ def _wrap_chat_anthropic(_module: Any) -> None:
         )
 
 
-def _generate(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
-    with mark_recorded_by(_llm_span()):
-        return wrapped(*args, **kwargs)
-
-
-async def _agenerate(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
-    with mark_recorded_by(_llm_span()):
-        return await wrapped(*args, **kwargs)
-
-
-def _stream(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
-    return _marked_steps(wrapped(*args, **kwargs), _llm_span())
-
-
-def _astream(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
-    return _amarked_steps(wrapped(*args, **kwargs), _llm_span())
-
-
-def _marked_steps(chunks: Iterator[Any], span: Span | None) -> Iterator[Any]:
+def _marked_steps(
+    chunks: Iterator[Any], span: Span | None, client_scopes: frozenset[str]
+) -> Iterator[Any]:
     try:
         while True:
-            with mark_recorded_by(span):
+            with mark_recorded_by(span, client_scopes):
                 try:
                     chunk = next(chunks)
                 except StopIteration:
@@ -129,14 +118,16 @@ def _marked_steps(chunks: Iterator[Any], span: Span | None) -> Iterator[Any]:
             yield chunk
     finally:
         if close := getattr(chunks, "close", None):
-            with mark_recorded_by(span):
+            with mark_recorded_by(span, client_scopes):
                 close()
 
 
-async def _amarked_steps(chunks: AsyncIterator[Any], span: Span | None) -> AsyncIterator[Any]:
+async def _amarked_steps(
+    chunks: AsyncIterator[Any], span: Span | None, client_scopes: frozenset[str]
+) -> AsyncIterator[Any]:
     try:
         while True:
-            with mark_recorded_by(span):
+            with mark_recorded_by(span, client_scopes):
                 try:
                     chunk = await chunks.__anext__()
                 except StopAsyncIteration:
@@ -144,18 +135,35 @@ async def _amarked_steps(chunks: AsyncIterator[Any], span: Span | None) -> Async
             yield chunk
     finally:
         if aclose := getattr(chunks, "aclose", None):
-            with mark_recorded_by(span):
+            with mark_recorded_by(span, client_scopes):
                 await aclose()
 
 
-def _wrap_chat_model(module: str, cls: str, provider: str) -> Callable[[Any], None]:
+def _wrap_chat_model(
+    module: str, cls: str, provider: str, client_scopes: frozenset[str]
+) -> Callable[[Any], None]:
+    # Only the model's own client: another client's call in the block (a request hook's) is its own.
+    def generate(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
+        with mark_recorded_by(_llm_span(), client_scopes):
+            return wrapped(*args, **kwargs)
+
+    async def agenerate(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
+        with mark_recorded_by(_llm_span(), client_scopes):
+            return await wrapped(*args, **kwargs)
+
+    def stream(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
+        return _marked_steps(wrapped(*args, **kwargs), _llm_span(), client_scopes)
+
+    def astream(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
+        return _amarked_steps(wrapped(*args, **kwargs), _llm_span(), client_scopes)
+
     def wrap(_module: Any) -> None:
         # Runs inside the application's import of the model's package, which must not fail.
         try:
-            wrap_function_wrapper(module, f"{cls}._generate", _generate)
-            wrap_function_wrapper(module, f"{cls}._agenerate", _agenerate)
-            wrap_function_wrapper(module, f"{cls}._stream", _stream)
-            wrap_function_wrapper(module, f"{cls}._astream", _astream)
+            wrap_function_wrapper(module, f"{cls}._generate", generate)
+            wrap_function_wrapper(module, f"{cls}._agenerate", agenerate)
+            wrap_function_wrapper(module, f"{cls}._stream", stream)
+            wrap_function_wrapper(module, f"{cls}._astream", astream)
         except Exception:
             logger.warning(
                 "traceroot: could not wrap %s; with the %s integration also enabled, its calls "
@@ -170,9 +178,11 @@ def _wrap_chat_model(module: str, cls: str, provider: str) -> Callable[[Any], No
 
 # BaseChatOpenAI covers ChatOpenAI, AzureChatOpenAI and the other OpenAI-compatible models built on it.
 _wrap_chat_openai = _wrap_chat_model(
-    "langchain_openai.chat_models.base", "BaseChatOpenAI", "OPENAI"
+    "langchain_openai.chat_models.base", "BaseChatOpenAI", "OPENAI", OPENAI_CLIENT_SCOPES
 )
-_wrap_chat_groq = _wrap_chat_model("langchain_groq.chat_models", "ChatGroq", "GROQ")
+_wrap_chat_groq = _wrap_chat_model(
+    "langchain_groq.chat_models", "ChatGroq", "GROQ", GROQ_CLIENT_SCOPES
+)
 
 
 class LangChainInstrumentor:

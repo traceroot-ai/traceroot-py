@@ -179,6 +179,7 @@ _GOOGLE_GENAI_SCOPE = "openinference.instrumentation.google_genai"
 _CLIENT_SCOPES = frozenset((_OPENAI_SCOPE, "openinference.instrumentation.groq", _ANTHROPIC_SCOPE))
 ANTHROPIC_CLIENT_SCOPES = frozenset((_ANTHROPIC_SCOPE, "openinference.instrumentation.anthropic"))
 OPENAI_CLIENT_SCOPES = frozenset((_OPENAI_SCOPE,))
+GROQ_CLIENT_SCOPES = frozenset(("openinference.instrumentation.groq",))
 GOOGLE_GENAI_CLIENT_SCOPES = frozenset((_GOOGLE_GENAI_SCOPE,))
 # The Gemini client's model calls. Its other spans are other requests (a context cache's creation),
 # or carry usage a framework may not record (the Interactions API).

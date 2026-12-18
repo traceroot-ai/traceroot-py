@@ -22,6 +22,7 @@ LANGCHAIN_SCOPE = "openinference.instrumentation.langchain"
 AGENTS_SCOPE = "openinference.instrumentation.openai_agents"
 OPENAI_SCOPE = "openinference.instrumentation.openai"
 GROQ_SCOPE = "openinference.instrumentation.groq"
+NATIVE_ANTHROPIC_SCOPE = "com.anthropic.sdk.python"
 AGNO_SCOPE = "openinference.instrumentation.agno"
 PYDANTIC_AI_SCOPE = "pydantic-ai"
 LLAMA_INDEX_SCOPE = "openinference.instrumentation.llama_index"
@@ -112,6 +113,15 @@ def test_raw_call_between_stream_chunks_is_kept():
     data = run_scenario("openai_raw_call_between_chunks")
     assert data["requests"] == 2
     assert sorted(data["usage_scopes"]) == sorted([LANGCHAIN_SCOPE, OPENAI_SCOPE])
+
+
+@needs["langchain_openai"]
+def test_other_client_call_in_a_chat_openai_call_is_kept():
+    # ChatOpenAI's marks name only OpenAI's client: an Anthropic call its request hook makes is its own.
+    data = run_scenario("openai_request_hook_calls_anthropic")
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [LANGCHAIN_SCOPE]
+    assert data["native_anthropic_spans"] == 1
 
 
 @needs["langchain_openai"]
@@ -399,6 +409,9 @@ def summarize(offline, exporter, **extra):
         "provider_spans": sum(
             s.instrumentation_scope.name in (OPENAI_SCOPE, GROQ_SCOPE) for s in spans
         ),
+        "native_anthropic_spans": sum(
+            s.instrumentation_scope.name == NATIVE_ANTHROPIC_SCOPE for s in spans
+        ),
         "content_spans": sum(
             "input.value" in s.attributes and "output.value" in s.attributes for s in usage
         ),
@@ -475,8 +488,48 @@ def run_langchain(scenario, offline):
             return client.chat.completions.create(**RAW_CALL).choices[0].message.content
 
         lookup.invoke({"query": "hi"})
+    elif scenario == "request_hook_calls_anthropic":
+        import httpx
+        from langchain_openai import ChatOpenAI
+
+        def check(request):
+            anthropic_client().messages.create(**ANTHROPIC_CALL)
+
+        hooked = httpx.Client(
+            transport=httpx.MockTransport(offline.respond), event_hooks={"request": [check]}
+        )
+        ChatOpenAI(
+            model=MODEL, api_key="offline-placeholder", max_retries=0, http_client=hooked
+        ).invoke("hi")
     else:
         offline.chat_openai().invoke("hi")
+
+
+ANTHROPIC_CALL = {
+    "model": "claude-sonnet-4-6",
+    "max_tokens": 100,
+    "messages": [{"role": "user", "content": "offline mock request"}],
+}
+ANTHROPIC_MESSAGE = {
+    "id": "msg_offline",
+    "type": "message",
+    "role": "assistant",
+    "content": [{"type": "text", "text": "offline mock"}],
+    "model": "claude-sonnet-4-6",
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": INPUT_TOKENS, "output_tokens": OUTPUT_TOKENS},
+}
+
+
+def anthropic_client():
+    import anthropic
+    import httpx2
+
+    transport = httpx2.MockTransport(lambda _request: httpx2.Response(200, json=ANTHROPIC_MESSAGE))
+    return anthropic.Anthropic(
+        api_key="offline-placeholder", max_retries=0, http_client=httpx2.Client(transport=transport)
+    )
 
 
 def run_agents(scenario, offline):
