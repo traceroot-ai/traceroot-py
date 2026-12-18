@@ -34,7 +34,12 @@ from opentelemetry import trace as trace_api
 from wrapt import register_post_import_hook, wrap_function_wrapper
 
 from traceroot.constants import SDK_VERSION
-from traceroot.transport.span_processor import mark_recorded_by
+from traceroot.transport.span_processor import (
+    ANTHROPIC_CLIENT_SCOPES,
+    GOOGLE_GENAI_CLIENT_SCOPES,
+    OPENAI_CLIENT_SCOPES,
+    mark_recorded_by,
+)
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace import TracerProvider
@@ -56,11 +61,12 @@ _CACHE_USAGE = (
 # override the method (Claude) are covered; a model of the user's own may report no usage, and its
 # client span is then the only record of the tokens. Before 2.8 AnthropicLlm reports Anthropic's
 # input_tokens as the prompt, without the cache reads and writes, so Anthropic's own span is the
-# only record of those.
+# only record of those. Each class names the client scopes its calls go through: LiteLLM sends
+# OpenAI's models through the OpenAI client.
 _MODEL_CLASSES = (
-    ("google.adk.models.google_llm", "Gemini", (2, 0)),
-    ("google.adk.models.anthropic_llm", "AnthropicLlm", (2, 8)),
-    ("google.adk.models.lite_llm", "LiteLlm", (2, 0)),
+    ("google.adk.models.google_llm", "Gemini", (2, 0), GOOGLE_GENAI_CLIENT_SCOPES),
+    ("google.adk.models.anthropic_llm", "AnthropicLlm", (2, 8), ANTHROPIC_CLIENT_SCOPES),
+    ("google.adk.models.lite_llm", "LiteLlm", (2, 0), OPENAI_CLIENT_SCOPES),
 )
 
 
@@ -101,13 +107,16 @@ def _call_llm_span() -> Span | None:
     return span
 
 
-def _generate_content_async(
-    wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any
-) -> AsyncIterator[Any]:
-    span = None
-    if GoogleADKInstrumentor._enabled and _called_by_adk_flow():
-        span = _call_llm_span()
-    return _marked_steps(wrapped(*args, **kwargs), span)
+def _generate_content_async(client_scopes: frozenset[str]) -> Callable[..., Any]:
+    def wrapper(
+        wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any
+    ) -> AsyncIterator[Any]:
+        span = None
+        if GoogleADKInstrumentor._enabled and _called_by_adk_flow():
+            span = _call_llm_span()
+        return _marked_steps(wrapped(*args, **kwargs), span, client_scopes)
+
+    return wrapper
 
 
 def _record_cache_usage(span: Span, response: Any) -> None:
@@ -122,10 +131,12 @@ def _record_cache_usage(span: Span, response: Any) -> None:
         logger.debug("Could not record the cache usage of an ADK model call", exc_info=True)
 
 
-async def _marked_steps(responses: AsyncIterator[Any], span: Span | None) -> AsyncIterator[Any]:
+async def _marked_steps(
+    responses: AsyncIterator[Any], span: Span | None, client_scopes: frozenset[str]
+) -> AsyncIterator[Any]:
     try:
         while True:
-            with mark_recorded_by(span):
+            with mark_recorded_by(span, client_scopes):
                 try:
                     response = await responses.__anext__()
                 except StopAsyncIteration:
@@ -135,15 +146,19 @@ async def _marked_steps(responses: AsyncIterator[Any], span: Span | None) -> Asy
             yield response
     finally:
         if aclose := getattr(responses, "aclose", None):
-            with mark_recorded_by(span):
+            with mark_recorded_by(span, client_scopes):
                 await aclose()
 
 
-def _wrap_model_class(module: str, cls: str) -> Callable[[Any], None]:
+def _wrap_model_class(
+    module: str, cls: str, client_scopes: frozenset[str]
+) -> Callable[[Any], None]:
     def wrap(_module: Any) -> None:
         # Runs inside the application's import of the model's module, which must not fail.
         try:
-            wrap_function_wrapper(module, f"{cls}.generate_content_async", _generate_content_async)
+            wrap_function_wrapper(
+                module, f"{cls}.generate_content_async", _generate_content_async(client_scopes)
+            )
         except Exception:
             logger.warning(
                 "traceroot: could not wrap ADK's %s; its calls may be counted twice.",
@@ -170,9 +185,9 @@ class GoogleADKInstrumentor:
             GoogleADKInstrumentor._enabled = True
         if not GoogleADKInstrumentor._hooked:
             version = _adk_version()
-            for module, cls, since in _MODEL_CLASSES:
+            for module, cls, since, client_scopes in _MODEL_CLASSES:
                 if version >= since:
-                    register_post_import_hook(_wrap_model_class(module, cls), module)
+                    register_post_import_hook(_wrap_model_class(module, cls, client_scopes), module)
             GoogleADKInstrumentor._hooked = True
         try:
             from google.adk.telemetry import node_tracing

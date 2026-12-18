@@ -21,7 +21,7 @@ from uuid import UUID
 from openinference.instrumentation.langchain import LangChainInstrumentor as _Inner
 from wrapt import register_post_import_hook, wrap_function_wrapper
 
-from traceroot.transport.span_processor import mark_recorded_by
+from traceroot.transport.span_processor import ANTHROPIC_CLIENT_SCOPES, mark_recorded_by
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace import TracerProvider
@@ -75,14 +75,14 @@ def _llm_span() -> Span | None:
 def _create(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
     if args[0].get("stream") and _instance.stream_usage is False:
         return wrapped(*args, **kwargs)
-    with mark_recorded_by(_llm_span()):
+    with mark_recorded_by(_llm_span(), ANTHROPIC_CLIENT_SCOPES):
         return wrapped(*args, **kwargs)
 
 
 async def _acreate(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
     if args[0].get("stream") and _instance.stream_usage is False:
         return await wrapped(*args, **kwargs)
-    with mark_recorded_by(_llm_span()):
+    with mark_recorded_by(_llm_span(), ANTHROPIC_CLIENT_SCOPES):
         return await wrapped(*args, **kwargs)
 
 

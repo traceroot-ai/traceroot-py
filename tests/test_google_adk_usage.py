@@ -1,8 +1,8 @@
 """Regression tests: one ADK model call counted by both ADK's call_llm span and the model's client.
 
 ADK records each model call on its call_llm span, with the response's usage. Anthropic's SDK records
-the same call again inside it (it traces every API call on its own), and so does the OpenAI client
-under LiteLLM with the OPENAI integration on. traceroot would price both.
+the same call again inside it (it traces every API call on its own), and so do the client
+integrations: OPENAI under LiteLLM, ANTHROPIC and GOOGLE_GENAI. traceroot would price both.
 
 Each scenario runs in a fresh process, because tracer providers and instrumentation are process-wide.
 """
@@ -34,6 +34,11 @@ needs_litellm = pytest.mark.skipif(
 ADK_SCOPE = "openinference.instrumentation.google_adk"
 NATIVE_SCOPE = "com.anthropic.sdk.python"
 OPENAI_SCOPE = "openinference.instrumentation.openai"
+CLIENT_SCOPES = (
+    OPENAI_SCOPE,
+    "openinference.instrumentation.anthropic",
+    "openinference.instrumentation.google_genai",
+)
 INPUT_TOKENS = 598
 OUTPUT_TOKENS = 53
 CACHE_READ = 100
@@ -69,6 +74,32 @@ def test_claude_call_counts_once(scenario):
     assert data["native_spans"] == 0
 
 
+@pytest.mark.parametrize(
+    "scenario", ["claude_with_anthropic", "gemini_with_genai", "gemini_stream_with_genai"]
+)
+def test_call_counts_once_with_the_client_integration(scenario):
+    data = run_scenario(scenario)
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [ADK_SCOPE]
+    assert data["input_tokens"] == INPUT_TOKENS
+    assert data["output_tokens"] == OUTPUT_TOKENS
+    assert data["client_spans"] == 0
+
+
+def test_gemini_cache_creation_kept_in_a_marked_call():
+    # Creating a context cache is a request of its own, not the model call being recorded.
+    data = run_scenario("genai_cache_and_model_call")
+    assert data["genai_spans"] == ["Caches.create"]
+
+
+def test_other_client_call_kept_in_a_marked_call():
+    # A mark names the clients its call goes through; another client's call in the block (a
+    # callback's or a task's own) is not the recorded one.
+    data = run_scenario("anthropic_call_in_a_gemini_call")
+    assert data["genai_spans"] == []
+    assert data["usage_scopes"] == [CLIENT_SCOPES[1]]
+
+
 @needs_litellm
 def test_litellm_call_counts_once_with_the_openai_integration():
     data = run_scenario("litellm_openai")
@@ -76,7 +107,7 @@ def test_litellm_call_counts_once_with_the_openai_integration():
     assert data["usage_scopes"] == [ADK_SCOPE]
     assert data["input_tokens"] == INPUT_TOKENS
     assert data["output_tokens"] == OUTPUT_TOKENS
-    assert data["openai_spans"] == 0
+    assert data["client_spans"] == 0
 
 
 @pytest.mark.parametrize(
@@ -151,7 +182,7 @@ def test_failure_to_wrap_a_model_class_does_not_break_the_import(caplog):
     from traceroot.instrumentation import google_adk
 
     with patch.object(google_adk, "wrap_function_wrapper", side_effect=AttributeError("Gemini")):
-        google_adk._wrap_model_class("google.adk.models.google_llm", "Gemini")(None)
+        google_adk._wrap_model_class("google.adk.models.google_llm", "Gemini", frozenset())(None)
     assert "could not wrap ADK's Gemini" in caplog.text
 
 
@@ -208,6 +239,30 @@ COMPLETION = {
         "total_tokens": INPUT_TOKENS + OUTPUT_TOKENS,
     },
 }
+GEMINI = {
+    "candidates": [
+        {"content": {"role": "model", "parts": [{"text": "offline mock"}]}, "finishReason": "STOP"}
+    ],
+    "usageMetadata": {
+        "promptTokenCount": INPUT_TOKENS,
+        "candidatesTokenCount": OUTPUT_TOKENS,
+        "totalTokenCount": INPUT_TOKENS + OUTPUT_TOKENS,
+    },
+    "modelVersion": "gemini-2.0-flash",
+}
+# A stream: text first, then the usage on the last chunk, as the Gemini API sends it.
+GEMINI_SSE = "".join(
+    f"data: {json.dumps(chunk)}\r\n\r\n"
+    for chunk in (
+        {"candidates": [{"content": {"role": "model", "parts": [{"text": "offline"}]}}]},
+        GEMINI,
+    )
+)
+CACHED_CONTENT = {
+    "name": "cachedContents/offline",
+    "model": "models/gemini-2.0-flash",
+    "usageMetadata": {"totalTokenCount": INPUT_TOKENS},
+}
 RAW_CALL = {
     "model": CLAUDE,
     "max_tokens": 100,
@@ -232,6 +287,12 @@ def serve(requests, *, cache=False):
             requests.append(self.path)
             if self.path.endswith("/chat/completions"):
                 reply, kind = json.dumps(COMPLETION), "application/json"
+            elif ":streamGenerateContent" in self.path:
+                reply, kind = GEMINI_SSE, "text/event-stream"
+            elif ":generateContent" in self.path:
+                reply, kind = json.dumps(GEMINI), "application/json"
+            elif self.path.endswith("/cachedContents"):
+                reply, kind = json.dumps(CACHED_CONTENT), "application/json"
             elif body.get("stream"):
                 reply, kind = SSE_BODY, "text/event-stream"
             else:
@@ -347,7 +408,8 @@ def summarize(requests, exporter):
         "cache_write": sum(
             s.attributes.get("llm.token_count.prompt_details.cache_write", 0) for s in usage
         ),
-        "openai_spans": sum(s.instrumentation_scope.name == OPENAI_SCOPE for s in spans),
+        "client_spans": sum(s.instrumentation_scope.name in CLIENT_SCOPES for s in spans),
+        "genai_spans": [s.name for s in spans if s.instrumentation_scope.name == CLIENT_SCOPES[2]],
     }
 
 
@@ -359,12 +421,23 @@ def run_mock(scenario):
 
     requests = []
     base_url = serve(requests, cache=scenario == "claude_cache")
-    os.environ.update(ANTHROPIC_BASE_URL=base_url, ANTHROPIC_API_KEY="offline-placeholder")
+    os.environ.update(
+        ANTHROPIC_BASE_URL=base_url,
+        ANTHROPIC_API_KEY="offline-placeholder",
+        GOOGLE_GEMINI_BASE_URL=base_url,
+        GOOGLE_API_KEY="offline-placeholder",
+    )
     if scenario == "claude_imported_first":
         import google.adk.models.anthropic_llm  # noqa: F401
     integrations = [Integration.GOOGLE_ADK]
     if scenario == "litellm_openai":
         integrations.append(Integration.OPENAI)
+    elif scenario == "claude_with_anthropic":
+        integrations.append(Integration.ANTHROPIC)
+    elif scenario == "anthropic_call_in_a_gemini_call":
+        integrations += [Integration.ANTHROPIC, Integration.GOOGLE_GENAI]
+    elif scenario.startswith(("gemini_", "genai_")):
+        integrations.append(Integration.GOOGLE_GENAI)
     if scenario == "adk_instrumented_elsewhere":
         from openinference.instrumentation.google_adk import GoogleADKInstrumentor
         from opentelemetry.sdk.trace import TracerProvider
@@ -402,10 +475,57 @@ def run_mock(scenario):
             "adk_uninstrumented",
             "adk_instrumented_elsewhere",
             "claude_adk_2_7",
+            "claude_with_anthropic",
         ):
             run_agent(claude)
         elif scenario == "claude_stream":
             run_agent(claude, stream=True)
+        elif scenario == "genai_cache_and_model_call":
+            from google import genai
+            from google.genai import types
+            from opentelemetry import trace
+
+            from traceroot.transport.span_processor import (
+                GOOGLE_GENAI_CLIENT_SCOPES,
+                mark_recorded_by,
+            )
+
+            client = genai.Client()
+
+            # A model call an integration records, which first creates a context cache.
+            @traceroot.observe(name="model call")
+            def call():
+                with mark_recorded_by(trace.get_current_span(), GOOGLE_GENAI_CLIENT_SCOPES):
+                    client.caches.create(
+                        model="gemini-2.0-flash",
+                        config=types.CreateCachedContentConfig(system_instruction="be brief"),
+                    )
+                    client.models.generate_content(model="gemini-2.0-flash", contents="hi")
+
+            call()
+        elif scenario == "anthropic_call_in_a_gemini_call":
+            from google import genai
+            from opentelemetry import trace
+
+            from traceroot.transport.span_processor import (
+                GOOGLE_GENAI_CLIENT_SCOPES,
+                mark_recorded_by,
+            )
+
+            client = genai.Client()
+
+            # The block marks a Gemini call; an Anthropic call made inside it is its own.
+            @traceroot.observe(name="model call")
+            def call():
+                with mark_recorded_by(trace.get_current_span(), GOOGLE_GENAI_CLIENT_SCOPES):
+                    client.models.generate_content(model="gemini-2.0-flash", contents="hi")
+                    raw_call()
+
+            call()
+        elif scenario == "gemini_with_genai":
+            run_agent("gemini-2.0-flash")
+        elif scenario == "gemini_stream_with_genai":
+            run_agent("gemini-2.0-flash", stream=True)
         elif scenario == "litellm_openai":
             from google.adk.models.lite_llm import LiteLlm
 

@@ -167,14 +167,24 @@ def mark_local_eval_run():
 
 
 # A model client's own spans: Anthropic's SDK (>=1.14.0) starts one for each API call, on the global
-# tracer provider, and so do the OPENAI and GROQ integrations. An integration above the client (e.g.
-# LangChain's ChatAnthropic, ChatOpenAI or ChatGroq) records the same call, and traceroot would price
-# both. Nothing in either span links them, and equal token counts do not prove they are one call, so
-# the integration says so while the call runs, with mark_recorded_by.
+# tracer provider, and so do the OPENAI, GROQ, ANTHROPIC and GOOGLE_GENAI integrations. An
+# integration above the client (e.g. LangChain's ChatAnthropic, ChatOpenAI or ChatGroq, or Google
+# ADK's model classes) records the same call, and traceroot would price both. Nothing in either span
+# links them, and equal token counts do not prove they are one call, so the integration says so while
+# the call runs, with mark_recorded_by, naming the client scopes the call goes through.
 # Platform clients add a suffix to the scope, e.g. "com.anthropic.sdk.python.bedrock".
 _ANTHROPIC_SCOPE = "com.anthropic.sdk.python"
 _OPENAI_SCOPE = "openinference.instrumentation.openai"
-_CLIENT_SCOPES = frozenset((_OPENAI_SCOPE, "openinference.instrumentation.groq"))
+_GOOGLE_GENAI_SCOPE = "openinference.instrumentation.google_genai"
+_CLIENT_SCOPES = frozenset((_OPENAI_SCOPE, "openinference.instrumentation.groq", _ANTHROPIC_SCOPE))
+ANTHROPIC_CLIENT_SCOPES = frozenset((_ANTHROPIC_SCOPE, "openinference.instrumentation.anthropic"))
+OPENAI_CLIENT_SCOPES = frozenset((_OPENAI_SCOPE,))
+GOOGLE_GENAI_CLIENT_SCOPES = frozenset((_GOOGLE_GENAI_SCOPE,))
+# The Gemini client's model calls. Its other spans are other requests (a context cache's creation),
+# or carry usage a framework may not record (the Interactions API).
+_GOOGLE_GENAI_MODEL_CALLS = frozenset(
+    f"{prefix}GenerateContent{suffix}" for prefix in ("", "Async") for suffix in ("", "Stream")
+)
 # Frameworks whose model call span is current while the model runs, so the client span of the same
 # call starts as its direct child, and only it does: tools run outside it. Each entry says how to
 # tell that span from the framework's other spans when the client span starts.
@@ -225,20 +235,25 @@ _FRAMEWORK_MODEL_CALL: dict[str, Callable[[Any], bool]] = {
     _PYDANTIC_AI_SCOPE: _is_pydantic_ai_chat,
     "openinference.instrumentation.llama_index": _is_llama_index_model_method,
 }
-_recording_span: ContextVar[Span | None] = ContextVar("traceroot_recording_span", default=None)
+_recording_span: ContextVar[tuple[Span, frozenset[str]] | None] = ContextVar(
+    "traceroot_recording_span", default=None
+)
 
 
 @contextmanager
-def mark_recorded_by(span: Span | None) -> Iterator[None]:
+def mark_recorded_by(
+    span: Span | None, client_scopes: frozenset[str] = _CLIENT_SCOPES
+) -> Iterator[None]:
     """Keep model client spans started in the block out of traceroot's export.
 
-    ``span`` records the call.
+    ``span`` records the call, and ``client_scopes`` are the instrumentation scopes of the clients it
+    goes through: other clients' spans in the block (a callback's own call) are kept.
 
     Keep the block to the code that makes the call: it must not span a ``yield`` to the application,
     whose own API calls are not the recorded one. ``None`` marks nothing. Other processors on the
     provider still get the native span.
     """
-    token = _recording_span.set(span)
+    token = _recording_span.set(None if span is None else (span, client_scopes))
     try:
         yield
     finally:
@@ -253,14 +268,18 @@ def _is_duplicate_native_span(span: ReadableSpan, parent_context: Context | None
     if scope.name == _OPENAI_SCOPE and _is_in_framework_model_call(span, parent_context):
         return True
     recording = _recording_span.get()
-    # A call whose integration span is not recorded keeps its native span: it is the only record.
-    if recording is None or not recording.is_recording():
+    if recording is None:
         return False
-    return (
-        scope.name in _CLIENT_SCOPES
-        or scope.name == _ANTHROPIC_SCOPE
-        or scope.name.startswith(f"{_ANTHROPIC_SCOPE}.")
-    )
+    recorded_by, client_scopes = recording
+    # A call whose integration span is not recorded keeps its native span: it is the only record.
+    if not recorded_by.is_recording():
+        return False
+    name = scope.name
+    if name.startswith(f"{_ANTHROPIC_SCOPE}."):
+        name = _ANTHROPIC_SCOPE
+    if name not in client_scopes:
+        return False
+    return name != _GOOGLE_GENAI_SCOPE or span.name in _GOOGLE_GENAI_MODEL_CALLS
 
 
 def _is_in_framework_model_call(span: ReadableSpan, parent_context: Context | None) -> bool:
