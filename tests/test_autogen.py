@@ -112,8 +112,12 @@ def test_ag2_1x_agent_is_traced(instrumented):
     assert [s.attributes["gen_ai.usage.output_tokens"] for s in chats] == [53, 53]
     assert all(s.attributes["gen_ai.request.model"] == MODEL for s in chats)
     assert all("gen_ai.input.messages" in s.attributes for s in chats)
+    # AG2 1.0 records output messages only for a text reply, not for the tool-call one.
+    assert "gen_ai.output.messages" in chats[-1].attributes
     (tool,) = [s for s in spans if s.attributes["gen_ai.operation.name"] == "execute_tool"]
     assert tool.attributes["gen_ai.tool.name"] == "lookup"
+    assert "gen_ai.tool.call.arguments" in tool.attributes
+    assert "gen_ai.tool.call.result" in tool.attributes
 
 
 def _ops(exporter):
@@ -183,7 +187,13 @@ def test_hidden_inputs_keep_content_out_of_ag2_spans(monkeypatch, memory_exporte
         AutogenInstrumentor().uninstrument()
     spans = _ag2_spans(memory_exporter)
     assert _ops(memory_exporter) == ["chat", "chat", "execute_tool", "invoke_agent"]
-    for key in ("gen_ai.input.messages", "gen_ai.tool.call.arguments", "gen_ai.tool.call.result"):
+    # AG2 has one switch for all content, so each setting hides both sides.
+    for key in (
+        "gen_ai.input.messages",
+        "gen_ai.output.messages",
+        "gen_ai.tool.call.arguments",
+        "gen_ai.tool.call.result",
+    ):
         assert not any(key in s.attributes for s in spans), key
 
 
