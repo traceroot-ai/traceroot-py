@@ -67,6 +67,8 @@ dev = [
     "anthropic>=1.14.0,<3.0",
     # ADK 2.x Workflow runtime for tests/test_google_adk.py.
     "google-adk>=2.0",
+    # ADK's LiteLlm model for tests/test_google_adk_usage.py (ADK's own extra asks for >=1.84).
+    "litellm>=1.84",
     # ChatAnthropic and LangGraph for tests/test_langchain_anthropic_usage.py.
     "langchain-anthropic>=1.0",
     "langgraph>=1.0",
