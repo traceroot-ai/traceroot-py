@@ -52,6 +52,7 @@ def run_scenario(name):
             (
                 "OPENAI_",
                 "GROQ_",
+                "ANTHROPIC_",
                 "TRACEROOT_",
                 "OTEL_",
                 "OPENINFERENCE_",
