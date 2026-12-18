@@ -20,8 +20,11 @@ from unittest.mock import patch
 
 import pytest
 
+# find_spec("google.adk") imports "google" first, and raises when that is missing.
 pytestmark = pytest.mark.skipif(
-    importlib.util.find_spec("google.adk") is None or importlib.util.find_spec("anthropic") is None,
+    importlib.util.find_spec("google") is None
+    or importlib.util.find_spec("google.adk") is None
+    or importlib.util.find_spec("anthropic") is None,
     reason="google-adk or anthropic not installed",
 )
 needs_litellm = pytest.mark.skipif(
