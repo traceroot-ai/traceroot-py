@@ -20,10 +20,18 @@ from unittest.mock import patch
 
 import pytest
 
-needs = {
-    module: pytest.mark.skipif(
-        importlib.util.find_spec(module) is None, reason=f"{module} not installed"
+
+def _installed(module):
+    # find_spec("google.genai") imports "google" first, and raises when that is missing.
+    parent = module.partition(".")[0]
+    return (
+        importlib.util.find_spec(parent) is not None
+        and importlib.util.find_spec(module) is not None
     )
+
+
+needs = {
+    module: pytest.mark.skipif(not _installed(module), reason=f"{module} not installed")
     for module in ("pydantic_ai", "agno", "anthropic", "google.genai")
 }
 
