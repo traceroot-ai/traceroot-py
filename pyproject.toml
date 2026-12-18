@@ -70,6 +70,8 @@ dev = [
     # ChatAnthropic and LangGraph for tests/test_langchain_anthropic_usage.py.
     "langchain-anthropic>=1.0",
     "langgraph>=1.0",
+    # AG2 1.x and its OpenAI client for tests/test_autogen.py.
+    "ag2[openai]>=1.0",
 ]
 
 [project.urls]
