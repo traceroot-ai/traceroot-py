@@ -1981,7 +1981,7 @@ wheels = [
 
 [[package]]
 name = "openinference-instrumentation"
-version = "0.1.74"
+version = "0.1.86"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "openinference-semantic-conventions" },
@@ -1989,9 +1989,9 @@ dependencies = [
     { name = "opentelemetry-sdk" },
     { name = "wrapt" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/01/9f/c693890c3fbe9414445d5f4cba4d36f138506c49955925a570afd2a48266/openinference_instrumentation-0.1.74.tar.gz", hash = "sha256:7c7d37b27d862d275f7d607c66e73d2b38d16618e98192c709926804920743f7", size = 47278, upload-time = "2026-10-29T22:13:20.405Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d5/42/d8f5ebf232200f12bcb95099970a963080e54d34184d2b5465cb7d6db922/openinference_instrumentation-0.1.86.tar.gz", hash = "sha256:b83e1a66197eb644ef40e7540daa0c60013de861c46dfb47271b4eef82858cf5", size = 52040, upload-time = "2026-12-11T03:14:17.701Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cf/0e/7cffbdd5258b9ff204dc1c3137bc54510420349abd71695afcc22aa5058c/openinference_instrumentation-0.1.74-py3-none-any.whl", hash = "sha256:5d14a91c9bde3acc77188d1a5c0578cd31b7ac72eb1166ab1dca7aae19996416", size = 54868, upload-time = "2026-10-29T22:13:19.033Z" },
+    { url = "https://files.pythonhosted.org/packages/f1/97/743667ad626164c5fc64cc7cf7ec730f0b058553c423343467b92d425ad2/openinference_instrumentation-0.1.86-py3-none-any.whl", hash = "sha256:7c7fb8a2a9df8f3935d4135ecd26b1c5fa6ef745fea1d3991fd870da67636b91", size = 59923, upload-time = "2026-12-11T03:14:16.512Z" },
 ]
 
 [[package]]
@@ -2119,7 +2119,7 @@ wheels = [
 
 [[package]]
 name = "openinference-instrumentation-dspy"
-version = "0.1.37"
+version = "0.1.62"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "openinference-instrumentation" },
@@ -2130,9 +2130,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "wrapt" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/35/b9/863712386ba36f11058fc502185d3a81624d1391d4ebc3d00e79bf74fc6d/openinference_instrumentation_dspy-0.1.37.tar.gz", hash = "sha256:f38b9237cf001f552e91a994689742cdfb9be1b69e11a528b74cb4f3f6ecfc18", size = 26818, upload-time = "2026-05-18T18:51:31.722Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d2/d0/1715757b06f48bace515414d002844658fc9e9d368d0c6dea2adf5c52f90/openinference_instrumentation_dspy-0.1.62.tar.gz", hash = "sha256:cba3b1df9d07e2e4c05f668ba29deffeedddda3c62a794e1e8261c1e7cdb9fc7", size = 35389, upload-time = "2026-12-17T04:46:19.294Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b0/a9/55bd6645fec57c37b393a7a99c5012f69eb948f7a0f6f8b95662f1cd5991/openinference_instrumentation_dspy-0.1.37-py3-none-any.whl", hash = "sha256:33143aa81b05a9bc913f64ea8e78973673db2277bad7572029d99e3aad28fe22", size = 15348, upload-time = "2026-05-18T18:51:30.387Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/cd/b65aee6304f8ed7771ff878ef304b73478987bd82a01e44c4d3974166754/openinference_instrumentation_dspy-0.1.62-py3-none-any.whl", hash = "sha256:e260dca1cebf11933effea032318b8a457fced5449859bb4c722162c179ecbbc", size = 18181, upload-time = "2026-12-17T04:46:18.114Z" },
 ]
 
 [[package]]
@@ -2296,11 +2296,11 @@ wheels = [
 
 [[package]]
 name = "openinference-semantic-conventions"
-version = "0.1.43"
+version = "0.1.48"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/7e/dc/b3def81b3e243571ac4a96d41f44945f3c2c999c2a9c822b272ed4667e47/openinference_semantic_conventions-0.1.43.tar.gz", hash = "sha256:c12b213e8cbaa74c8fbf021d2959e244aceb39b5cefeb2c2cd8316235f2a905b", size = 16212, upload-time = "2026-10-29T22:13:22.01Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a3/64/7c4e0fa7541cc1a124cea00f5d909d383a8053aef9b200f8693ee52c0c78/openinference_semantic_conventions-0.1.48.tar.gz", hash = "sha256:609f4a2a7cdc14b30dddefe44416d89f0df501fe799aed150b1f19f913b1fdcd", size = 16962, upload-time = "2026-12-03T04:51:57.046Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9f/11/02848572db2e9986f271853175cba2026d8ae46359d69d90deb19027f49f/openinference_semantic_conventions-0.1.43-py3-none-any.whl", hash = "sha256:058cf01935df390775605a87df07840dbd80ac1a92800a329c169b0d633f64ce", size = 12974, upload-time = "2026-10-29T22:13:20.246Z" },
+    { url = "https://files.pythonhosted.org/packages/2d/3f/9846586ed0101bfa221f888aed9cc26f884de59f0b2f23808a06d9b84cf8/openinference_semantic_conventions-0.1.48-py3-none-any.whl", hash = "sha256:efbb03253a5900ca5b3a916d36e6253cadfae3007b209266c1d23c0406fcaf16", size = 13812, upload-time = "2026-12-03T04:51:56.041Z" },
 ]
 
 [[package]]
@@ -3568,7 +3568,7 @@ requires-dist = [
     { name = "openinference-instrumentation-bedrock", specifier = ">=0.1.41,<1.0" },
     { name = "openinference-instrumentation-claude-agent-sdk", specifier = ">=0.1.0,<2.0" },
     { name = "openinference-instrumentation-crewai", specifier = ">=1.1.1,<2.0" },
-    { name = "openinference-instrumentation-dspy", marker = "extra == 'dspy'", specifier = ">=0.1.34,<1.0" },
+    { name = "openinference-instrumentation-dspy", marker = "extra == 'dspy'", specifier = ">=0.1.55,<1.0" },
     { name = "openinference-instrumentation-google-adk", specifier = ">=0.1.28,<1.0" },
     { name = "openinference-instrumentation-google-genai", specifier = ">=1.1.1,<2.0" },
     { name = "openinference-instrumentation-groq", specifier = ">=0.1.13,<1.0" },
