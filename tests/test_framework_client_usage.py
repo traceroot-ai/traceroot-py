@@ -32,7 +32,7 @@ def _installed(module):
 
 needs = {
     module: pytest.mark.skipif(not _installed(module), reason=f"{module} not installed")
-    for module in ("pydantic_ai", "agno", "anthropic", "google.genai")
+    for module in ("pydantic_ai", "agno", "anthropic", "google.genai", "mistralai", "boto3")
 }
 
 PYDANTIC_AI_SCOPE = "pydantic-ai"
@@ -42,6 +42,9 @@ CLIENT_SCOPES = (
     NATIVE_SCOPE,
     "openinference.instrumentation.anthropic",
     "openinference.instrumentation.google_genai",
+    "openinference.instrumentation.mistralai",
+    "mistralai_sdk_tracer",
+    "openinference.instrumentation.bedrock",
 )
 INPUT_TOKENS = 598
 OUTPUT_TOKENS = 53
@@ -52,7 +55,17 @@ def run_scenario(name):
         k: v
         for k, v in os.environ.items()
         if not k.startswith(
-            ("ANTHROPIC_", "OPENAI_", "GOOGLE_", "GEMINI_", "TRACEROOT_", "OTEL_", "OPENINFERENCE_")
+            (
+                "ANTHROPIC_",
+                "OPENAI_",
+                "GOOGLE_",
+                "GEMINI_",
+                "MISTRAL_",
+                "AWS_",
+                "TRACEROOT_",
+                "OTEL_",
+                "OPENINFERENCE_",
+            )
         )
     }
     result = subprocess.run(
@@ -114,6 +127,61 @@ def test_agno_gemini_call_counts_once_with_the_google_genai_integration(scenario
     assert data["client_spans"] == 0
 
 
+@needs["pydantic_ai"]
+@needs["agno"]
+@needs["mistralai"]
+@needs["boto3"]
+@pytest.mark.parametrize(
+    "scenario", ["pydantic_ai_mistral", "agno_mistral", "pydantic_ai_bedrock", "agno_bedrock"]
+)
+def test_call_counts_once_with_the_mistral_or_bedrock_integration(scenario):
+    data = run_scenario(scenario)
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [PYDANTIC_AI_SCOPE if "pydantic" in scenario else AGNO_SCOPE]
+    assert data["input_tokens"] == INPUT_TOKENS
+    assert data["output_tokens"] == OUTPUT_TOKENS
+    assert data["client_spans"] == 0
+
+
+@needs["pydantic_ai"]
+@needs["agno"]
+@needs["mistralai"]
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "agno_mistral_sdk_telemetry",
+        "agno_mistral_sdk_telemetry_and_client",
+        "pydantic_ai_mistral_sdk_telemetry_and_client",
+    ],
+)
+def test_mistral_call_counts_once_with_the_sdk_own_tracing(scenario):
+    # MISTRAL_SDK_TELEMETRY=global makes Mistral's SDK trace each call by itself, as Anthropic's does;
+    # with MISTRAL also on, its span sits inside OpenInference's Mistral span.
+    data = run_scenario(scenario)
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [AGNO_SCOPE if "agno" in scenario else PYDANTIC_AI_SCOPE]
+    assert data["input_tokens"] == INPUT_TOKENS
+    assert data["client_spans"] == 0
+
+
+@needs["google.genai"]
+@needs["anthropic"]
+def test_other_client_call_under_a_left_out_client_span_is_kept():
+    # A Gemini call left out as recorded runs a tool by itself, and the tool calls Claude: that
+    # Anthropic span sits under the left-out Gemini span but is a request of its own.
+    data = run_scenario("claude_call_under_gemini_call")
+    # Two Gemini requests (the tool call, then the answer) and the tool's Claude request.
+    assert data["requests"] == 3
+    assert NATIVE_SCOPE in data["usage_scopes"]
+
+
+@needs["boto3"]
+def test_bedrock_retrieval_kept_in_a_marked_call():
+    # A knowledge-base retrieval is a request of its own, not the model call being recorded.
+    data = run_scenario("bedrock_retrieve_and_model_call")
+    assert data["bedrock_spans"] == ["bedrock.retrieve"]
+
+
 @needs["agno"]
 @needs["anthropic"]
 def test_claude_call_outside_a_framework_model_call_is_kept():
@@ -169,6 +237,51 @@ GEMINI = {
     },
     "modelVersion": GEMINI_MODEL,
 }
+# Mistral's chat completions reply, in OpenAI's shape.
+MISTRAL = {
+    "id": "cmpl-offline",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "mistral-small-latest",
+    "choices": [
+        {
+            "index": 0,
+            "message": {"role": "assistant", "content": "offline mock"},
+            "finish_reason": "stop",
+        }
+    ],
+    "usage": {
+        "prompt_tokens": INPUT_TOKENS,
+        "completion_tokens": OUTPUT_TOKENS,
+        "total_tokens": INPUT_TOKENS + OUTPUT_TOKENS,
+    },
+}
+CONVERSE = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "offline mock"}]}},
+    "stopReason": "end_turn",
+    "usage": {
+        "inputTokens": INPUT_TOKENS,
+        "outputTokens": OUTPUT_TOKENS,
+        "totalTokens": INPUT_TOKENS + OUTPUT_TOKENS,
+    },
+    "metrics": {"latencyMs": 1},
+}
+BEDROCK_MODEL = "anthropic.claude-3-haiku-20240307-v1:0"
+GEMINI_TOOL_CALL = {
+    "candidates": [
+        {
+            "content": {
+                "role": "model",
+                "parts": [{"functionCall": {"name": "lookup", "args": {"city": "Paris"}}}],
+            },
+            "finishReason": "STOP",
+        }
+    ],
+    "usageMetadata": GEMINI["usageMetadata"],
+    "modelVersion": GEMINI_MODEL,
+}
+# Gemini replies to send before the default one, in order.
+GEMINI_REPLIES = []
 RAW_CALL = {
     "model": CLAUDE,
     "max_tokens": 100,
@@ -177,14 +290,21 @@ RAW_CALL = {
 
 
 def serve(requests):
-    """Anthropic's and Gemini's APIs on localhost: the frameworks build their clients themselves."""
+    """Anthropic's, Gemini's, Mistral's and Bedrock's APIs on localhost."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["content-length"])))
             requests.append(self.path)
-            if ":generateContent" in self.path:
-                reply, kind = json.dumps(GEMINI), "application/json"
+            if self.path.endswith("/converse"):
+                reply, kind = json.dumps(CONVERSE), "application/json"
+            elif self.path.endswith("/retrieve"):
+                reply, kind = json.dumps({"retrievalResults": []}), "application/json"
+            elif self.path.endswith("/chat/completions"):
+                reply, kind = json.dumps(MISTRAL), "application/json"
+            elif ":generateContent" in self.path:
+                reply = json.dumps(GEMINI_REPLIES.pop(0) if GEMINI_REPLIES else GEMINI)
+                kind = "application/json"
             elif ":streamGenerateContent" in self.path:
                 reply, kind = f"data: {json.dumps(GEMINI)}\r\n\r\n", "text/event-stream"
             elif body.get("stream"):
@@ -228,14 +348,35 @@ def summarize(requests, exporter):
             tokens(s, "llm.token_count.completion", "gen_ai.usage.output_tokens") for s in usage
         ),
         "client_spans": sum(s.instrumentation_scope.name.startswith(CLIENT_SCOPES) for s in spans),
+        "bedrock_spans": [
+            s.name for s in spans if s.instrumentation_scope.name == CLIENT_SCOPES[-1]
+        ],
     }
 
 
-def run_pydantic_ai(scenario):
+def bedrock_client(base_url):
+    import boto3
+
+    return boto3.client("bedrock-runtime", endpoint_url=base_url, region_name="us-east-1")
+
+
+def run_pydantic_ai(scenario, base_url):
     from pydantic_ai import Agent
 
     model = f"anthropic:{CLAUDE}"
-    if scenario.startswith("pydantic_ai_gemini"):
+    if scenario.startswith("pydantic_ai_mistral"):
+        from pydantic_ai.models.mistral import MistralModel
+        from pydantic_ai.providers.mistral import MistralProvider
+
+        provider = MistralProvider(api_key="offline-placeholder", base_url=base_url)
+        model = MistralModel("mistral-small-latest", provider=provider)
+    elif scenario == "pydantic_ai_bedrock":
+        from pydantic_ai.models.bedrock import BedrockConverseModel
+        from pydantic_ai.providers.bedrock import BedrockProvider
+
+        provider = BedrockProvider(bedrock_client=bedrock_client(base_url))
+        model = BedrockConverseModel(BEDROCK_MODEL, provider=provider)
+    elif scenario.startswith("pydantic_ai_gemini"):
         from pydantic_ai.models.google import GoogleModel
 
         model = GoogleModel(GEMINI_MODEL)
@@ -251,10 +392,20 @@ def run_pydantic_ai(scenario):
         agent.run_sync("hi")
 
 
-def run_agno(scenario):
+def run_agno(scenario, base_url):
     from agno.agent import Agent
 
-    if scenario.startswith("agno_gemini"):
+    if scenario.startswith("agno_mistral"):
+        from agno.models.mistral import MistralChat
+
+        model = MistralChat(
+            id="mistral-small-latest", api_key="offline-placeholder", endpoint=base_url
+        )
+    elif scenario == "agno_bedrock":
+        from agno.models.aws import AwsBedrock
+
+        model = AwsBedrock(id=BEDROCK_MODEL, client=bedrock_client(base_url))
+    elif scenario.startswith("agno_gemini"):
         from agno.models.google import Gemini
 
         model = Gemini(id=GEMINI_MODEL)
@@ -273,6 +424,55 @@ def run_agno(scenario):
         anthropic.Anthropic(max_retries=0).messages.create(**RAW_CALL)
 
 
+def run_bedrock_retrieve(base_url):
+    """A recorded Bedrock model call that first retrieves from a knowledge base."""
+    import boto3
+    from opentelemetry import trace
+
+    import traceroot
+    from traceroot.transport.span_processor import BEDROCK_CLIENT_SCOPES, mark_recorded_by
+
+    agents = boto3.client("bedrock-agent-runtime", endpoint_url=base_url, region_name="us-east-1")
+
+    @traceroot.observe(name="model call")
+    def call():
+        with mark_recorded_by(trace.get_current_span(), BEDROCK_CLIENT_SCOPES):
+            agents.retrieve(knowledgeBaseId="OFFLINEKB1", retrievalQuery={"text": "hi"})
+            bedrock_client(base_url).converse(
+                modelId=BEDROCK_MODEL, messages=[{"role": "user", "content": [{"text": "hi"}]}]
+            )
+
+    call()
+
+
+def run_claude_under_gemini():
+    """A recorded Gemini call that runs a Python tool itself, and the tool calls Claude."""
+    import anthropic
+    from google import genai
+    from google.genai import types
+    from opentelemetry import trace
+
+    import traceroot
+    from traceroot.transport.span_processor import GOOGLE_GENAI_CLIENT_SCOPES, mark_recorded_by
+
+    def lookup(city: str) -> str:
+        """Looks a city up."""
+        return anthropic.Anthropic(max_retries=0).messages.create(**RAW_CALL).content[0].text
+
+    # The first Gemini reply asks for the tool; google-genai runs it within its own call.
+    GEMINI_REPLIES.append(GEMINI_TOOL_CALL)
+    config = types.GenerateContentConfig(tools=[lookup])
+
+    client = genai.Client()
+
+    @traceroot.observe(name="model call")
+    def call():
+        with mark_recorded_by(trace.get_current_span(), GOOGLE_GENAI_CLIENT_SCOPES):
+            client.models.generate_content(model=GEMINI_MODEL, contents="hi", config=config)
+
+    call()
+
+
 def run_mock(scenario):
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
@@ -287,14 +487,24 @@ def run_mock(scenario):
         GOOGLE_GEMINI_BASE_URL=base_url,
         GOOGLE_API_KEY="offline-placeholder",
         GEMINI_API_KEY="offline-placeholder",
+        AWS_ACCESS_KEY_ID="offline-placeholder",
+        AWS_SECRET_ACCESS_KEY="offline-placeholder",
     )
-    framework = scenario.split("_claude")[0].split("_gemini")[0]
+    framework = "pydantic_ai" if scenario.startswith("pydantic_ai") else "agno"
     integrations = [{"pydantic_ai": Integration.PYDANTIC_AI, "agno": Integration.AGNO}[framework]]
     if "_gemini" in scenario:
         integrations.append(Integration.GOOGLE_GENAI)
+    if scenario == "claude_call_under_gemini_call":
+        integrations = [Integration.GOOGLE_GENAI]
     if scenario.endswith("_anthropic"):
         # OpenInference's Anthropic span then stands in for the SDK's own.
         integrations.append(Integration.ANTHROPIC)
+    if scenario.endswith(("_mistral", "_and_client")):
+        integrations.append(Integration.MISTRAL)
+    if scenario.endswith("_bedrock") or scenario.startswith("bedrock_"):
+        integrations.append(Integration.BEDROCK)
+    if "_sdk_telemetry" in scenario:
+        os.environ["MISTRAL_SDK_TELEMETRY"] = "global"
     exporter = InMemorySpanExporter()
     with patch("traceroot.transport.span_processor.OTLPSpanExporter", return_value=exporter):
         traceroot.initialize(
@@ -304,10 +514,14 @@ def run_mock(scenario):
             git_ref="offline",
             integrations=integrations,
         )
-        if framework == "pydantic_ai":
-            run_pydantic_ai(scenario)
+        if scenario == "bedrock_retrieve_and_model_call":
+            run_bedrock_retrieve(base_url)
+        elif scenario == "claude_call_under_gemini_call":
+            run_claude_under_gemini()
+        elif framework == "pydantic_ai":
+            run_pydantic_ai(scenario, base_url)
         else:
-            run_agno(scenario)
+            run_agno(scenario, base_url)
         traceroot.flush()
         print(json.dumps(summarize(requests, exporter)))
         traceroot.shutdown()

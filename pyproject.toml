@@ -81,9 +81,9 @@ dev = [
     "langchain-aws>=1.0",
     "openai-agents>=0.20.0",
     # Agno, Pydantic AI and LlamaIndex's OpenAI model for tests/test_nested_llm_usage.py; Pydantic AI's
-    # Anthropic and Google models for tests/test_framework_client_usage.py.
+    # Anthropic, Google, Mistral and Bedrock models for tests/test_framework_client_usage.py.
     "agno>=2.5.0",
-    "pydantic-ai-slim[openai,anthropic,google]>=1.0",
+    "pydantic-ai-slim[openai,anthropic,google,mistral,bedrock]>=1.0",
     "llama-index-llms-openai>=0.5",
 ]
 

@@ -167,11 +167,12 @@ def mark_local_eval_run():
 
 
 # A model client's own spans: Anthropic's SDK (>=1.14.0) starts one for each API call, on the global
-# tracer provider, and so do the OPENAI, GROQ, ANTHROPIC and GOOGLE_GENAI integrations. An
-# integration above the client (e.g. LangChain's ChatAnthropic, ChatOpenAI or ChatGroq, or Google
-# ADK's model classes) records the same call, and traceroot would price both. Nothing in either span
-# links them, and equal token counts do not prove they are one call, so the integration says so while
-# the call runs, with mark_recorded_by, naming the client scopes the call goes through.
+# tracer provider, and so do the OPENAI, GROQ, ANTHROPIC, GOOGLE_GENAI, MISTRAL and BEDROCK
+# integrations. An integration above the client (e.g. LangChain's ChatAnthropic, ChatOpenAI or
+# ChatGroq, or Google ADK's model classes) records the same call, and traceroot would price both.
+# Nothing in either span links them, and equal token counts do not prove they are one call, so the
+# integration says so while the call runs, with mark_recorded_by, naming the client scopes the call
+# goes through.
 # Platform clients add a suffix to the scope, e.g. "com.anthropic.sdk.python.bedrock".
 _ANTHROPIC_SCOPE = "com.anthropic.sdk.python"
 _OPENAI_SCOPE = "openinference.instrumentation.openai"
@@ -180,14 +181,44 @@ _CLIENT_SCOPES = frozenset((_OPENAI_SCOPE, "openinference.instrumentation.groq",
 ANTHROPIC_CLIENT_SCOPES = frozenset((_ANTHROPIC_SCOPE, "openinference.instrumentation.anthropic"))
 OPENAI_CLIENT_SCOPES = frozenset((_OPENAI_SCOPE,))
 GROQ_CLIENT_SCOPES = frozenset(("openinference.instrumentation.groq",))
-BEDROCK_CLIENT_SCOPES = frozenset(("openinference.instrumentation.bedrock",))
-GOOGLE_GENAI_CLIENT_SCOPES = frozenset((_GOOGLE_GENAI_SCOPE,))
-# The Gemini client's model calls. Its other spans are other requests (a context cache's creation),
-# or carry usage a framework may not record (the Interactions API).
-_GOOGLE_GENAI_MODEL_CALLS = frozenset(
-    f"{prefix}GenerateContent{suffix}" for prefix in ("", "Async") for suffix in ("", "Stream")
+_BEDROCK_SCOPE = "openinference.instrumentation.bedrock"
+BEDROCK_CLIENT_SCOPES = frozenset((_BEDROCK_SCOPE,))
+# Mistral's SDK also traces its calls by itself when MISTRAL_SDK_TELEMETRY (or telemetry=) asks it to.
+MISTRAL_CLIENT_SCOPES = frozenset(
+    ("openinference.instrumentation.mistralai", "mistralai_sdk_tracer")
 )
-_ALL_CLIENT_SCOPES = _CLIENT_SCOPES | ANTHROPIC_CLIENT_SCOPES | GOOGLE_GENAI_CLIENT_SCOPES
+GOOGLE_GENAI_CLIENT_SCOPES = frozenset((_GOOGLE_GENAI_SCOPE,))
+# Model calls only, for clients whose other spans are other requests: Gemini's context cache
+# creation, or Bedrock's knowledge-base retrieval, guardrails and agents. Gemini's Interactions API
+# spans are left too: their usage may not be on the framework's span.
+_MODEL_CALL_NAMES = {
+    _GOOGLE_GENAI_SCOPE: frozenset(
+        f"{prefix}GenerateContent{suffix}" for prefix in ("", "Async") for suffix in ("", "Stream")
+    ),
+    _BEDROCK_SCOPE: frozenset(
+        f"bedrock.{call}"
+        for call in (
+            "converse",
+            "converse_stream",
+            "invoke_model",
+            "invoke_model_with_response_stream",
+        )
+    ),
+}
+# A provider SDK that traces its own calls does so inside OpenInference's span of the same call when
+# both are on. Only that span, under that parent, is the same request; any other span there (a tool
+# a Gemini call runs by itself, calling OpenAI) is a call of its own.
+_SDK_SPAN_UNDER = {
+    "openinference.instrumentation.mistralai": "mistralai_sdk_tracer",
+    "openinference.instrumentation.anthropic": _ANTHROPIC_SCOPE,
+}
+_ALL_CLIENT_SCOPES = (
+    _CLIENT_SCOPES
+    | ANTHROPIC_CLIENT_SCOPES
+    | GOOGLE_GENAI_CLIENT_SCOPES
+    | MISTRAL_CLIENT_SCOPES
+    | BEDROCK_CLIENT_SCOPES
+)
 # Frameworks whose model call span is current while the model runs, so the client span of the same
 # call starts as its direct child, and only it does: tools run outside it. Each entry says how to
 # tell that span from the framework's other spans when the client span starts.
@@ -289,7 +320,8 @@ def _is_client_span(span: ReadableSpan, scope_name: str, client_scopes: frozense
         scope_name = _ANTHROPIC_SCOPE
     if scope_name not in client_scopes:
         return False
-    return scope_name != _GOOGLE_GENAI_SCOPE or span.name in _GOOGLE_GENAI_MODEL_CALLS
+    names = _MODEL_CALL_NAMES.get(scope_name)
+    return names is None or span.name in names
 
 
 def _is_in_framework_model_call(span: ReadableSpan, parent_context: Context | None) -> bool:
@@ -445,14 +477,31 @@ class TracerootSpanProcessor(BatchSpanProcessor):
         # Recording spans started inside a local=True eval run (joined host provider, whose sampler
         # is left alone): drop them at on_end so they never reach traceroot. Also holds the native
         # spans of a model call an integration records (see mark_recorded_by).
-        self._local_eval_span_ids: OrderedDict[int, None] = OrderedDict()
+        # The value is the scope of a dropped client span, for its provider SDK's span beneath it.
+        self._local_eval_span_ids: OrderedDict[int, str | None] = OrderedDict()
+
+    def _is_under_dropped_client_span(self, span: ReadableSpan) -> bool:
+        # A provider SDK's own span inside OpenInference's span of the same call, which was left out
+        # here: Mistral's SDK traces a call by itself (MISTRAL_SDK_TELEMETRY) inside it.
+        scope = getattr(span, "instrumentation_scope", None)
+        if scope is None or span.parent is None:
+            return False
+        with self._paths_lock:
+            parent_scope = self._local_eval_span_ids.get(span.parent.span_id)
+        name = _ANTHROPIC_SCOPE if scope.name.startswith(f"{_ANTHROPIC_SCOPE}.") else scope.name
+        return parent_scope is not None and _SDK_SPAN_UNDER.get(parent_scope) == name
 
     def on_start(self, span, parent_context=None):
         if self._shut_down:
             return
-        if not is_instrumentation_enabled() or _is_duplicate_native_span(span, parent_context):
+        if (
+            not is_instrumentation_enabled()
+            or _is_duplicate_native_span(span, parent_context)
+            or self._is_under_dropped_client_span(span)
+        ):
+            scope = getattr(span, "instrumentation_scope", None)
             with self._paths_lock:
-                self._local_eval_span_ids[span.context.span_id] = None
+                self._local_eval_span_ids[span.context.span_id] = scope.name if scope else None
             return
         if span.is_recording():
             span.set_attribute("traceroot.sdk.name", SDK_NAME)
