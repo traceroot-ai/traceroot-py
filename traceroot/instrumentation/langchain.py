@@ -148,9 +148,19 @@ def _model_call_span(args: Any, kwargs: Any) -> Span | None:
     # and its client span is then the only record.
     run_manager = kwargs.get("run_manager", args[2] if len(args) > 2 else None)
     run_id = getattr(run_manager, "run_id", None)
-    if run_id is not None and run_id not in _llm_run_ids.get():
+    if run_id is None:
+        return _llm_span()
+    if run_id not in _llm_run_ids.get():
         return None
-    return _llm_span()
+    # The call's own run, not the first of a batch: each batch item may be sampled differently.
+    try:
+        instrumentor = _Inner()
+        return (
+            instrumentor.get_span(run_id) if instrumentor.is_instrumented_by_opentelemetry else None
+        )
+    except Exception:
+        logger.debug("Could not find the span of a chat model call", exc_info=True)
+        return None
 
 
 def _wrap_chat_model(
