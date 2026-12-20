@@ -159,6 +159,8 @@ def test_mistral_call_counts_once_with_the_sdk_own_tracing(scenario):
     # with MISTRAL also on, its span sits inside OpenInference's Mistral span.
     data = run_scenario(scenario)
     assert data["requests"] == 1
+    # Mistral's SDK did trace the call; traceroot left its span out.
+    assert data["started_scopes"].count("mistralai_sdk_tracer") == 1
     assert data["usage_scopes"] == [AGNO_SCOPE if "agno" in scenario else PYDANTIC_AI_SCOPE]
     assert data["input_tokens"] == INPUT_TOKENS
     assert data["client_spans"] == 0
@@ -326,7 +328,7 @@ def serve(requests):
     return f"http://127.0.0.1:{server.server_port}"
 
 
-def summarize(requests, exporter):
+def summarize(requests, exporter, started=()):
     spans = exporter.get_finished_spans()
 
     def tokens(span, *keys):
@@ -348,6 +350,8 @@ def summarize(requests, exporter):
             tokens(s, "llm.token_count.completion", "gen_ai.usage.output_tokens") for s in usage
         ),
         "client_spans": sum(s.instrumentation_scope.name.startswith(CLIENT_SCOPES) for s in spans),
+        # Every span started on the provider, traceroot's left-out ones included.
+        "started_scopes": list(started),
         "bedrock_spans": [
             s.name for s in spans if s.instrumentation_scope.name == CLIENT_SCOPES[-1]
         ],
@@ -514,6 +518,16 @@ def run_mock(scenario):
             git_ref="offline",
             integrations=integrations,
         )
+        from opentelemetry import trace
+        from opentelemetry.sdk.trace import SpanProcessor
+
+        started = []
+
+        class Started(SpanProcessor):
+            def on_start(self, span, parent_context=None):
+                started.append(span.instrumentation_scope.name)
+
+        trace.get_tracer_provider().add_span_processor(Started())
         if scenario == "bedrock_retrieve_and_model_call":
             run_bedrock_retrieve(base_url)
         elif scenario == "claude_call_under_gemini_call":
@@ -523,7 +537,7 @@ def run_mock(scenario):
         else:
             run_agno(scenario, base_url)
         traceroot.flush()
-        print(json.dumps(summarize(requests, exporter)))
+        print(json.dumps(summarize(requests, exporter, started)))
         traceroot.shutdown()
 
 
