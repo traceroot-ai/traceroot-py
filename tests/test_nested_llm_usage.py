@@ -104,6 +104,16 @@ def test_raw_call_between_stream_chunks_is_kept():
 
 
 @needs["langchain_openai"]
+@pytest.mark.parametrize("scenario", ["stream", "invoke_streaming"])
+def test_raw_call_in_a_token_callback_is_kept(scenario):
+    # langchain-core runs on_llm_new_token after the model's stream hands it each chunk, outside
+    # the marked step, so a request the callback makes is a separate call and keeps its span.
+    data = run_scenario(f"openai_raw_call_in_token_callback_{scenario}")
+    assert data["requests"] == 2
+    assert sorted(data["usage_scopes"]) == sorted([LANGCHAIN_SCOPE, OPENAI_SCOPE])
+
+
+@needs["langchain_openai"]
 def test_raw_call_in_a_langchain_tool_is_kept():
     data = run_scenario("openai_raw_call_in_tool")
     assert data["requests"] == 1
@@ -372,6 +382,24 @@ def run_langchain(scenario, offline):
         for index, _ in enumerate(offline.chat_openai().stream("hi")):
             if index == 0:
                 client.chat.completions.create(**RAW_CALL)
+    elif scenario.startswith("raw_call_in_token_callback_"):
+        from langchain_core.callbacks import BaseCallbackHandler
+
+        client = offline.openai()
+
+        class CallOnFirstToken(BaseCallbackHandler):
+            called = False
+
+            def on_llm_new_token(self, token, **kwargs):
+                if not self.called:
+                    self.called = True
+                    client.chat.completions.create(**RAW_CALL)
+
+        config = {"callbacks": [CallOnFirstToken()]}
+        if scenario.endswith("_stream"):
+            list(offline.chat_openai().stream("hi", config=config))
+        else:
+            offline.chat_openai(streaming=True).invoke("hi", config=config)
     elif scenario == "raw_call_in_tool":
         from langchain_core.tools import tool
 
