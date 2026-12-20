@@ -36,6 +36,7 @@ needs = {
     for module in (
         "langchain_openai",
         "langchain_groq",
+        "langchain_google_genai",
         "agents",
         "agno",
         "pydantic_ai",
@@ -53,6 +54,8 @@ def run_scenario(name):
                 "OPENAI_",
                 "GROQ_",
                 "ANTHROPIC_",
+                "GOOGLE_",
+                "GEMINI_",
                 "TRACEROOT_",
                 "OTEL_",
                 "OPENINFERENCE_",
@@ -106,6 +109,40 @@ def test_chat_groq_call_counts_once(scenario):
     assert data["input_tokens"] == 2 * INPUT_TOKENS
     assert data["output_tokens"] == 2 * OUTPUT_TOKENS
     assert data["provider_spans"] == 0
+
+
+@needs["langchain_google_genai"]
+@pytest.mark.parametrize("scenario", ["invoke", "ainvoke", "stream", "astream"])
+def test_chat_google_genai_call_counts_once(scenario):
+    data = run_scenario(f"gemini_{scenario}")
+    assert data["requests"] == 2
+    assert data["usage_scopes"] == [LANGCHAIN_SCOPE, LANGCHAIN_SCOPE]
+    assert data["input_tokens"] == 2 * INPUT_TOKENS
+    assert data["output_tokens"] == 2 * OUTPUT_TOKENS
+
+
+@needs["langchain_openai"]
+@needs["langchain_google_genai"]
+def test_gemini_text_llm_between_chat_chunks_is_kept():
+    # GoogleGenerativeAI calls an inner ChatGoogleGenerativeAI with its own run, not a chat run of
+    # this context, so the ChatOpenAI stream still open there does not claim its Gemini span.
+    data = run_scenario("openai_gemini_llm_between_chunks")
+    assert data["requests"] == 2
+    assert data["genai_spans"] == 1
+
+
+@needs["langchain_google_genai"]
+@pytest.mark.parametrize("call", ["invoke", "ainvoke", "stream", "astream", "batch"])
+def test_gemini_text_llm_call_keeps_its_gemini_span(call):
+    # GoogleGenerativeAI (a text LLM) is left unmarked: its stream chunks carry no usage, so the
+    # GenerateContent span is the only record of a streamed call's tokens. A call is never lost;
+    # a non-streamed one is still counted on both spans (listed as a known limit).
+    data = run_scenario(f"gemini_text_llm_{call}")
+    requests = 2 if call == "batch" else 1
+    assert data["requests"] == requests
+    assert data["genai_spans"] == requests
+    assert data["input_tokens"] >= requests * INPUT_TOKENS
+    assert data["output_tokens"] >= requests * OUTPUT_TOKENS
 
 
 @needs["langchain_openai"]
@@ -307,6 +344,19 @@ RESPONSE = {
 RAW_CALL = {"model": MODEL, "messages": [{"role": "user", "content": "offline mock request"}]}
 
 
+GEMINI = {
+    "candidates": [
+        {"content": {"role": "model", "parts": [{"text": "offline mock"}]}, "finishReason": "STOP"}
+    ],
+    "usageMetadata": {
+        "promptTokenCount": INPUT_TOKENS,
+        "candidatesTokenCount": OUTPUT_TOKENS,
+        "totalTokenCount": INPUT_TOKENS + OUTPUT_TOKENS,
+    },
+    "modelVersion": "gemini-2.0-flash",
+}
+
+
 def _sse(body):
     chunk = {
         "id": "chatcmpl-offline",
@@ -387,6 +437,44 @@ class Offline:
             **options,
         )
 
+    def chat_google_genai(self):
+        """ChatGoogleGenerativeAI against a Gemini API on localhost: it builds its own client."""
+        from langchain_google_genai import ChatGoogleGenerativeAI
+
+        return ChatGoogleGenerativeAI(
+            model="gemini-2.0-flash",
+            google_api_key="offline-placeholder",
+            base_url=self.gemini_url(),
+        )
+
+    def gemini_url(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        offline = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["content-length"]))
+                offline.requests.append(self.path)
+                if ":streamGenerateContent" in self.path:
+                    body, kind = f"data: {json.dumps(GEMINI)}\r\n\r\n", "text/event-stream"
+                else:
+                    body, kind = json.dumps(GEMINI), "application/json"
+                data = body.encode()
+                self.send_response(200)
+                self.send_header("content-type", kind)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{server.server_port}"
+
     def chat_groq(self):
         from langchain_groq import ChatGroq
 
@@ -409,6 +497,10 @@ def summarize(offline, exporter, **extra):
         "output_tokens": sum(s.attributes.get("llm.token_count.completion", 0) for s in usage),
         "provider_spans": sum(
             s.instrumentation_scope.name in (OPENAI_SCOPE, GROQ_SCOPE) for s in spans
+        ),
+        "genai_spans": sum(
+            s.instrumentation_scope.name == "openinference.instrumentation.google_genai"
+            for s in spans
         ),
         "native_anthropic_spans": sum(
             s.instrumentation_scope.name == NATIVE_ANTHROPIC_SCOPE for s in spans
@@ -466,6 +558,33 @@ def run_langchain(scenario, offline):
     if scenario.startswith("groq_"):
         run_two_calls(scenario.removeprefix("groq_"), offline.chat_groq())
         return
+    if scenario.startswith("gemini_text_llm_"):
+        from langchain_google_genai import GoogleGenerativeAI
+
+        llm = GoogleGenerativeAI(
+            model="gemini-2.0-flash",
+            google_api_key="offline-placeholder",
+            base_url=offline.gemini_url(),
+        )
+        call = scenario.removeprefix("gemini_text_llm_")
+        if call == "invoke":
+            llm.invoke("hi")
+        elif call == "ainvoke":
+            asyncio.run(llm.ainvoke("hi"))
+        elif call == "stream":
+            list(llm.stream("hi"))
+        elif call == "astream":
+
+            async def drain():
+                return [chunk async for chunk in llm.astream("hi")]
+
+            asyncio.run(drain())
+        else:
+            llm.batch(["hi", "hi"])
+        return
+    if scenario.startswith("gemini_"):
+        run_two_calls(scenario.removeprefix("gemini_"), offline.chat_google_genai())
+        return
     scenario = scenario.removeprefix("openai_")
     if scenario in CHAT_OPENAI_SCENARIOS:
         options = {
@@ -473,6 +592,17 @@ def run_langchain(scenario, offline):
             "responses_api": {"use_responses_api": True},
         }.get(scenario, {})
         run_two_calls(scenario, offline.chat_openai(**options))
+    elif scenario == "gemini_llm_between_chunks":
+        from langchain_google_genai import GoogleGenerativeAI
+
+        llm = GoogleGenerativeAI(
+            model="gemini-2.0-flash",
+            google_api_key="offline-placeholder",
+            base_url=offline.gemini_url(),
+        )
+        for index, _ in enumerate(offline.chat_openai().stream("hi")):
+            if index == 0:
+                llm.invoke("hi")
     elif scenario == "raw_call_between_chunks":
         client = offline.openai()
         for index, _ in enumerate(offline.chat_openai().stream("hi")):
@@ -748,8 +878,12 @@ def run_mock(scenario):
         integrations = [Integration.LLAMA_INDEX, Integration.OPENAI]
     elif scenario.startswith("groq_"):
         integrations = [Integration.LANGCHAIN, Integration.GROQ]
+    elif scenario.startswith("gemini_"):
+        integrations = [Integration.LANGCHAIN, Integration.GOOGLE_GENAI]
     elif scenario == "openai_langchain_only":
         integrations = [Integration.LANGCHAIN]
+    elif scenario == "openai_gemini_llm_between_chunks":
+        integrations = [Integration.LANGCHAIN, Integration.OPENAI, Integration.GOOGLE_GENAI]
     else:
         integrations = [Integration.LANGCHAIN, Integration.OPENAI]
     if scenario == "openai_import_before_initialize":

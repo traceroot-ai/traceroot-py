@@ -5,9 +5,9 @@ sends a request cannot find its LLM run through the OTel context. Tracer callbac
 either: on async paths they run in a copied context. And a chat model's stream methods are not
 handed the run's manager. Every path does go through ``on_chat_model_start``, in the context the
 model then runs in, so the runs are noted there. ``ChatAnthropic._create`` and ``_acreate``, which
-send the request on every path, look them up. ChatOpenAI and ChatGroq have no such single method, so
-their generate and stream methods do; a stream is marked only while its own code runs, never while
-the caller handles a chunk.
+send the request on every path, look them up. ChatOpenAI, ChatGroq and ChatGoogleGenerativeAI have
+no such single method, so their generate and stream methods do; a stream is marked only while its
+own code runs, never while the caller handles a chunk.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from wrapt import register_post_import_hook, wrap_function_wrapper
 
 from traceroot.transport.span_processor import (
     ANTHROPIC_CLIENT_SCOPES,
+    GOOGLE_GENAI_CLIENT_SCOPES,
     GROQ_CLIENT_SCOPES,
     OPENAI_CLIENT_SCOPES,
     mark_recorded_by,
@@ -139,23 +140,38 @@ async def _amarked_steps(
                 await aclose()
 
 
+def _model_call_span(args: Any, kwargs: Any) -> Span | None:
+    """The LLM run's span for a chat model method called with one of this context's chat runs."""
+    # A method called with another run belongs to it: GoogleGenerativeAI, a text LLM, calls its inner
+    # ChatGoogleGenerativeAI with its own run, which on_chat_model_start never saw. That call is left
+    # unmarked: a text LLM's span may carry no usage (GoogleGenerativeAI drops it from stream chunks),
+    # and its client span is then the only record.
+    run_manager = kwargs.get("run_manager", args[2] if len(args) > 2 else None)
+    run_id = getattr(run_manager, "run_id", None)
+    if run_id is not None and run_id not in _llm_run_ids.get():
+        return None
+    return _llm_span()
+
+
 def _wrap_chat_model(
     module: str, cls: str, provider: str, client_scopes: frozenset[str]
 ) -> Callable[[Any], None]:
     # Only the model's own client: another client's call in the block (a request hook's) is its own.
     def generate(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
-        with mark_recorded_by(_llm_span(), client_scopes):
+        with mark_recorded_by(_model_call_span(args, kwargs), client_scopes):
             return wrapped(*args, **kwargs)
 
     async def agenerate(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
-        with mark_recorded_by(_llm_span(), client_scopes):
+        with mark_recorded_by(_model_call_span(args, kwargs), client_scopes):
             return await wrapped(*args, **kwargs)
 
     def stream(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
-        return _marked_steps(wrapped(*args, **kwargs), _llm_span(), client_scopes)
+        span = _model_call_span(args, kwargs)
+        return _marked_steps(wrapped(*args, **kwargs), span, client_scopes)
 
     def astream(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
-        return _amarked_steps(wrapped(*args, **kwargs), _llm_span(), client_scopes)
+        span = _model_call_span(args, kwargs)
+        return _amarked_steps(wrapped(*args, **kwargs), span, client_scopes)
 
     def wrap(_module: Any) -> None:
         # Runs inside the application's import of the model's package, which must not fail.
@@ -183,6 +199,13 @@ _wrap_chat_openai = _wrap_chat_model(
 _wrap_chat_groq = _wrap_chat_model(
     "langchain_groq.chat_models", "ChatGroq", "GROQ", GROQ_CLIENT_SCOPES
 )
+# langchain-google-genai sends requests through the google-genai SDK, which GOOGLE_GENAI traces.
+_wrap_chat_google_genai = _wrap_chat_model(
+    "langchain_google_genai.chat_models",
+    "ChatGoogleGenerativeAI",
+    "GOOGLE_GENAI",
+    GOOGLE_GENAI_CLIENT_SCOPES,
+)
 
 
 class LangChainInstrumentor:
@@ -202,6 +225,7 @@ class LangChainInstrumentor:
         register_post_import_hook(_wrap_chat_anthropic, "langchain_anthropic")
         register_post_import_hook(_wrap_chat_openai, "langchain_openai")
         register_post_import_hook(_wrap_chat_groq, "langchain_groq")
+        register_post_import_hook(_wrap_chat_google_genai, "langchain_google_genai")
         LangChainInstrumentor._hooked = True
 
     def uninstrument(self, **_kwargs: object) -> None:
