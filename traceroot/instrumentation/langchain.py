@@ -5,9 +5,9 @@ sends a request cannot find its LLM run through the OTel context. Tracer callbac
 either: on async paths they run in a copied context. And a chat model's stream methods are not
 handed the run's manager. Every path does go through ``on_chat_model_start``, in the context the
 model then runs in, so the runs are noted there. ``ChatAnthropic._create`` and ``_acreate``, which
-send the request on every path, look them up. ChatOpenAI, ChatGroq and ChatGoogleGenerativeAI have
-no such single method, so their generate and stream methods do; a stream is marked only while its
-own code runs, never while the caller handles a chunk.
+send the request on every path, look them up. ChatOpenAI, ChatGroq, ChatGoogleGenerativeAI and the
+Bedrock chat models have no such single method, so their generate and stream methods do; a stream
+is marked only while its own code runs, never while the caller handles a chunk.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from wrapt import register_post_import_hook, wrap_function_wrapper
 
 from traceroot.transport.span_processor import (
     ANTHROPIC_CLIENT_SCOPES,
+    BEDROCK_CLIENT_SCOPES,
     GOOGLE_GENAI_CLIENT_SCOPES,
     GROQ_CLIENT_SCOPES,
     OPENAI_CLIENT_SCOPES,
@@ -164,15 +165,27 @@ def _model_call_span(args: Any, kwargs: Any) -> Span | None:
 
 
 def _wrap_chat_model(
-    module: str, cls: str, provider: str, client_scopes: frozenset[str]
+    module: str,
+    cls: str,
+    provider: str,
+    client_scopes: frozenset[str],
+    *,
+    streams_report_usage: bool = True,
 ) -> Callable[[Any], None]:
+    """Marks the model's calls; with streams_report_usage=False, only those that do not stream."""
+
     # Only the model's own client: another client's call in the block (a request hook's) is its own.
-    def generate(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
-        with mark_recorded_by(_model_call_span(args, kwargs), client_scopes):
+    def span_for(instance: Any, args: Any, kwargs: Any) -> Span | None:
+        if not streams_report_usage and getattr(instance, "streaming", False):
+            return None
+        return _model_call_span(args, kwargs)
+
+    def generate(wrapped: Callable[..., Any], instance: Any, args: Any, kwargs: Any) -> Any:
+        with mark_recorded_by(span_for(instance, args, kwargs), client_scopes):
             return wrapped(*args, **kwargs)
 
-    async def agenerate(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
-        with mark_recorded_by(_model_call_span(args, kwargs), client_scopes):
+    async def agenerate(wrapped: Callable[..., Any], instance: Any, args: Any, kwargs: Any) -> Any:
+        with mark_recorded_by(span_for(instance, args, kwargs), client_scopes):
             return await wrapped(*args, **kwargs)
 
     def stream(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
@@ -188,8 +201,9 @@ def _wrap_chat_model(
         try:
             wrap_function_wrapper(module, f"{cls}._generate", generate)
             wrap_function_wrapper(module, f"{cls}._agenerate", agenerate)
-            wrap_function_wrapper(module, f"{cls}._stream", stream)
-            wrap_function_wrapper(module, f"{cls}._astream", astream)
+            if streams_report_usage:
+                wrap_function_wrapper(module, f"{cls}._stream", stream)
+                wrap_function_wrapper(module, f"{cls}._astream", astream)
         except Exception:
             logger.warning(
                 "traceroot: could not wrap %s; with the %s integration also enabled, its calls "
@@ -216,6 +230,22 @@ _wrap_chat_google_genai = _wrap_chat_model(
     "GOOGLE_GENAI",
     GOOGLE_GENAI_CLIENT_SCOPES,
 )
+# langchain-aws calls Bedrock through boto3, which BEDROCK traces: ChatBedrockConverse uses Converse,
+# ChatBedrock InvokeModel. ChatBedrock's streams carry usage only for some providers (no closing
+# metrics chunk for Cohere or Titan, for example), so its streamed calls keep the Bedrock span.
+_wrap_chat_bedrock_converse = _wrap_chat_model(
+    "langchain_aws.chat_models.bedrock_converse",
+    "ChatBedrockConverse",
+    "BEDROCK",
+    BEDROCK_CLIENT_SCOPES,
+)
+_wrap_chat_bedrock = _wrap_chat_model(
+    "langchain_aws.chat_models.bedrock",
+    "ChatBedrock",
+    "BEDROCK",
+    BEDROCK_CLIENT_SCOPES,
+    streams_report_usage=False,
+)
 
 
 class LangChainInstrumentor:
@@ -236,6 +266,8 @@ class LangChainInstrumentor:
         register_post_import_hook(_wrap_chat_openai, "langchain_openai")
         register_post_import_hook(_wrap_chat_groq, "langchain_groq")
         register_post_import_hook(_wrap_chat_google_genai, "langchain_google_genai")
+        register_post_import_hook(_wrap_chat_bedrock_converse, "langchain_aws")
+        register_post_import_hook(_wrap_chat_bedrock, "langchain_aws")
         LangChainInstrumentor._hooked = True
 
     def uninstrument(self, **_kwargs: object) -> None:

@@ -77,6 +77,8 @@ dev = [
     "langchain-groq>=1.0",
     # ChatGoogleGenerativeAI on the google-genai SDK (4.0 and later) for tests/test_nested_llm_usage.py.
     "langchain-google-genai>=4.0",
+    # ChatBedrockConverse and ChatBedrock for tests/test_nested_llm_usage.py.
+    "langchain-aws>=1.0",
     "openai-agents>=0.20.0",
     # Agno, Pydantic AI and LlamaIndex's OpenAI model for tests/test_nested_llm_usage.py; Pydantic AI's
     # Anthropic and Google models for tests/test_framework_client_usage.py.

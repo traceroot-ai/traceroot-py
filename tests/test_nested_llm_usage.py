@@ -37,6 +37,7 @@ needs = {
         "langchain_openai",
         "langchain_groq",
         "langchain_google_genai",
+        "langchain_aws",
         "agents",
         "agno",
         "pydantic_ai",
@@ -56,6 +57,7 @@ def run_scenario(name):
                 "ANTHROPIC_",
                 "GOOGLE_",
                 "GEMINI_",
+                "AWS_",
                 "TRACEROOT_",
                 "OTEL_",
                 "OPENINFERENCE_",
@@ -121,6 +123,26 @@ def test_chat_google_genai_call_counts_once(scenario):
     assert data["output_tokens"] == 2 * OUTPUT_TOKENS
 
 
+@needs["langchain_aws"]
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "converse_invoke",
+        "converse_ainvoke",
+        "converse_stream",
+        "converse_astream",
+        "invoke_model_invoke",
+        "invoke_model_ainvoke",
+    ],
+)
+def test_chat_bedrock_call_counts_once(scenario):
+    data = run_scenario(f"bedrock_{scenario}")
+    assert data["requests"] == 2
+    assert data["usage_scopes"] == [LANGCHAIN_SCOPE, LANGCHAIN_SCOPE]
+    assert data["input_tokens"] == 2 * INPUT_TOKENS
+    assert data["output_tokens"] == 2 * OUTPUT_TOKENS
+
+
 @needs["langchain_openai"]
 @needs["langchain_google_genai"]
 def test_gemini_text_llm_between_chat_chunks_is_kept():
@@ -143,6 +165,24 @@ def test_gemini_text_llm_call_keeps_its_gemini_span(call):
     assert data["genai_spans"] == requests
     assert data["input_tokens"] >= requests * INPUT_TOKENS
     assert data["output_tokens"] >= requests * OUTPUT_TOKENS
+
+
+@needs["langchain_aws"]
+@pytest.mark.parametrize(("streaming", "marked"), [(False, True), (True, False)])
+def test_chat_bedrock_stream_is_not_claimed(streaming, marked):
+    # ChatBedrock's streams carry usage only for some providers (no closing metrics chunk for Cohere
+    # or Titan), so a streamed call's Bedrock request is not marked as recorded by LangChain.
+    data = run_scenario(f"bedrock_invoke_model_marks_{int(streaming)}")
+    assert data["marked_requests"] == [marked]
+
+
+@needs["langchain_aws"]
+def test_bedrock_call_in_a_token_callback_is_kept():
+    # A token callback's own Bedrock call is not the model's.
+    data = run_scenario("bedrock_token_callback_call")
+    assert data["requests"] == 2
+    assert data["bedrock_spans"] == 1
+    assert data["input_tokens"] == 2 * INPUT_TOKENS
 
 
 @needs["langchain_openai"]
@@ -344,6 +384,90 @@ RESPONSE = {
 RAW_CALL = {"model": MODEL, "messages": [{"role": "user", "content": "offline mock request"}]}
 
 
+CONVERSE = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "offline mock"}]}},
+    "stopReason": "end_turn",
+    "usage": {
+        "inputTokens": INPUT_TOKENS,
+        "outputTokens": OUTPUT_TOKENS,
+        "totalTokens": INPUT_TOKENS + OUTPUT_TOKENS,
+    },
+    "metrics": {"latencyMs": 1},
+}
+# Claude's Messages API body, as Bedrock's InvokeModel returns it.
+BEDROCK_CLAUDE = {
+    "id": "msg_offline",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-3-haiku-20240307",
+    "content": [{"type": "text", "text": "offline mock"}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": INPUT_TOKENS, "output_tokens": OUTPUT_TOKENS},
+}
+
+
+def bedrock_event_stream(events=None):
+    """A Bedrock stream reply in AWS's event stream framing (prelude, headers, payload, CRCs).
+
+    The default is ConverseStream's; InvokeModelWithResponseStream sends ``chunk`` events.
+    """
+    import binascii
+    import struct
+
+    def header(name, value):
+        name, value = name.encode(), value.encode()
+        return bytes([len(name)]) + name + bytes([7]) + struct.pack(">H", len(value)) + value
+
+    def message(event, payload):
+        headers = (
+            header(":event-type", event)
+            + header(":content-type", "application/json")
+            + header(":message-type", "event")
+        )
+        body = json.dumps(payload).encode()
+        prelude = struct.pack(">II", 16 + len(headers) + len(body), len(headers))
+        prelude += struct.pack(">I", binascii.crc32(prelude))
+        out = prelude + headers + body
+        return out + struct.pack(">I", binascii.crc32(out))
+
+    return b"".join(
+        message(event, payload)
+        for event, payload in events
+        or (
+            ("messageStart", {"role": "assistant"}),
+            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "offline mock"}}),
+            ("contentBlockStop", {"contentBlockIndex": 0}),
+            ("messageStop", {"stopReason": "end_turn"}),
+            ("metadata", {"usage": CONVERSE["usage"], "metrics": {"latencyMs": 1}}),
+        )
+    )
+
+
+def invoke_model_stream():
+    """InvokeModelWithResponseStream's reply for a Claude model: each chunk wraps one event."""
+    import base64
+
+    events = (
+        {"type": "message_start", "message": {**BEDROCK_CLAUDE, "content": []}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+        {
+            "type": "message_stop",
+            # Bedrock adds the call's metrics to the last chunk.
+            "amazon-bedrock-invocationMetrics": {
+                "inputTokenCount": INPUT_TOKENS,
+                "outputTokenCount": OUTPUT_TOKENS,
+                "invocationLatency": 1,
+                "firstByteLatency": 1,
+            },
+        },
+    )
+    return bedrock_event_stream(
+        ("chunk", {"bytes": base64.b64encode(json.dumps(event).encode()).decode()})
+        for event in events
+    )
+
+
 GEMINI = {
     "candidates": [
         {"content": {"role": "model", "parts": [{"text": "offline mock"}]}, "finishReason": "STOP"}
@@ -385,6 +509,7 @@ class Offline:
         self.requests = []
         # Answers for an agent run, in order; a completion once they run out.
         self.agent_replies = []
+        self.marked = []
 
     def respond(self, request, *, is_async=False):
         import httpx
@@ -475,6 +600,59 @@ class Offline:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return f"http://127.0.0.1:{server.server_port}"
 
+    def chat_bedrock(self, api, **options):
+        """ChatBedrockConverse or ChatBedrock on a boto3 client pointed at a local Bedrock."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        import boto3
+
+        # ChatBedrockConverse also builds a Bedrock control-plane client, from the environment.
+        os.environ.update(
+            AWS_ACCESS_KEY_ID="offline-placeholder",
+            AWS_SECRET_ACCESS_KEY="offline-placeholder",
+            AWS_DEFAULT_REGION="us-east-1",
+        )
+        offline = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["content-length"]))
+                offline.requests.append(self.path)
+                if self.path.endswith("/converse-stream"):
+                    data, kind = bedrock_event_stream(), "application/vnd.amazon.eventstream"
+                elif self.path.endswith("/invoke-with-response-stream"):
+                    data, kind = invoke_model_stream(), "application/vnd.amazon.eventstream"
+                elif self.path.endswith("/converse"):
+                    data, kind = json.dumps(CONVERSE).encode(), "application/json"
+                else:
+                    data, kind = json.dumps(BEDROCK_CLAUDE).encode(), "application/json"
+                self.send_response(200)
+                self.send_header("content-type", kind)
+                self.send_header("content-length", str(len(data)))
+                # Bedrock reports InvokeModel's usage in headers, where ChatBedrock reads it.
+                self.send_header("x-amzn-bedrock-input-token-count", str(INPUT_TOKENS))
+                self.send_header("x-amzn-bedrock-output-token-count", str(OUTPUT_TOKENS))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        client = boto3.client(
+            "bedrock-runtime", endpoint_url=f"http://127.0.0.1:{server.server_port}"
+        )
+        model = "anthropic.claude-3-haiku-20240307-v1:0"
+        if api == "converse":
+            from langchain_aws import ChatBedrockConverse
+
+            return ChatBedrockConverse(model=model, client=client, **options)
+        from langchain_aws import ChatBedrock
+
+        return ChatBedrock(model_id=model, client=client, **options)
+
     def chat_groq(self):
         from langchain_groq import ChatGroq
 
@@ -497,6 +675,10 @@ def summarize(offline, exporter, **extra):
         "output_tokens": sum(s.attributes.get("llm.token_count.completion", 0) for s in usage),
         "provider_spans": sum(
             s.instrumentation_scope.name in (OPENAI_SCOPE, GROQ_SCOPE) for s in spans
+        ),
+        "marked_requests": offline.marked,
+        "bedrock_spans": sum(
+            s.instrumentation_scope.name == "openinference.instrumentation.bedrock" for s in spans
         ),
         "genai_spans": sum(
             s.instrumentation_scope.name == "openinference.instrumentation.google_genai"
@@ -584,6 +766,41 @@ def run_langchain(scenario, offline):
         return
     if scenario.startswith("gemini_"):
         run_two_calls(scenario.removeprefix("gemini_"), offline.chat_google_genai())
+        return
+    if scenario.startswith("bedrock_invoke_model_marks_"):
+        from traceroot.transport.span_processor import _recording_span
+
+        chat = offline.chat_bedrock("invoke_model", streaming=scenario.endswith("_1"))
+        # Whether the request goes out while the call is marked as recorded by LangChain.
+        chat.client.meta.events.register(
+            "before-send.bedrock-runtime.*",
+            lambda **_: offline.marked.append(_recording_span.get() is not None),
+        )
+        chat.invoke("hi")
+        return
+    if scenario == "bedrock_token_callback_call":
+        from langchain_core.callbacks import BaseCallbackHandler
+
+        chat = offline.chat_bedrock("converse")
+
+        class Guard(BaseCallbackHandler):
+            """Checks the first streamed token with a Bedrock call of its own."""
+
+            calls = 0
+
+            def on_llm_new_token(self, token, **kwargs):
+                if token and not Guard.calls:
+                    Guard.calls += 1
+                    chat.client.converse(
+                        modelId="anthropic.claude-3-haiku-20240307-v1:0",
+                        messages=[{"role": "user", "content": [{"text": "check"}]}],
+                    )
+
+        list(chat.stream("hi", config={"callbacks": [Guard()]}))
+        return
+    if scenario.startswith("bedrock_"):
+        api, _, call = scenario.removeprefix("bedrock_").rpartition("_")
+        run_two_calls(call, offline.chat_bedrock(api))
         return
     scenario = scenario.removeprefix("openai_")
     if scenario in CHAT_OPENAI_SCENARIOS:
@@ -880,6 +1097,8 @@ def run_mock(scenario):
         integrations = [Integration.LANGCHAIN, Integration.GROQ]
     elif scenario.startswith("gemini_"):
         integrations = [Integration.LANGCHAIN, Integration.GOOGLE_GENAI]
+    elif scenario.startswith("bedrock_"):
+        integrations = [Integration.LANGCHAIN, Integration.BEDROCK]
     elif scenario == "openai_langchain_only":
         integrations = [Integration.LANGCHAIN]
     elif scenario == "openai_gemini_llm_between_chunks":
