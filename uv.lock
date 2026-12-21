@@ -2484,7 +2484,7 @@ wheels = [
 
 [[package]]
 name = "openinference-instrumentation-google-genai"
-version = "1.1.1"
+version = "1.7.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "openinference-instrumentation" },
@@ -2494,9 +2494,9 @@ dependencies = [
     { name = "opentelemetry-semantic-conventions" },
     { name = "wrapt" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/25/c5/e1b68c34131163a4a44cb110ae9762dd8f9b6819ce53e553c1f89f36da09/openinference_instrumentation_google_genai-1.1.1.tar.gz", hash = "sha256:ce2f333a8f88ad278e78f3fd6add8c06dce239260a280f74f31f375b8bfb4e25", size = 148615, upload-time = "2026-06-24T19:17:11.801Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1a/d3/30d6883ab116285fd42d4b865f436a7f1cd0a7dc2c66bf6ff6e0d46740ec/openinference_instrumentation_google_genai-1.7.3.tar.gz", hash = "sha256:f627367709a12ea3b382ff00fbadebcf84739c04d14273af75347421a3010fbb", size = 228387, upload-time = "2026-12-17T04:46:12.818Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e6/e0/68915f4c98ee4ca09b1efc6bb3e9638d954af2dd6f76baa0e65996fac666/openinference_instrumentation_google_genai-1.1.1-py3-none-any.whl", hash = "sha256:0a2122e6a4823164d66148a8c6928251bdf0486fa0f1139fdbc65c4aca524312", size = 35401, upload-time = "2026-06-24T19:17:10.695Z" },
+    { url = "https://files.pythonhosted.org/packages/9b/fc/5b950b260d193c44ebe4731ccf765a7f90d9fe17be2ea8301554b9f5f33b/openinference_instrumentation_google_genai-1.7.3-py3-none-any.whl", hash = "sha256:c4f0c672d90679bdd972a0b167900f4786c8a756316d083329913922f1eb0711", size = 58881, upload-time = "2026-12-17T04:46:11.649Z" },
 ]
 
 [[package]]
@@ -3976,7 +3976,7 @@ requires-dist = [
     { name = "openinference-instrumentation-crewai", specifier = ">=1.1.1,<2.0" },
     { name = "openinference-instrumentation-dspy", marker = "extra == 'dspy'", specifier = ">=0.1.34,<1.0" },
     { name = "openinference-instrumentation-google-adk", specifier = ">=0.1.28,<1.0" },
-    { name = "openinference-instrumentation-google-genai", specifier = ">=1.1.1,<2.0" },
+    { name = "openinference-instrumentation-google-genai", specifier = ">=1.7.1,<2.0" },
     { name = "openinference-instrumentation-groq", specifier = ">=0.1.13,<1.0" },
     { name = "openinference-instrumentation-langchain", specifier = ">=0.1.50,<1.0" },
     { name = "openinference-instrumentation-llama-index", specifier = ">=4.0.0,<5.0" },

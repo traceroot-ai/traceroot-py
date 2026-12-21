@@ -31,7 +31,16 @@ def run_case(case: str) -> list[dict]:
         k: v
         for k, v in os.environ.items()
         if not k.startswith(
-            ("OPENAI_", "ANTHROPIC_", "AWS_", "TRACEROOT_", "OTEL_", "OPENINFERENCE_")
+            (
+                "OPENAI_",
+                "ANTHROPIC_",
+                "AWS_",
+                "GOOGLE_",
+                "GEMINI_",
+                "TRACEROOT_",
+                "OTEL_",
+                "OPENINFERENCE_",
+            )
         )
     }
     result = subprocess.run(
@@ -75,6 +84,19 @@ def test_agno_claude_prompt_includes_cache():
     assert span["tokens"]["llm.token_count.prompt"] == GROSS_PROMPT
     assert span["tokens"]["llm.token_count.prompt_details.cache_read"] == NET_USAGE["read"]
     assert span["tokens"]["llm.token_count.prompt_details.cache_write"] == NET_USAGE["write"]
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("google.genai") is None, reason="google-genai not installed"
+)
+def test_google_genai_interactions_count_cached_tokens_once():
+    # The Interactions API's total_input_tokens already includes total_cached_tokens.
+    (span,) = token_spans(
+        run_case("genai_interactions"), "openinference.instrumentation.google_genai"
+    )
+    assert span["tokens"]["llm.token_count.prompt"] == 1000
+    assert span["tokens"]["llm.token_count.prompt_details.cache_read"] == 400
+    assert span["tokens"]["llm.token_count.total"] == 1050
 
 
 # ---------------------------------------------------------------------------
@@ -124,7 +146,8 @@ def _anthropic_events(message: dict) -> str:
 
 
 class _Provider(BaseHTTPRequestHandler):
-    """Answers OpenAI chat completions, Anthropic messages and Bedrock Converse."""
+    """Answers OpenAI chat completions, Anthropic messages, Gemini interactions and Bedrock
+    Converse."""
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])) or b"{}")
@@ -151,6 +174,23 @@ class _Provider(BaseHTTPRequestHandler):
                         "usage": _openai_usage(),
                     }
                 )
+        elif self.path.endswith("/interactions"):
+            data = json.dumps(
+                {
+                    "id": "i1",
+                    "status": "completed",
+                    "model": "gemini-2.5-flash",
+                    "steps": [
+                        {"type": "model_output", "content": [{"type": "text", "text": "hi"}]}
+                    ],
+                    "usage": {
+                        "total_input_tokens": 1000,
+                        "total_cached_tokens": 400,
+                        "total_output_tokens": 50,
+                        "total_tokens": 1050,
+                    },
+                }
+            )
         elif self.path.endswith("/v1/messages"):
             message = {
                 "id": "msg_1",
@@ -209,6 +249,8 @@ def _run(case: str) -> None:
         AWS_ACCESS_KEY_ID="offline-placeholder",
         AWS_SECRET_ACCESS_KEY="offline-placeholder",
         AWS_DEFAULT_REGION="us-east-1",
+        GOOGLE_GEMINI_BASE_URL=base,
+        GOOGLE_API_KEY="offline-placeholder",
     )
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
@@ -220,6 +262,7 @@ def _run(case: str) -> None:
         "agents_chat_stream": Integration.OPENAI_AGENTS,
         "bedrock_converse": Integration.BEDROCK,
         "agno_claude": Integration.AGNO,
+        "genai_interactions": Integration.GOOGLE_GENAI,
     }[case]
     exporter = InMemorySpanExporter()
     with patch("traceroot.transport.span_processor.OTLPSpanExporter", return_value=exporter):
@@ -256,6 +299,12 @@ def _run(case: str) -> None:
                 modelId="anthropic.claude-sonnet-4-6",
                 messages=[{"role": "user", "content": [{"text": "hi"}]}],
             )
+        elif case == "genai_interactions":
+            from google import genai
+
+            # Keep the client referenced: a collected client closes its HTTP session.
+            client = genai.Client()
+            client.interactions.create(model="gemini-2.5-flash", input="hi")
         else:
             from agno.agent import Agent
             from agno.models.anthropic import Claude
