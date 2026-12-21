@@ -1,5 +1,6 @@
 """Decorator-based instrumentation using OpenTelemetry."""
 
+import asyncio
 import contextlib
 import functools
 import inspect
@@ -201,6 +202,9 @@ def observe(
                         if capture_output and result is not None:
                             _set_output(span, result)
                         return result
+                    except asyncio.CancelledError:
+                        _mark_cancelled(span)
+                        raise
                     except Exception as e:
                         span.set_status(Status(StatusCode.ERROR, str(e)))
                         span.record_exception(e)
@@ -280,12 +284,29 @@ async def _wrap_async_generator(
             yield item
         if capture_output and collected:
             _set_output(span, collected)
+    except asyncio.CancelledError:
+        _mark_cancelled(span)
+        raise
     except Exception as e:
         span.set_status(Status(StatusCode.ERROR, str(e)))
         span.record_exception(e)
         raise
     finally:
         span.end()
+
+
+def _mark_cancelled(span: trace.Span) -> None:
+    """Record that the call was cancelled before it finished.
+
+    asyncio.CancelledError is a BaseException, so neither the wrapper's own error
+    handling nor OpenTelemetry's catches it, and a cancelled call would otherwise
+    end looking like one that succeeded with no output. Cancellation is usually
+    deliberate (a user interrupt, a timeout, a sibling task winning a race), so the
+    status is left unset rather than ERROR and the cancellation does not count as
+    a failure.
+    """
+    span.set_attribute(SpanAttributes.SPAN_CANCELLED, True)
+    span.add_event("cancelled")
 
 
 def _set_source_context(span: trace.Span) -> None:
