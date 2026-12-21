@@ -72,7 +72,7 @@ dev = [
     "langgraph>=1.0",
     # Frameworks for tests/test_openinference_token_counts.py.
     "openai-agents>=0.11.0",
-    "boto3>=1.28.57",
+    "boto3>=1.34.116",
     "agno>=2.5.0",
 ]
 
