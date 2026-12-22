@@ -137,6 +137,25 @@ def test_shared_provider_keeps_messages_for_the_hosts_exporter(provider, exporte
     assert span.attributes["llm.output_messages.0.message.content"] == "final answer"
 
 
+def test_reinitialized_client_still_hides_messages_on_its_own_provider(exporter, monkeypatch):
+    global_provider = [trace.ProxyTracerProvider()]
+    monkeypatch.setattr(trace, "get_tracer_provider", lambda: global_provider[0])
+    monkeypatch.setattr(trace, "set_tracer_provider", lambda p: global_provider.__setitem__(0, p))
+    monkeypatch.setattr(OTLPSpanExporter, "export", lambda *_: SpanExportResult.SUCCESS)
+    TracerootClient(api_key="test").shutdown()
+    client = TracerootClient(api_key="test", integrations=[Integration.OPENAI])
+    global_provider[0].add_span_processor(SimpleSpanProcessor(exporter))
+    try:
+        _chat(messages=200)
+    finally:
+        client.shutdown()
+
+    (span,) = exporter.get_finished_spans()
+    assert "turn-0-end" in span.attributes["input.value"]
+    assert "final answer" in span.attributes["output.value"]
+    assert _message_keys(span.attributes) == set()
+
+
 def test_short_dspy_call_keeps_messages(provider, exporter):
     dspy = pytest.importorskip("dspy")
     from openinference.instrumentation.dspy import DSPyInstrumentor
