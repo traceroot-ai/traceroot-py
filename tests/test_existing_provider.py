@@ -62,6 +62,43 @@ def test_initialize_applies_redact_to_auto_created_client(
     assert attrs["traceroot.span.input"] == "<redacted>"
 
 
+def test_redact_sees_attributes_an_integration_processor_adds_after_end(
+    memory_exporter, traceroot_exported, monkeypatch
+):
+    """PydanticAIInstrumentor's OpenInferenceSpanProcessor rewrites GenAI attributes
+    into OpenInference ones in on_end, registered after traceroot's own processor.
+    Redact must see that rewrite, not a snapshot taken before it ran.
+    """
+    import sys
+    from unittest.mock import MagicMock
+
+    from traceroot.instrumentation._instrumentors import PydanticAIInstrumentor
+    from traceroot.instrumentation.registry import Integration
+
+    host_provider = trace.get_tracer_provider()
+    monkeypatch.setitem(sys.modules, "pydantic_ai", MagicMock())
+    PydanticAIInstrumentor._instrumented = False
+    try:
+        with patch("traceroot.instrumentation.registry._is_package_installed", return_value=True):
+            traceroot.initialize(
+                api_key="test-key",
+                host_url="http://127.0.0.1:9",
+                integrations=[Integration.PYDANTIC_AI],
+                redact=lambda attrs: attrs,
+            )
+
+        with host_provider.get_tracer("pydantic-ai").start_as_current_span("chat gpt-4o") as span:
+            span.set_attribute("gen_ai.operation.name", "chat")
+            span.set_attribute("gen_ai.request.model", "gpt-4o")
+        traceroot.flush()
+    finally:
+        PydanticAIInstrumentor._instrumented = False
+
+    attrs = traceroot_exported[0].attributes
+    assert attrs["traceroot.redacted"] is True
+    assert attrs.get("llm.model_name") == "gpt-4o"
+
+
 def test_joins_existing_global_provider(memory_exporter, traceroot_exported, caplog):
     host_provider = trace.get_tracer_provider()
 
