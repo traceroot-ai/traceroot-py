@@ -461,6 +461,65 @@ def test_nested_generator_creates_parent_child_spans(spans):
     assert inner_span.parent.span_id == outer_span.context.span_id
 
 
+def test_spans_started_inside_a_sync_generator_body_nest_under_its_own_span(spans):
+    """A span `@observe`'d function starts from INSIDE a generator's body -- while
+    the generator is actually running, not while its caller holds it suspended at
+    `yield` -- must nest under the generator's own span, in the same trace."""
+
+    @observe(name="child")
+    def child(i):
+        return i
+
+    @observe(name="parent")
+    def stream():
+        for i in range(2):
+            yield child(i)
+
+    result = list(stream())
+    assert result == [0, 1]
+
+    finished = spans.get_finished_spans()
+    assert len(finished) == 3
+    by_name = {}
+    for s in finished:
+        by_name.setdefault(s.name, []).append(s)
+    parent_span = by_name["parent"][0]
+    child_spans = by_name["child"]
+    assert len(child_spans) == 2
+    for child_span in child_spans:
+        assert child_span.parent is not None
+        assert child_span.parent.span_id == parent_span.context.span_id
+        assert child_span.context.trace_id == parent_span.context.trace_id
+
+
+@pytest.mark.asyncio
+async def test_spans_started_inside_an_async_generator_body_nest_under_its_own_span(spans):
+    @observe(name="child")
+    async def child(i):
+        return i
+
+    @observe(name="parent")
+    async def stream():
+        for i in range(2):
+            yield await child(i)
+
+    result = [item async for item in stream()]
+    assert result == [0, 1]
+
+    finished = spans.get_finished_spans()
+    assert len(finished) == 3
+    by_name = {}
+    for s in finished:
+        by_name.setdefault(s.name, []).append(s)
+    parent_span = by_name["parent"][0]
+    child_spans = by_name["child"]
+    assert len(child_spans) == 2
+    for child_span in child_spans:
+        assert child_span.parent is not None
+        assert child_span.parent.span_id == parent_span.context.span_id
+        assert child_span.context.trace_id == parent_span.context.trace_id
+
+
 def test_concurrent_initialize_only_one_client_created():
     """TracerootClient constructor must be called exactly once under concurrency."""
     reset_traceroot()

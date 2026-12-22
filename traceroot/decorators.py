@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from typing import Any, TypeVar
 
 from openinference.instrumentation import get_attributes_from_context
+from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 
@@ -249,12 +250,27 @@ def _wrap_sync_generator(
     span: trace.Span,
     capture_output: bool,
 ) -> Any:
-    """Yield items from a sync generator, keeping the span open until exhausted."""
+    """Yield items from a sync generator, keeping the span open until exhausted.
+
+    `span` is only made current while advancing `gen` -- i.e. while the
+    generator body actually runs -- so a span the body starts nests under it,
+    the way `start_as_current_span` already does for a plain function.
+    Control leaves this frame at `yield`, so the span is detached before the
+    item reaches the caller and re-attached on the next resume; whatever the
+    caller does between two items is unaffected.
+    """
     collected: list[Any] = []
+    span_ctx = trace.set_span_in_context(span)
     try:
-        for item in gen:
+        while True:
+            token = otel_context.attach(span_ctx)
+            try:
+                item = next(gen)
+            finally:
+                otel_context.detach(token)
             collected.append(item)
             yield item
+    except StopIteration:
         if capture_output and collected:
             _set_output(span, collected)
     except GeneratorExit:
@@ -272,12 +288,22 @@ async def _wrap_async_generator(
     span: trace.Span,
     capture_output: bool,
 ) -> Any:
-    """Yield items from an async generator, keeping the span open until exhausted."""
+    """Yield items from an async generator, keeping the span open until exhausted.
+
+    See `_wrap_sync_generator`: `span` is current only while advancing `gen`.
+    """
     collected: list[Any] = []
+    span_ctx = trace.set_span_in_context(span)
     try:
-        async for item in gen:
+        while True:
+            token = otel_context.attach(span_ctx)
+            try:
+                item = await gen.__anext__()
+            finally:
+                otel_context.detach(token)
             collected.append(item)
             yield item
+    except StopAsyncIteration:
         if capture_output and collected:
             _set_output(span, collected)
     except Exception as e:
