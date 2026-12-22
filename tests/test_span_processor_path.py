@@ -43,8 +43,15 @@ def test_sub_second_timeout_is_passed_through_as_a_float(monkeypatch):
         "traceroot.transport.span_processor.OTLPSpanExporter",
         lambda **kwargs: captured.update(kwargs) or InMemorySpanExporter(),
     )
-    TracerootSpanProcessor(api_key="test-key", host_url="http://localhost:9999", timeout=0.5)
-    assert captured["timeout"] == 0.5
+    # TracerootSpanProcessor extends BatchSpanProcessor directly, which starts a
+    # background worker thread on construction; shut it down or it outlives the test.
+    processor = TracerootSpanProcessor(
+        api_key="test-key", host_url="http://localhost:9999", timeout=0.5
+    )
+    try:
+        assert captured["timeout"] == 0.5
+    finally:
+        processor.shutdown()
 
 
 def test_timeout_from_env_var_is_passed_through_as_a_float(monkeypatch):
@@ -54,8 +61,11 @@ def test_timeout_from_env_var_is_passed_through_as_a_float(monkeypatch):
         lambda **kwargs: captured.update(kwargs) or InMemorySpanExporter(),
     )
     monkeypatch.setenv("TRACEROOT_TIMEOUT", "0.5")
-    TracerootSpanProcessor(api_key="test-key", host_url="http://localhost:9999")
-    assert captured["timeout"] == 0.5
+    processor = TracerootSpanProcessor(api_key="test-key", host_url="http://localhost:9999")
+    try:
+        assert captured["timeout"] == 0.5
+    finally:
+        processor.shutdown()
 
 
 @pytest.fixture
