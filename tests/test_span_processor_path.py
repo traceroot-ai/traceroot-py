@@ -35,6 +35,29 @@ def _export_to_memory(monkeypatch):
     )
 
 
+def test_sub_second_timeout_is_passed_through_as_a_float(monkeypatch):
+    """timeout=int(timeout) truncated 0.5 to 0, and OTLPSpanExporter refuses a
+    timeout <= 0 -- every export then fails and every span is silently dropped."""
+    captured = {}
+    monkeypatch.setattr(
+        "traceroot.transport.span_processor.OTLPSpanExporter",
+        lambda **kwargs: captured.update(kwargs) or InMemorySpanExporter(),
+    )
+    TracerootSpanProcessor(api_key="test-key", host_url="http://localhost:9999", timeout=0.5)
+    assert captured["timeout"] == 0.5
+
+
+def test_timeout_from_env_var_is_passed_through_as_a_float(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(
+        "traceroot.transport.span_processor.OTLPSpanExporter",
+        lambda **kwargs: captured.update(kwargs) or InMemorySpanExporter(),
+    )
+    monkeypatch.setenv("TRACEROOT_TIMEOUT", "0.5")
+    TracerootSpanProcessor(api_key="test-key", host_url="http://localhost:9999")
+    assert captured["timeout"] == 0.5
+
+
 @pytest.fixture
 def proc_setup():
     """Local TracerProvider with TracerootSpanProcessor + InMemorySpanExporter.

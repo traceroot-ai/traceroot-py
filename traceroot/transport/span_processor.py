@@ -314,7 +314,7 @@ class TracerootSpanProcessor(BatchSpanProcessor):
                 "x-traceroot-sdk-name": SDK_NAME,
                 "x-traceroot-sdk-version": SDK_VERSION,
             },
-            timeout=int(timeout),
+            timeout=timeout,
             compression=Compression.Gzip,
         )
 
