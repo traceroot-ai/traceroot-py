@@ -226,6 +226,7 @@ class TracerootClient:
             self._instrumented = initialize_integrations(
                 tracer_provider=self._provider,
                 integrations=self._integrations,
+                shared_provider=not owns_provider,
             )
 
     @property

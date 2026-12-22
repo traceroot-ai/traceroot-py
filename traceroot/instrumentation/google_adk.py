@@ -39,21 +39,15 @@ class _NodeSpanTracer:
 class GoogleADKInstrumentor:
     """OpenInference's GoogleADKInstrumentor, plus ADK 2.x workflow/node spans."""
 
-    def instrument(
-        self,
-        tracer_provider: TracerProvider | None = None,
-        config: TraceConfig | None = None,
-        **_kwargs: object,
-    ) -> None:
-        _OIInstrumentor().instrument(tracer_provider=tracer_provider, config=config)
+    def instrument(self, tracer_provider: TracerProvider | None = None, **kwargs: object) -> None:
+        _OIInstrumentor().instrument(tracer_provider=tracer_provider, **kwargs)
         try:
             from google.adk.telemetry import node_tracing
         except ImportError:  # google-adk 1.x: no workflow runtime
             return
         if not isinstance(node_tracing.tracer, _NodeSpanTracer):
             oi_tracer = OITracer(
-                trace_api.get_tracer(__name__, SDK_VERSION, tracer_provider),
-                config=config or TraceConfig(),
+                trace_api.get_tracer(__name__, SDK_VERSION, tracer_provider), config=TraceConfig()
             )
             node_tracing.tracer = _NodeSpanTracer(oi_tracer)
 

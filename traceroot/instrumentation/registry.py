@@ -5,12 +5,14 @@ from __future__ import annotations
 import importlib
 import importlib.metadata
 import logging
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from openinference.instrumentation import TraceConfig
     from opentelemetry.sdk.trace import TracerProvider
 
 logger = logging.getLogger(__name__)
@@ -48,6 +50,9 @@ class InstrumentorEntry:
     # Alternative package names that also provide this integration (e.g. slim variants).
     # The integration is considered available if *any* of package or alt_packages is installed.
     alt_packages: tuple[str, ...] = field(default_factory=tuple)
+    # Leave out llm.input_messages.* / llm.output_messages.* by default. On a long conversation
+    # they fill OTel's 128-attribute limit and push out input.value, the model or the token counts.
+    hide_messages: bool = False
 
     @property
     def all_packages(self) -> tuple[str, ...]:
@@ -59,11 +64,13 @@ _BUILTIN_REGISTRY: dict[Integration, InstrumentorEntry] = {
         package="openai",
         module_path="openinference.instrumentation.openai",
         class_name="OpenAIInstrumentor",
+        hide_messages=True,
     ),
     Integration.ANTHROPIC: InstrumentorEntry(
         package="anthropic",
         module_path="openinference.instrumentation.anthropic",
         class_name="AnthropicInstrumentor",
+        hide_messages=True,
     ),
     Integration.LANGCHAIN: InstrumentorEntry(
         # The instrumentor patches `langchain_core.callbacks.BaseCallbackManager`
@@ -75,6 +82,7 @@ _BUILTIN_REGISTRY: dict[Integration, InstrumentorEntry] = {
         module_path="traceroot.instrumentation.langchain",
         class_name="LangChainInstrumentor",
         alt_packages=("langchain",),
+        hide_messages=True,
     ),
     Integration.GOOGLE_GENAI: InstrumentorEntry(
         package="google-genai",
@@ -90,6 +98,7 @@ _BUILTIN_REGISTRY: dict[Integration, InstrumentorEntry] = {
         package="openai-agents",
         module_path="openinference.instrumentation.openai_agents",
         class_name="OpenAIAgentsInstrumentor",
+        hide_messages=True,
     ),
     Integration.CLAUDE_AGENT_SDK: InstrumentorEntry(
         package="claude-agent-sdk",
@@ -100,6 +109,7 @@ _BUILTIN_REGISTRY: dict[Integration, InstrumentorEntry] = {
         package="llama-index-core",
         module_path="openinference.instrumentation.llama_index",
         class_name="LlamaIndexInstrumentor",
+        hide_messages=True,
     ),
     Integration.AUTOGEN: InstrumentorEntry(
         package="ag2",
@@ -110,6 +120,7 @@ _BUILTIN_REGISTRY: dict[Integration, InstrumentorEntry] = {
         package="agno",
         module_path="openinference.instrumentation.agno",
         class_name="AgnoInstrumentor",
+        hide_messages=True,
     ),
     Integration.GROQ: InstrumentorEntry(
         package="groq",
@@ -128,6 +139,7 @@ _BUILTIN_REGISTRY: dict[Integration, InstrumentorEntry] = {
         package="google-adk",
         module_path="traceroot.instrumentation.google_adk",
         class_name="GoogleADKInstrumentor",
+        hide_messages=True,
     ),
     Integration.MISTRAL: InstrumentorEntry(
         package="mistralai",
@@ -144,6 +156,7 @@ _BUILTIN_REGISTRY: dict[Integration, InstrumentorEntry] = {
         package="boto3",
         module_path="openinference.instrumentation.bedrock",
         class_name="BedrockInstrumentor",
+        hide_messages=True,
     ),
     Integration.AGENT_FRAMEWORK: InstrumentorEntry(
         package="agent-framework-core",
@@ -162,24 +175,36 @@ def _is_package_installed(package_name: str) -> bool:
         return False
 
 
+def _hide_messages_config() -> TraceConfig:
+    """Hide the per-message attributes, except where the user set OpenInference's env var."""
+    from openinference.instrumentation import TraceConfig
+
+    def default(env_var: str) -> bool | None:
+        return None if os.environ.get(env_var, "").strip() else True
+
+    return TraceConfig(
+        hide_input_messages=default("OPENINFERENCE_HIDE_INPUT_MESSAGES"),
+        hide_output_messages=default("OPENINFERENCE_HIDE_OUTPUT_MESSAGES"),
+    )
+
+
 def initialize_integrations(
     tracer_provider: TracerProvider,
     integrations: Sequence[Integration],
+    *,
+    shared_provider: bool = False,
 ) -> list[Integration]:
     """Initialize instrumentation for the specified libraries.
 
     Args:
         tracer_provider: The OTel TracerProvider to pass to instrumentors.
         integrations: List of Integration enum values to instrument.
+        shared_provider: The provider belongs to the host app, whose exporters may read the
+            per-message attributes, so record them.
 
     Returns:
         List of Integration values that were successfully instrumented.
     """
-    from openinference.instrumentation import TraceConfig
-
-    # TraceRoot reads input.value and output.value. The per-message attributes fill OTel's
-    # 128-attribute limit on long conversations and evict the output, model and token counts.
-    config = TraceConfig(hide_input_messages=True, hide_output_messages=True)
     instrumented: list[Integration] = []
 
     for instrument in integrations:
@@ -217,7 +242,12 @@ def initialize_integrations(
             module = importlib.import_module(entry.module_path)
             instrumentor_cls = getattr(module, entry.class_name)
             instrumentor = instrumentor_cls()
-            instrumentor.instrument(tracer_provider=tracer_provider, config=config)
+            if entry.hide_messages and not shared_provider:
+                instrumentor.instrument(
+                    tracer_provider=tracer_provider, config=_hide_messages_config()
+                )
+            else:
+                instrumentor.instrument(tracer_provider=tracer_provider)
             logger.info("Instrumented %s via %s", instrument.value, entry.module_path)
             instrumented.append(instrument)
         except Exception:
