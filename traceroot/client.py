@@ -207,19 +207,23 @@ class TracerootClient:
         # host's sampler (and so its own exporters) alone; TracerootSpanProcessor drops those spans.
         if owns_provider:
             self._provider.sampler = LocalEvalSampler(self._provider.sampler)
-        self._provider.add_span_processor(self._span_processor)
 
         # Set as global provider so @observe decorator uses it
         if owns_provider:
             trace.set_tracer_provider(self._provider)
 
-        # Register shutdown handler
-        atexit.register(self.shutdown)
-
-        self._initialized = True
-        logger.debug("traceroot client initialized with TracerProvider")
-
-        # Instrumentation (after TracerProvider is set up)
+        # Instrumentation (after TracerProvider is set up, before our own span
+        # processor is registered). A processor an integration adds -- e.g.
+        # PydanticAIInstrumentor's OpenInferenceSpanProcessor -- rewrites GenAI
+        # attributes in on_end; SynchronousMultiSpanProcessor runs every
+        # processor's on_end in registration order, but only on the thread that
+        # called span.end(). TracerootSpanProcessor's on_end just enqueues the
+        # span for its own background batch worker, which runs independently of
+        # that chain -- so if TracerootSpanProcessor ran first, that worker could
+        # start exporting before a later-registered integration processor's
+        # on_end (still pending, same thread) had mutated the span. Registering
+        # integrations first means every in-place mutation on this provider has
+        # already happened, synchronously, before the span is ever enqueued.
         if self._integrations is not None:
             from traceroot.instrumentation.registry import initialize_integrations
 
@@ -227,6 +231,14 @@ class TracerootClient:
                 tracer_provider=self._provider,
                 integrations=self._integrations,
             )
+
+        self._provider.add_span_processor(self._span_processor)
+
+        # Register shutdown handler
+        atexit.register(self.shutdown)
+
+        self._initialized = True
+        logger.debug("traceroot client initialized with TracerProvider")
 
     @property
     def enabled(self) -> bool:
