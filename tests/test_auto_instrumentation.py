@@ -3,6 +3,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 
 import traceroot
@@ -351,6 +352,43 @@ def test_client_skips_instrumentation_when_not_requested(mock_set_provider):
     with patch("traceroot.instrumentation.registry.initialize_integrations") as mock_init:
         traceroot.initialize(api_key="test-key")
         mock_init.assert_not_called()
+
+
+@patch("opentelemetry.trace.set_tracer_provider")
+@patch("opentelemetry.trace.get_tracer_provider")
+def test_owned_provider_is_not_exposed_globally_until_every_processor_is_attached(
+    mock_get_provider, mock_set_provider
+):
+    """An owned provider going global with no processor on it yet would let
+    concurrent application code create spans that finish -- and are silently
+    dropped -- before this client's own processor, let alone an integration's,
+    is attached. set_tracer_provider must only run once both are in place.
+
+    get_tracer_provider is forced to a bare ProxyTracerProvider (not a real
+    TracerProvider) so owns_provider is True regardless of what an earlier
+    test in a full-suite run already installed as the real global provider.
+    """
+    reset_traceroot()
+    mock_get_provider.return_value = trace.ProxyTracerProvider()
+
+    # A snapshot taken after initialize() returns would show every processor
+    # regardless of call order, since nothing here is actually concurrent --
+    # side_effect instead captures the processor tuple at the exact moment
+    # set_tracer_provider is called, which is what the ordering bug is about.
+    seen_at_call_time: list[tuple[object, ...]] = []
+
+    def capture(provider, *_a, **_kw):
+        seen_at_call_time.append(provider._active_span_processor._span_processors)
+
+    mock_set_provider.side_effect = capture
+
+    client = traceroot.initialize(
+        api_key="test-key",
+        integrations=[Integration.OPENAI],
+    )
+
+    mock_set_provider.assert_called_once()
+    assert client._span_processor in seen_at_call_time[0]
 
 
 def test_client_skips_instrumentation_when_disabled():
