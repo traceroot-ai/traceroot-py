@@ -493,6 +493,18 @@ class TestLlmJudgeTokenCounts:
         assert attrs[self.TOTAL] == 127
         assert result.item_results[0].scores[0].value == 0.8  # and the judge still scored
 
+    def test_judge_span_carries_the_model_its_tokens_are_priced_by(
+        self, memory_exporter, monkeypatch
+    ):
+        # Ingest reads token counts only when the span names its model in a dedicated attribute;
+        # the metadata copy alone leaves the counts unpriced.
+        self._stub_default(monkeypatch, {"prompt": 120, "completion": 7, "total": 127})
+        _, by = self._run(self._judge(), memory_exporter)
+
+        attrs = by["llm_judge:conciseness"].attributes
+        assert attrs[SpanAttributes.LLM_MODEL] == "claude-sonnet-5"
+        assert attrs[SpanAttributes.SPAN_METADATA] == '{"model": "claude-sonnet-5"}'
+
     def test_cache_counts_are_recorded_when_reported(self, memory_exporter, monkeypatch):
         self._stub_default(
             monkeypatch,
@@ -513,6 +525,8 @@ class TestLlmJudgeTokenCounts:
 
         keys = set(by["llm_judge:conciseness"].attributes or {})
         assert not any(k.startswith("llm.token_count") for k in keys), keys
+        # A model without counts would make ingest estimate tokens from the text instead.
+        assert SpanAttributes.LLM_MODEL not in keys
         assert result.item_results[0].scores[0].value == 0.8
 
     def test_custom_complete_records_no_token_attrs(self, memory_exporter):
@@ -521,6 +535,7 @@ class TestLlmJudgeTokenCounts:
 
         keys = set(by["llm_judge:conciseness"].attributes or {})
         assert not any(k.startswith("llm.token_count") for k in keys), keys
+        assert SpanAttributes.LLM_MODEL not in keys
         assert result.item_results[0].scores[0].value == 0.8
 
     def test_the_integration_traced_path_is_unchanged(self, memory_exporter, monkeypatch):
@@ -545,3 +560,4 @@ class TestLlmJudgeTokenCounts:
         assert "llm_judge:conciseness" not in by
         keys = set(by["conciseness"].attributes or {})
         assert not any(k.startswith("llm.token_count") for k in keys), keys
+        assert SpanAttributes.LLM_MODEL not in keys
