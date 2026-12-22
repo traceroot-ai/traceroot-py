@@ -12,6 +12,7 @@ import threading
 from unittest.mock import patch
 
 import pytest
+from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 
 import traceroot
@@ -518,6 +519,142 @@ async def test_spans_started_inside_an_async_generator_body_nest_under_its_own_s
         assert child_span.parent is not None
         assert child_span.parent.span_id == parent_span.context.span_id
         assert child_span.context.trace_id == parent_span.context.trace_id
+
+
+def test_caller_work_between_sync_generator_items_is_not_parented_by_it(spans):
+    """The generator's span is current only while `next()` itself runs. A call the
+    CALLER makes while holding the generator suspended at `yield` -- between two
+    manual `next()`s -- must not be parented by the generator's span."""
+
+    @observe(name="between")
+    def between():
+        return "ok"
+
+    @observe(name="parent")
+    def stream():
+        yield 0
+
+    gen = stream()
+    next(gen)
+    between()
+    with pytest.raises(StopIteration):
+        next(gen)
+
+    finished = spans.get_finished_spans()
+    by_name = {s.name: s for s in finished}
+    assert by_name["between"].parent is None
+
+
+@pytest.mark.asyncio
+async def test_caller_work_between_async_generator_items_is_not_parented_by_it(spans):
+    @observe(name="between")
+    async def between():
+        return "ok"
+
+    @observe(name="parent")
+    async def stream():
+        yield 0
+
+    gen = stream()
+    await gen.__anext__()
+    await between()
+    with pytest.raises(StopAsyncIteration):
+        await gen.__anext__()
+
+    finished = spans.get_finished_spans()
+    by_name = {s.name: s for s in finished}
+    assert by_name["between"].parent is None
+
+
+def test_stop_iteration_thrown_into_a_sync_generator_is_still_an_error(spans):
+    """A `StopIteration` from advancing the generator is a clean finish; one the
+    caller injects at the suspended `yield` via `.throw()` is not the same thing
+    and must still be recorded as an error, not read as exhaustion."""
+    from opentelemetry.trace import StatusCode
+
+    @observe(name="thrown-stream")
+    def stream():
+        yield "a"
+        yield "b"
+
+    # PEP 479: a StopIteration that escapes a generator's own frame -- thrown in
+    # and left uncaught by that frame, same as one it raised itself -- surfaces
+    # to the caller as RuntimeError, chained from the original. That is Python's
+    # rule for every generator, not something this fix changes; what the fix
+    # guarantees is that the span still records the thrown exception as an error
+    # rather than reading it as a clean finish.
+    gen = stream()
+    next(gen)
+    with pytest.raises(RuntimeError, match="raised StopIteration") as exc_info:
+        gen.throw(StopIteration())
+    assert isinstance(exc_info.value.__cause__, StopIteration)
+
+    finished = spans.get_finished_spans()
+    assert len(finished) == 1
+    assert finished[0].status.status_code == StatusCode.ERROR
+
+
+@pytest.mark.asyncio
+async def test_stop_async_iteration_thrown_into_the_async_wrapper_is_still_an_error(spans):
+    """`async_gen_wrapper` drives `_wrap_async_generator` with a plain `async for`
+    (Python has no `async yield from` to forward a caller's `athrow()` the way
+    `yield from` does for the sync wrapper), so `athrow()` on the OUTER generator
+    never reaches this frame at all -- it lands on `async_gen_wrapper`'s own
+    suspended `yield`, a separate, pre-existing gap this PR does not touch.
+    Exercise `_wrap_async_generator` itself, which is what this fix changed."""
+    from opentelemetry.trace import StatusCode
+
+    from traceroot.decorators import _wrap_async_generator
+
+    async def inner():
+        yield "a"
+        yield "b"
+
+    tracer = trace.get_tracer("test")
+    span = tracer.start_span("thrown-async-stream")
+    wrapped = _wrap_async_generator(inner(), span, capture_output=True)
+    await wrapped.__anext__()
+    with pytest.raises(RuntimeError, match="raised StopAsyncIteration") as exc_info:
+        await wrapped.athrow(StopAsyncIteration())
+    assert isinstance(exc_info.value.__cause__, StopAsyncIteration)
+
+    finished = spans.get_finished_spans()
+    assert len(finished) == 1
+    assert finished[0].status.status_code == StatusCode.ERROR
+
+
+def test_sync_generator_body_sees_baggage_the_caller_sets_between_items(spans):
+    """A span's own identity can't distinguish a context captured once from one
+    read fresh -- `set_span_in_context` always overrides the current span either
+    way. Baggage can: it is a context value the generator's wrapper does not
+    touch, so it only shows up if the context the span is layered onto is read
+    at resume time, not cached from before the loop started."""
+    from opentelemetry import baggage
+    from opentelemetry import context as otel_context
+
+    from traceroot.decorators import _wrap_sync_generator
+
+    seen = []
+
+    def inner():
+        seen.append(baggage.get_baggage("k"))
+        yield "a"
+        seen.append(baggage.get_baggage("k"))
+        yield "b"
+
+    tracer = trace.get_tracer("test")
+    span = tracer.start_span("gen")
+    wrapped = _wrap_sync_generator(inner(), span, capture_output=False)
+
+    next(wrapped)  # before any baggage is set
+
+    token = otel_context.attach(baggage.set_baggage("k", "v"))
+    try:
+        next(wrapped)
+    finally:
+        otel_context.detach(token)
+
+    assert seen == [None, "v"]
 
 
 def test_concurrent_initialize_only_one_client_created():

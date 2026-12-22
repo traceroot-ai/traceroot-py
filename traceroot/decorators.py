@@ -257,20 +257,29 @@ def _wrap_sync_generator(
     the way `start_as_current_span` already does for a plain function.
     Control leaves this frame at `yield`, so the span is detached before the
     item reaches the caller and re-attached on the next resume; whatever the
-    caller does between two items is unaffected.
+    caller does between two items is unaffected. The context `span` is layered
+    onto is read fresh on each resume (not captured once before the loop), so
+    a context change the caller makes between two items -- different baggage,
+    a different current span -- still carries through to the next one.
+
+    `StopIteration` is only treated as exhaustion when `next(gen)` itself
+    raises it. A `StopIteration` the caller injects at the `yield` below via
+    `gen.throw()` is a different thing -- an error at the point the generator
+    is suspended, same as any other thrown exception -- and must still reach
+    the `except Exception` below rather than being read as a clean finish.
     """
     collected: list[Any] = []
-    span_ctx = trace.set_span_in_context(span)
     try:
         while True:
-            token = otel_context.attach(span_ctx)
+            token = otel_context.attach(trace.set_span_in_context(span))
             try:
                 item = next(gen)
+            except StopIteration:
+                break
             finally:
                 otel_context.detach(token)
             collected.append(item)
             yield item
-    except StopIteration:
         if capture_output and collected:
             _set_output(span, collected)
     except GeneratorExit:
@@ -290,20 +299,23 @@ async def _wrap_async_generator(
 ) -> Any:
     """Yield items from an async generator, keeping the span open until exhausted.
 
-    See `_wrap_sync_generator`: `span` is current only while advancing `gen`.
+    See `_wrap_sync_generator`: `span` is current only while advancing `gen`,
+    the context it is layered onto is read fresh on each resume, and
+    `StopAsyncIteration` is only exhaustion when `__anext__()` itself raises
+    it -- one injected at the `yield` via `athrow()` is still an error.
     """
     collected: list[Any] = []
-    span_ctx = trace.set_span_in_context(span)
     try:
         while True:
-            token = otel_context.attach(span_ctx)
+            token = otel_context.attach(trace.set_span_in_context(span))
             try:
                 item = await gen.__anext__()
+            except StopAsyncIteration:
+                break
             finally:
                 otel_context.detach(token)
             collected.append(item)
             yield item
-    except StopAsyncIteration:
         if capture_output and collected:
             _set_output(span, collected)
     except Exception as e:
