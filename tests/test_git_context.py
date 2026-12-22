@@ -132,6 +132,28 @@ def test_disabled_client_skips_git_probe_and_warning(monkeypatch, caplog):
     assert not any("git context incomplete" in r.message for r in caplog.records)
 
 
+def test_disabled_client_keeps_explicit_git_values(monkeypatch):
+    for v in ("TRACEROOT_GIT_REPO", "TRACEROOT_GIT_REF", "GITHUB_REPOSITORY", "GITHUB_SHA"):
+        monkeypatch.delenv(v, raising=False)
+
+    def _fail(*_args, **_kwargs):
+        raise AssertionError("a disabled client must never probe for git context")
+
+    monkeypatch.setattr(client_mod, "auto_detect_git_context", _fail)
+    monkeypatch.setattr(client_mod, "harvest_ci_git_context", _fail)
+    monkeypatch.setattr(client_mod, "git_context_from_files", _fail)
+    monkeypatch.setattr(client_mod.TracerootClient, "_initialize", lambda self: None)
+
+    disabled = client_mod.TracerootClient(
+        api_key="test", enabled=False, git_repo="acme/app", git_ref="abc123"
+    )
+    keyless = client_mod.TracerootClient(git_repo="acme/app", git_ref="abc123")
+
+    for c in (disabled, keyless):
+        assert c.git_repo == "acme/app"
+        assert c.git_ref == "abc123"
+
+
 def test_client_with_no_api_key_skips_git_probe_and_warning(monkeypatch, caplog):
     for v in (
         "TRACEROOT_API_KEY",

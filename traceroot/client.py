@@ -133,8 +133,10 @@ class TracerootClient:
         # rather than shelling out to git (and warning about a value it will never
         # use) for a value it will never use. eval/provenance.py resolves git on its
         # own when the client has no value, so this doesn't lose run metadata.
-        self.git_repo = None
-        self.git_ref = None
+        # Explicit constructor values are always kept, so a disabled client that is
+        # still used for provenance doesn't lose them.
+        self.git_repo = git_repo or None
+        self.git_ref = git_ref or None
         if self._enabled:
             # `or None` so an empty env var ("") is treated as unset — otherwise it
             # would block fallback detection and suppress the missing-context warning.
