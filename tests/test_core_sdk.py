@@ -21,6 +21,14 @@ def test_disabled_without_api_key():
     assert client.enabled is False
 
 
+def test_empty_host_url_env_uses_the_default_host(monkeypatch):
+    monkeypatch.setenv("TRACEROOT_HOST_URL", "")
+    reset_traceroot()
+    client = traceroot.initialize(api_key="test-key", enabled=False)
+    assert client.host_url == "https://app.traceroot.ai"
+    reset_traceroot()
+
+
 def test_reinitialize_is_noop():
     """Test re-initializing returns the same client without replacing it."""
     reset_traceroot()
