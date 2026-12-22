@@ -242,10 +242,34 @@ def _serialize_dict_object(value: Any, _seen: set[int]) -> Any:
     return result
 
 
+# A captured function argument or return value is arbitrary user data with no inherent
+# size limit. Without a ceiling here, a large or deeply nested value makes every call
+# pay for a full recursive serialization plus an oversized OTLP payload that the
+# backend's own ingest cap then silently drops, losing the span's data entirely.
+# 32 KiB keeps a single attribute well under typical collector/backend per-field limits
+# while still showing enough of the value to be useful.
+MAX_SPAN_ATTRIBUTE_BYTES = 32 * 1024
+
+
+def _clamp_span_attribute_text(text: str, limit: int) -> str:
+    """``text`` cut to ``limit`` bytes, with a marker if anything was cut.
+
+    Slices UTF-8 bytes (not characters), so a multi-byte (non-ASCII) value can't push
+    the result past the budget, then decodes back at a safe boundary.
+    """
+    encoded = text.encode()
+    if len(encoded) <= limit:
+        return text
+    preview = encoded[:limit].decode("utf-8", errors="ignore")
+    return f"{preview}... <truncated, {len(encoded)} bytes total>"
+
+
 def set_span_attribute(span: trace.Span, key: str, value: Any) -> None:
     """Set a span attribute, serializing complex types to JSON.
 
-    Does nothing if value is None or span is not recording.
+    Does nothing if value is None or span is not recording. Clamps the final text to
+    ``MAX_SPAN_ATTRIBUTE_BYTES`` so one oversized value can't blow out the attribute or
+    the exported payload.
     """
     if value is None:
         return
@@ -253,10 +277,15 @@ def set_span_attribute(span: trace.Span, key: str, value: Any) -> None:
         return
 
     if isinstance(value, (str, int, float, bool)):
+        if isinstance(value, str):
+            value = _clamp_span_attribute_text(value, MAX_SPAN_ATTRIBUTE_BYTES)
         span.set_attribute(key, value)
     elif isinstance(value, list) and all(isinstance(v, str) for v in value):
         # OTel supports list of strings natively
-        span.set_attribute(key, value)
+        span.set_attribute(
+            key, [_clamp_span_attribute_text(v, MAX_SPAN_ATTRIBUTE_BYTES) for v in value]
+        )
     else:
         # Serialize complex types to JSON string
-        span.set_attribute(key, json.dumps(serialize_value(value)))
+        text = json.dumps(serialize_value(value))
+        span.set_attribute(key, _clamp_span_attribute_text(text, MAX_SPAN_ATTRIBUTE_BYTES))

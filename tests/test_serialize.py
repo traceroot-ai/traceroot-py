@@ -430,3 +430,68 @@ class TestEdgeCases:
 
         result = serialize_value(Empty())
         assert result == {}
+
+
+# ---- Span attribute size clamping ----
+# A captured argument or return value is arbitrary user data with no inherent size
+# limit; set_span_attribute must clamp it so one oversized value can't blow out the
+# attribute or the exported payload (which the backend would otherwise silently drop).
+
+
+class TestSpanAttributeClamping:
+    def test_oversized_string_argument_is_clamped(self, memory_exporter):
+        from tests.utils import reset_traceroot
+        from traceroot import observe
+        from traceroot.span_attributes import SpanAttributes
+        from traceroot.utils import MAX_SPAN_ATTRIBUTE_BYTES
+
+        reset_traceroot()
+
+        @observe(name="big-input")
+        def echo(text: str) -> str:
+            return text
+
+        huge = "x" * (MAX_SPAN_ATTRIBUTE_BYTES * 4)
+        echo(huge)
+
+        spans = memory_exporter.get_finished_spans()
+        attr = spans[0].attributes.get(SpanAttributes.SPAN_INPUT)
+        assert attr is not None
+        assert len(attr.encode()) <= MAX_SPAN_ATTRIBUTE_BYTES + 64
+        assert "truncated" in attr
+
+    def test_oversized_return_value_is_clamped(self, memory_exporter):
+        from tests.utils import reset_traceroot
+        from traceroot import observe
+        from traceroot.span_attributes import SpanAttributes
+        from traceroot.utils import MAX_SPAN_ATTRIBUTE_BYTES
+
+        reset_traceroot()
+
+        @observe(name="big-output")
+        def make_big_list():
+            return list(range(200_000))
+
+        make_big_list()
+
+        spans = memory_exporter.get_finished_spans()
+        attr = spans[0].attributes.get(SpanAttributes.SPAN_OUTPUT)
+        assert attr is not None
+        assert len(attr.encode()) <= MAX_SPAN_ATTRIBUTE_BYTES + 64
+
+    def test_small_values_are_unaffected(self, memory_exporter):
+        from tests.utils import reset_traceroot
+        from traceroot import observe
+        from traceroot.span_attributes import SpanAttributes
+
+        reset_traceroot()
+
+        @observe(name="small")
+        def small(text: str) -> str:
+            return text
+
+        small("hello world")
+
+        spans = memory_exporter.get_finished_spans()
+        attr = spans[0].attributes.get(SpanAttributes.SPAN_OUTPUT)
+        assert attr == "hello world"
