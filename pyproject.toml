@@ -48,8 +48,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# 0.1.55 is the first instrumentation that records LM messages from DSPy 3.5.
-dspy = ["openinference-instrumentation-dspy>=0.1.55,<1.0", "dspy>=2.6.22,<4.0"]
+# DSPy 3.5.1 drops orjson. Instrumentation 0.1.55 records DSPy 3.5 LM messages.
+dspy = ["openinference-instrumentation-dspy>=0.1.55,<1.0", "dspy>=3.5.1,<4.0"]
 # Microsoft Agent Framework. Kept optional (like dspy) because its OpenInference
 # instrumentation requires opentelemetry>=1.39, above traceroot's >=1.34 floor.
 agent-framework = [
