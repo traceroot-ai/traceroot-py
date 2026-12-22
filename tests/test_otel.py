@@ -8,6 +8,7 @@ HTTP transport to traceroot is handled by TracerootJSONExporter.
 """
 
 import pytest
+from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 
 import traceroot
 from tests.utils import reset_traceroot
@@ -484,3 +485,30 @@ def test_auto_initialization_without_explicit_initialize(memory_exporter):
     spans = memory_exporter.get_finished_spans()
     assert len(spans) == 1
     assert spans[0].name == "auto-init-test"
+
+
+@pytest.mark.parametrize(
+    ("value", "field", "expected"),
+    [
+        (2**63 - 1, "int_value", 2**63 - 1),
+        (-(2**63), "int_value", -(2**63)),
+        (2**63, "string_value", "9223372036854775808"),
+        (-(2**63) - 1, "string_value", "-9223372036854775809"),
+    ],
+)
+def test_int_output_survives_otlp_encoding(memory_exporter, value, field, expected):
+    """OTLP ints are 64-bit, so the encoder drops an attribute holding a larger one."""
+
+    @observe()
+    def make_id():
+        return value
+
+    make_id()
+
+    request = encode_spans(memory_exporter.get_finished_spans())
+    (span,) = request.resource_spans[0].scope_spans[0].spans
+    attributes = {kv.key: kv.value for kv in span.attributes}
+    output = attributes.get(SpanAttributes.SPAN_OUTPUT)
+    assert output is not None
+    assert output.WhichOneof("value") == field
+    assert getattr(output, field) == expected
