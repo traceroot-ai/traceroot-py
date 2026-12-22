@@ -33,9 +33,9 @@ from traceroot.transport.span_processor import LocalEvalSampler, Redact, Tracero
 
 logger = logging.getLogger(__name__)
 
-# The provider traceroot installed as the process's global one. It outlives the client that
-# created it, so a later client that joins it must not mistake it for the host app's.
-_installed_provider: TracerProvider | None = None
+
+class _OwnTracerProvider(TracerProvider):
+    """A provider traceroot created. It outlives its client, so the type marks it as not the host's."""
 
 
 class TracerootClient:
@@ -171,7 +171,6 @@ class TracerootClient:
 
     def _initialize(self) -> None:
         """Initialize TracerProvider with span processor."""
-        global _installed_provider
         if self._initialized:
             return
 
@@ -199,7 +198,7 @@ class TracerootClient:
                 "traceroot span processor to it instead of creating a new one."
             )
         else:
-            self._provider = TracerProvider()
+            self._provider = _OwnTracerProvider()
             if not isinstance(existing, trace.ProxyTracerProvider):
                 logger.warning(
                     "traceroot: the global TracerProvider (%s) is not an OpenTelemetry SDK "
@@ -217,7 +216,6 @@ class TracerootClient:
         # Set as global provider so @observe decorator uses it
         if owns_provider:
             trace.set_tracer_provider(self._provider)
-            _installed_provider = self._provider
 
         # Register shutdown handler
         atexit.register(self.shutdown)
@@ -232,7 +230,7 @@ class TracerootClient:
             self._instrumented = initialize_integrations(
                 tracer_provider=self._provider,
                 integrations=self._integrations,
-                shared_provider=self._provider is not _installed_provider,
+                shared_provider=not isinstance(self._provider, _OwnTracerProvider),
             )
 
     @property
