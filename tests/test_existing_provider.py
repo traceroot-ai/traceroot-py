@@ -103,13 +103,17 @@ def test_redact_sees_attributes_an_integration_processor_adds_after_end(
         # worker, which races the rest of this synchronous on_end chain if it
         # isn't last. Matched by identity, not isinstance -- prior tests in this
         # shared, never-detached provider (see the snapshot/restore above) can
-        # leave their own stale TracerootSpanProcessor instances behind too.
+        # leave their own stale instances of either type behind, which an
+        # isinstance-only match could pick up instead of the ones this test
+        # itself just installed.
         from openinference.instrumentation.pydantic_ai import OpenInferenceSpanProcessor
 
         this_processor = traceroot.get_client()._span_processor
         processors = host_provider._active_span_processor._span_processors
         oi_index = next(
-            i for i, p in enumerate(processors) if isinstance(p, OpenInferenceSpanProcessor)
+            i
+            for i, p in enumerate(processors)
+            if isinstance(p, OpenInferenceSpanProcessor) and p not in processors_before
         )
         tr_index = processors.index(this_processor)
         assert oi_index < tr_index
