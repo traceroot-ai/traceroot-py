@@ -2387,7 +2387,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "agent-framework-core", marker = "extra == 'agent-framework'", specifier = ">=1.0.0,<2.0" },
-    { name = "dspy", marker = "extra == 'dspy'", specifier = ">=2.6.22,<4.0" },
+    { name = "dspy", marker = "extra == 'dspy'", specifier = ">=3.5.1,<4.0" },
     { name = "openinference-instrumentation", specifier = ">=0.1.40,<1.0" },
     { name = "openinference-instrumentation-agent-framework", marker = "extra == 'agent-framework'", specifier = ">=0.1.0,<1.0" },
     { name = "openinference-instrumentation-agno", specifier = ">=0.1.29,<1.0" },
