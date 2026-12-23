@@ -35,6 +35,7 @@ def test_integration_enum_values():
     assert Integration.DSPY == "dspy"
     assert Integration.PYDANTIC_AI == "pydantic_ai"
     assert Integration.BEDROCK == "bedrock"
+    assert Integration.OLLAMA == "ollama"
 
 
 def test_integration_exported_from_traceroot():
@@ -822,3 +823,50 @@ def test_agent_framework_idempotent(mock_installed):
 
     assert provider.add_span_processor.call_count == 1
     assert mock_enable.call_count == 1
+
+
+# =============================================================================
+# Ollama integration
+# =============================================================================
+
+
+def test_ollama_integration_enum_value():
+    assert Integration.OLLAMA == "ollama"
+
+
+@patch("traceroot.instrumentation.registry._is_package_installed")
+def test_ollama_integration_uses_ollama_instrumentor(mock_installed):
+    mock_installed.return_value = True
+    mock_instrumentor = MagicMock()
+    mock_cls = MagicMock(return_value=mock_instrumentor)
+    mock_module = MagicMock()
+    mock_module.OllamaInstrumentor = mock_cls
+
+    provider = TracerProvider()
+
+    with patch("importlib.import_module", return_value=mock_module):
+        result = initialize_integrations(
+            tracer_provider=provider,
+            integrations=[Integration.OLLAMA],
+        )
+
+    assert result == [Integration.OLLAMA]
+    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+
+
+@patch("traceroot.instrumentation.registry._is_package_installed")
+def test_ollama_missing_warns_and_skips(mock_installed, caplog):
+    import logging
+
+    mock_installed.return_value = False
+
+    provider = TracerProvider()
+    with caplog.at_level(logging.WARNING, logger="traceroot.instrumentation.registry"):
+        result = initialize_integrations(
+            tracer_provider=provider,
+            integrations=[Integration.OLLAMA],
+        )
+
+    assert result == []
+    assert "skipping" in caplog.text
+    assert "ollama" in caplog.text
