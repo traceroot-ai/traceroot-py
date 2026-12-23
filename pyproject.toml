@@ -55,6 +55,12 @@ agent-framework = [
     "openinference-instrumentation-agent-framework>=0.1.0,<1.0",
     "agent-framework-core>=1.0.0,<2.0",
 ]
+# Strands Agents. Kept optional for the same opentelemetry>=1.39 requirement. Before 1.58,
+# Strands leaves Claude's cached tokens out of the input count.
+strands = [
+    "openinference-instrumentation-strands-agents>=0.1.27,<1.0",
+    "strands-agents>=1.58.0,<2.0",
+]
 
 [dependency-groups]
 dev = [
@@ -70,6 +76,9 @@ dev = [
     # ChatAnthropic and LangGraph for tests/test_langchain_anthropic_usage.py.
     "langchain-anthropic>=1.0",
     "langgraph>=1.0",
+    # Real agents on Claude and Gemini models for tests/test_strands.py.
+    "openinference-instrumentation-strands-agents>=0.1.27",
+    "strands-agents[anthropic,gemini]>=1.58.0",
 ]
 
 [project.urls]

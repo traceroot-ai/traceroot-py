@@ -36,6 +36,7 @@ class Integration(StrEnum):
     PYDANTIC_AI = "pydantic_ai"
     BEDROCK = "bedrock"
     AGENT_FRAMEWORK = "agent_framework"
+    STRANDS = "strands"
 
 
 @dataclass
@@ -149,6 +150,11 @@ _BUILTIN_REGISTRY: dict[Integration, InstrumentorEntry] = {
         package="agent-framework-core",
         module_path="traceroot.instrumentation._instrumentors",
         class_name="AgentFrameworkInstrumentor",
+    ),
+    Integration.STRANDS: InstrumentorEntry(
+        package="strands-agents",
+        module_path="traceroot.instrumentation.strands",
+        class_name="StrandsInstrumentor",
     ),
 }
 
