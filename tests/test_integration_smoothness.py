@@ -231,6 +231,25 @@ def test_sync_generator_span_closes_after_iteration(spans):
     assert "b" in output
 
 
+def test_sync_generator_return_value_reaches_the_caller(spans):
+    """`result = yield from f()` must get f's return value, as it does without @observe."""
+
+    @observe(name="sub-agent")
+    def sub_agent():
+        yield "thinking"
+        return "final answer"
+
+    def caller():
+        result = yield from sub_agent()
+        yield result
+
+    assert list(caller()) == ["thinking", "final answer"]
+
+    # The recorded output is still the yielded items only.
+    span = spans.get_finished_spans()[0]
+    assert span.attributes[SpanAttributes.SPAN_OUTPUT] == ("thinking",)
+
+
 @pytest.mark.asyncio
 async def test_async_generator_span_closes_after_iteration(spans):
     """Span on an async generator must stay open until the generator is exhausted."""

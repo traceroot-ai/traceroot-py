@@ -171,7 +171,7 @@ def observe(
                 )
                 _set_source_context(span)
                 gen = func(*args, **kwargs)
-                yield from _wrap_sync_generator(gen, span, capture_output)
+                return (yield from _wrap_sync_generator(gen, span, capture_output))
 
             return sync_gen_wrapper  # type: ignore[return-value]
 
@@ -252,11 +252,18 @@ def _wrap_sync_generator(
     """Yield items from a sync generator, keeping the span open until exhausted."""
     collected: list[Any] = []
     try:
-        for item in gen:
+        while True:
+            try:
+                item = next(gen)
+            except StopIteration as stop:
+                # A for loop would discard the generator's return value.
+                result = stop.value
+                break
             collected.append(item)
             yield item
         if capture_output and collected:
             _set_output(span, collected)
+        return result
     except GeneratorExit:
         raise
     except Exception as e:
