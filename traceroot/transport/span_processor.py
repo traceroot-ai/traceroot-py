@@ -13,8 +13,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
-from openinference.instrumentation import suppress_tracing
+from openinference.instrumentation import get_attributes_from_context, suppress_tracing
 from opentelemetry import trace as otel_trace
+from opentelemetry.context import Context
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
     Compression,
     OTLPSpanExporter,
@@ -165,18 +166,71 @@ def mark_local_eval_run():
     return suppress_tracing()
 
 
-# Anthropic's SDK (>=1.14.0) starts a span of its own for each API call, on the global tracer
-# provider. An integration above the client (e.g. LangChain's ChatAnthropic) records the same call,
-# and traceroot would price both. Nothing in either span links them, and equal token counts do not
-# prove they are one call, so the integration says so while the call runs, with mark_recorded_by.
+# A model client's own spans: Anthropic's SDK (>=1.14.0) starts one for each API call, on the global
+# tracer provider, and so do the OPENAI and GROQ integrations. An integration above the client (e.g.
+# LangChain's ChatAnthropic, ChatOpenAI or ChatGroq) records the same call, and traceroot would price
+# both. Nothing in either span links them, and equal token counts do not prove they are one call, so
+# the integration says so while the call runs, with mark_recorded_by.
 # Platform clients add a suffix to the scope, e.g. "com.anthropic.sdk.python.bedrock".
 _ANTHROPIC_SCOPE = "com.anthropic.sdk.python"
+_OPENAI_SCOPE = "openinference.instrumentation.openai"
+_CLIENT_SCOPES = frozenset((_OPENAI_SCOPE, "openinference.instrumentation.groq"))
+# Frameworks whose model call span is current while the model runs, so the client span of the same
+# call starts as its direct child, and only it does: tools run outside it. Each entry says how to
+# tell that span from the framework's other spans when the client span starts.
+#
+# The OpenAI Agents SDK (generation and response spans) and Agno (OpenAIChat.invoke and the other
+# model classes) mark their LLM spans before the call.
+#
+# Pydantic AI's own span is converted to an OpenInference LLM span only when it ends. It opens with
+# gen_ai.operation.name "chat" before the request hooks run, and gets gen_ai.request.model only once
+# they are done, just before the request: a client call made by a hook is the hook's own.
+#
+# LlamaIndex sets the span kind when the span ends too. Its spans are named "<class>.<method>". Only
+# its OpenAI classes are matched: they always report the response's usage, while a custom LLM that
+# calls the client itself may not, and its client span is then the only record of the tokens.
+# openinference-instrumentation-llama-index makes its spans current from 4.7.0 (the floor).
+_LLAMA_INDEX_MODEL_METHODS = frozenset(
+    f"{prefix}{method}"
+    for prefix in ("", "a", "stream_", "astream_")
+    for method in ("chat", "complete")
+)
+_LLAMA_INDEX_OPENAI_CLASSES = frozenset(("OpenAI", "AzureOpenAI", "OpenAILike"))
+_PYDANTIC_AI_SCOPE = "pydantic-ai"
+_TRACE_CONTEXT_KEYS = {
+    "user.id": SpanAttributes.TRACE_USER_ID,
+    "session.id": SpanAttributes.TRACE_SESSION_ID,
+}
+
+
+def _is_llm_kind(parent: Any) -> bool:
+    return (getattr(parent, "attributes", None) or {}).get("openinference.span.kind") == "LLM"
+
+
+def _is_pydantic_ai_chat(parent: Any) -> bool:
+    attributes = getattr(parent, "attributes", None) or {}
+    return (
+        attributes.get("gen_ai.operation.name") == "chat" and "gen_ai.request.model" in attributes
+    )
+
+
+def _is_llama_index_model_method(parent: Any) -> bool:
+    cls, _, method = getattr(parent, "name", "").rpartition(".")
+    return cls in _LLAMA_INDEX_OPENAI_CLASSES and method in _LLAMA_INDEX_MODEL_METHODS
+
+
+_FRAMEWORK_MODEL_CALL: dict[str, Callable[[Any], bool]] = {
+    "openinference.instrumentation.openai_agents": _is_llm_kind,
+    "openinference.instrumentation.agno": _is_llm_kind,
+    _PYDANTIC_AI_SCOPE: _is_pydantic_ai_chat,
+    "openinference.instrumentation.llama_index": _is_llama_index_model_method,
+}
 _recording_span: ContextVar[Span | None] = ContextVar("traceroot_recording_span", default=None)
 
 
 @contextmanager
 def mark_recorded_by(span: Span | None) -> Iterator[None]:
-    """Keep Anthropic's native spans started in the block out of traceroot's export.
+    """Keep model client spans started in the block out of traceroot's export.
 
     ``span`` records the call.
 
@@ -191,15 +245,34 @@ def mark_recorded_by(span: Span | None) -> Iterator[None]:
         _recording_span.reset(token)
 
 
-def _is_duplicate_native_span(span: ReadableSpan) -> bool:
+def _is_duplicate_native_span(span: ReadableSpan, parent_context: Context | None = None) -> bool:
+    # A non-recording span has no scope.
+    scope = getattr(span, "instrumentation_scope", None)
+    if scope is None:
+        return False
+    if scope.name == _OPENAI_SCOPE and _is_in_framework_model_call(span, parent_context):
+        return True
     recording = _recording_span.get()
     # A call whose integration span is not recorded keeps its native span: it is the only record.
     if recording is None or not recording.is_recording():
         return False
-    scope = span.instrumentation_scope
-    return scope is not None and (
-        scope.name == _ANTHROPIC_SCOPE or scope.name.startswith(f"{_ANTHROPIC_SCOPE}.")
+    return (
+        scope.name in _CLIENT_SCOPES
+        or scope.name == _ANTHROPIC_SCOPE
+        or scope.name.startswith(f"{_ANTHROPIC_SCOPE}.")
     )
+
+
+def _is_in_framework_model_call(span: ReadableSpan, parent_context: Context | None) -> bool:
+    parent = otel_trace.get_current_span(parent_context)
+    parent_scope = getattr(parent, "instrumentation_scope", None)
+    is_model_call = _FRAMEWORK_MODEL_CALL.get(parent_scope.name) if parent_scope else None
+    if is_model_call is None:
+        return False
+    # A recorded parent only: an unrecorded one leaves the client span as the only record.
+    if not parent.is_recording() or span.parent is None:
+        return False
+    return parent.get_span_context().span_id == span.parent.span_id and is_model_call(parent)
 
 
 class LocalEvalSampler(Sampler):
@@ -348,13 +421,21 @@ class TracerootSpanProcessor(BatchSpanProcessor):
     def on_start(self, span, parent_context=None):
         if self._shut_down:
             return
-        if not is_instrumentation_enabled() or _is_duplicate_native_span(span):
+        if not is_instrumentation_enabled() or _is_duplicate_native_span(span, parent_context):
             with self._paths_lock:
                 self._local_eval_span_ids[span.context.span_id] = None
             return
         if span.is_recording():
             span.set_attribute("traceroot.sdk.name", SDK_NAME)
             span.set_attribute("traceroot.sdk.version", SDK_VERSION)
+            scope = getattr(span, "instrumentation_scope", None)
+            if scope is not None and scope.name == _PYDANTIC_AI_SCOPE:
+                # Pydantic AI's own spans do not read using_attributes. A model call's client span,
+                # which does, is left out of the export, so its user and session go here instead,
+                # under traceroot's keys: OpenInference's converter overwrites session.id on these
+                # spans with Pydantic AI's conversation id when they end.
+                for key, value in get_attributes_from_context():
+                    span.set_attribute(_TRACE_CONTEXT_KEYS.get(key, key), value)
             if self._git_repo:
                 span.set_attribute("traceroot.git.repo", self._git_repo)
             if self._git_ref:
