@@ -40,7 +40,7 @@ dependencies = [
     "openinference-instrumentation-google-genai>=1.1.1,<2.0",
     "openinference-instrumentation-openai-agents>=2.5.0,<3.0",
     "openinference-instrumentation-claude-agent-sdk>=0.1.0,<2.0",
-    "openinference-instrumentation-llama-index>=4.0.0,<5.0",
+    "openinference-instrumentation-llama-index>=4.7.0,<5.0",
     "openinference-instrumentation-autogen>=0.1.10,<1.0",
     "openinference-instrumentation-google-adk>=0.1.28,<1.0",
     "openinference-instrumentation-pydantic-ai>=0.1.15,<1.0",
@@ -67,9 +67,24 @@ dev = [
     "anthropic>=1.14.0,<3.0",
     # ADK 2.x Workflow runtime for tests/test_google_adk.py.
     "google-adk>=2.0",
+    # ADK's LiteLlm model for tests/test_google_adk_usage.py (ADK's own extra asks for >=1.84).
+    "litellm>=1.84",
     # ChatAnthropic and LangGraph for tests/test_langchain_anthropic_usage.py.
     "langchain-anthropic>=1.0",
     "langgraph>=1.0",
+    # ChatOpenAI, ChatGroq and the OpenAI Agents SDK for tests/test_nested_llm_usage.py.
+    "langchain-openai>=1.0",
+    "langchain-groq>=1.0",
+    # ChatGoogleGenerativeAI on the google-genai SDK (4.0 and later) for tests/test_nested_llm_usage.py.
+    "langchain-google-genai>=4.0",
+    # ChatBedrockConverse and ChatBedrock for tests/test_nested_llm_usage.py.
+    "langchain-aws>=1.0",
+    "openai-agents>=0.20.0",
+    # Agno, Pydantic AI and LlamaIndex's OpenAI model for tests/test_nested_llm_usage.py; Pydantic AI's
+    # Anthropic and Google models for tests/test_framework_client_usage.py.
+    "agno>=2.5.0",
+    "pydantic-ai-slim[openai,anthropic,google]>=1.0",
+    "llama-index-llms-openai>=0.5",
 ]
 
 [project.urls]
