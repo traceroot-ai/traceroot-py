@@ -45,6 +45,7 @@ dependencies = [
     "openinference-instrumentation-google-adk>=0.1.28,<1.0",
     "openinference-instrumentation-pydantic-ai>=0.1.15,<1.0",
     "openinference-instrumentation-bedrock>=0.1.41,<1.0",
+    "openinference-instrumentation-mcp>=2.1.0,<3.0",
 ]
 
 [project.optional-dependencies]
@@ -70,6 +71,8 @@ dev = [
     # ChatAnthropic and LangGraph for tests/test_langchain_anthropic_usage.py.
     "langchain-anthropic>=1.0",
     "langgraph>=1.0",
+    # MCP 2.x client and in-process server for tests/test_mcp.py.
+    "mcp>=2.0",
 ]
 
 [project.urls]

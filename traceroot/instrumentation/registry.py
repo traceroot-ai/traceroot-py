@@ -36,6 +36,7 @@ class Integration(StrEnum):
     PYDANTIC_AI = "pydantic_ai"
     BEDROCK = "bedrock"
     AGENT_FRAMEWORK = "agent_framework"
+    MCP = "mcp"
 
 
 @dataclass
@@ -150,6 +151,11 @@ _BUILTIN_REGISTRY: dict[Integration, InstrumentorEntry] = {
         module_path="traceroot.instrumentation._instrumentors",
         class_name="AgentFrameworkInstrumentor",
     ),
+    Integration.MCP: InstrumentorEntry(
+        package="mcp",
+        module_path="traceroot.instrumentation.mcp",
+        class_name="MCPInstrumentor",
+    ),
 }
 
 
@@ -177,7 +183,10 @@ def initialize_integrations(
     """
     instrumented: list[Integration] = []
 
-    for instrument in integrations:
+    # MCP goes first: on mcp 1.x its trace context propagation hooks transports at import time,
+    # and another integration's instrumentor may import mcp (claude-agent-sdk's does).
+    ordered = sorted(integrations, key=lambda i: i is not Integration.MCP)
+    for instrument in ordered:
         entry = _BUILTIN_REGISTRY[instrument]
 
         if not any(_is_package_installed(p) for p in entry.all_packages):
