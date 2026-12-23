@@ -70,6 +70,10 @@ dev = [
     # ChatAnthropic and LangGraph for tests/test_langchain_anthropic_usage.py.
     "langchain-anthropic>=1.0",
     "langgraph>=1.0",
+    # ChatOpenAI, ChatGroq and the OpenAI Agents SDK for tests/test_nested_llm_usage.py.
+    "langchain-openai>=1.0",
+    "langchain-groq>=1.0",
+    "openai-agents>=0.20.0",
 ]
 
 [project.urls]
