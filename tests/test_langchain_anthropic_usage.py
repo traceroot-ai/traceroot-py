@@ -21,6 +21,7 @@ pytestmark = pytest.mark.skipif(
 
 LANGCHAIN_SCOPE = "openinference.instrumentation.langchain"
 NATIVE_SCOPE = "com.anthropic.sdk.python"
+OI_ANTHROPIC_SCOPE = "openinference.instrumentation.anthropic"
 INPUT_TOKENS = 598
 OUTPUT_TOKENS = 53
 
@@ -77,6 +78,24 @@ def test_stream_without_usage_keeps_the_native_span(scenario):
     assert data["usage_scopes"] == [NATIVE_SCOPE]
     assert data["input_tokens"] == INPUT_TOKENS
     assert data["output_tokens"] == OUTPUT_TOKENS
+
+
+@pytest.mark.parametrize("scenario", ["invoke_with_anthropic", "stream_with_anthropic"])
+def test_one_usage_per_call_with_the_anthropic_integration(scenario):
+    # With Integration.ANTHROPIC the client span is OpenInference's, not the SDK's own.
+    data = run_scenario(scenario)
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [LANGCHAIN_SCOPE]
+    assert data["input_tokens"] == INPUT_TOKENS
+    assert data["output_tokens"] == OUTPUT_TOKENS
+    assert data["client_spans"] == 0
+
+
+def test_stream_without_usage_keeps_the_anthropic_integration_span():
+    # The LangChain span has no token counts then, so the client span is not left out.
+    data = run_scenario("stream_without_usage_with_anthropic")
+    assert data["requests"] == 1
+    assert data["client_spans"] == 1
 
 
 def test_failure_to_wrap_chat_anthropic_does_not_break_the_import(caplog):
@@ -247,6 +266,7 @@ def summarize(offline, exporter, **extra):
             tokens(s, "llm.token_count.completion", "gen_ai.usage.output_tokens") for s in usage
         ),
         "native_spans": sum(s.instrumentation_scope.name.startswith(NATIVE_SCOPE) for s in spans),
+        "client_spans": sum(s.instrumentation_scope.name == OI_ANTHROPIC_SCOPE for s in spans),
         "content_spans": sum(
             "input.value" in s.attributes and "output.value" in s.attributes for s in usage
         ),
@@ -339,7 +359,8 @@ def run_mock(scenario):
             host_url="http://offline.invalid",
             git_repo="offline/mock",
             git_ref="offline",
-            integrations=[traceroot.Integration.LANGCHAIN],
+            integrations=[traceroot.Integration.LANGCHAIN]
+            + ([traceroot.Integration.ANTHROPIC] if scenario.endswith("_with_anthropic") else []),
         )
         if scenario == "langchain_not_recording":
             from openinference.instrumentation.langchain import LangChainInstrumentor
@@ -361,7 +382,11 @@ def run_mock(scenario):
                 early_chat.invoke("hi")
             elif scenario == "langgraph":
                 run_langgraph(offline)
-            elif scenario == "stream_without_usage":
+            elif scenario == "invoke_with_anthropic":
+                offline.chat().invoke("hi")
+            elif scenario == "stream_with_anthropic":
+                list(offline.chat().stream("hi"))
+            elif scenario in ("stream_without_usage", "stream_without_usage_with_anthropic"):
                 list(offline.chat(stream_usage=False).stream("hi"))
             elif scenario == "astream_without_usage":
                 chat = offline.chat(stream_usage=False)
