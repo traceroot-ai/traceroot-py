@@ -70,6 +70,8 @@ dev = [
     # ChatAnthropic and LangGraph for tests/test_langchain_anthropic_usage.py.
     "langchain-anthropic>=1.0",
     "langgraph>=1.0",
+    # Mistral client for tests/test_mistral_usage.py.
+    "mistralai>=2.0",
 ]
 
 [project.urls]
