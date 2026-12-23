@@ -129,3 +129,21 @@ def test_client_treats_empty_git_env_as_unset(monkeypatch, caplog):
         c = client_mod.TracerootClient(api_key="test", git_repo=None, git_ref=None)
     assert c.git_repo is None and c.git_ref is None
     assert any("git context incomplete" in r.message for r in caplog.records)
+
+
+def test_files_url_with_trailing_slash(tmp_path):
+    _write(
+        tmp_path / ".git" / "config",
+        '[remote "origin"]\n\turl = https://github.com/acme/web.git/\n',
+    )
+    r = git_context_from_files(str(tmp_path))
+    assert r["git_repo"] == "acme/web"
+
+
+def test_files_https_url_with_username(tmp_path):
+    _write(
+        tmp_path / ".git" / "config",
+        '[remote "origin"]\n\turl = https://user@github.com/acme/web.git\n',
+    )
+    r = git_context_from_files(str(tmp_path))
+    assert r["git_repo"] == "acme/web"
