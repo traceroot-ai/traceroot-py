@@ -40,7 +40,7 @@ dependencies = [
     "openinference-instrumentation-google-genai>=1.1.1,<2.0",
     "openinference-instrumentation-openai-agents>=2.5.0,<3.0",
     "openinference-instrumentation-claude-agent-sdk>=0.1.0,<2.0",
-    "openinference-instrumentation-llama-index>=4.0.0,<5.0",
+    "openinference-instrumentation-llama-index>=4.7.0,<5.0",
     "openinference-instrumentation-autogen>=0.1.10,<1.0",
     "openinference-instrumentation-google-adk>=0.1.28,<1.0",
     "openinference-instrumentation-pydantic-ai>=0.1.15,<1.0",
@@ -70,6 +70,14 @@ dev = [
     # ChatAnthropic and LangGraph for tests/test_langchain_anthropic_usage.py.
     "langchain-anthropic>=1.0",
     "langgraph>=1.0",
+    # ChatOpenAI, ChatGroq and the OpenAI Agents SDK for tests/test_nested_llm_usage.py.
+    "langchain-openai>=1.0",
+    "langchain-groq>=1.0",
+    "openai-agents>=0.20.0",
+    # Agno, Pydantic AI and LlamaIndex's OpenAI model for tests/test_nested_llm_usage.py.
+    "agno>=2.5.0",
+    "pydantic-ai-slim[openai]>=1.0",
+    "llama-index-llms-openai>=0.5",
 ]
 
 [project.urls]
