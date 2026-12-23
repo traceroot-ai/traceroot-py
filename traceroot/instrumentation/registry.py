@@ -118,7 +118,7 @@ _BUILTIN_REGISTRY: dict[Integration, InstrumentorEntry] = {
     ),
     Integration.DSPY: InstrumentorEntry(
         package="dspy",
-        module_path="openinference.instrumentation.dspy",
+        module_path="traceroot.instrumentation._instrumentors",
         class_name="DSPyInstrumentor",
         # DSPy publishes the same release under both names (`dspy-ai` is the legacy
         # distribution), so accept either.
