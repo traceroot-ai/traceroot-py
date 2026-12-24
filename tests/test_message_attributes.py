@@ -3,9 +3,12 @@
 OTel's default of 128 attributes per span is what makes this matter, so nothing here raises it.
 """
 
+import logging
+
 import httpx
 import pytest
 from openai import OpenAI
+from openinference.instrumentation.langchain import LangChainInstrumentor
 from openinference.instrumentation.openai import OpenAIInstrumentor
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -119,6 +122,25 @@ def test_explicit_openinference_setting_wins(provider, exporter, monkeypatch, en
 
     (span,) = exporter.get_finished_spans()
     assert _message_keys(span.attributes) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "shared", "notices"),
+    [(None, False, 1), ("false", False, 0), (None, True, 0)],
+    ids=["hidden", "user-keeps-them", "host-provider"],
+)
+def test_logs_once_how_to_keep_messages(provider, monkeypatch, caplog, value, shared, notices):
+    if value:
+        monkeypatch.setenv("OPENINFERENCE_HIDE_INPUT_MESSAGES", value)
+        monkeypatch.setenv("OPENINFERENCE_HIDE_OUTPUT_MESSAGES", value)
+    with caplog.at_level(logging.INFO, logger="traceroot.instrumentation.registry"):
+        initialize_integrations(
+            provider, [Integration.OPENAI, Integration.LANGCHAIN], shared_provider=shared
+        )
+    OpenAIInstrumentor().uninstrument()
+    LangChainInstrumentor().uninstrument()
+
+    assert caplog.text.count("OPENINFERENCE_HIDE_INPUT_MESSAGES=false") == notices
 
 
 def test_shared_provider_keeps_messages_for_the_hosts_exporter(provider, exporter, monkeypatch):

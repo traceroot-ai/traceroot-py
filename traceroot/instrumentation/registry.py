@@ -206,6 +206,7 @@ def initialize_integrations(
         List of Integration values that were successfully instrumented.
     """
     instrumented: list[Integration] = []
+    messages_hidden = False
 
     for instrument in integrations:
         entry = _BUILTIN_REGISTRY[instrument]
@@ -243,14 +244,21 @@ def initialize_integrations(
             instrumentor_cls = getattr(module, entry.class_name)
             instrumentor = instrumentor_cls()
             if entry.hide_messages and not shared_provider:
-                instrumentor.instrument(
-                    tracer_provider=tracer_provider, config=_hide_messages_config()
-                )
+                config = _hide_messages_config()
+                instrumentor.instrument(tracer_provider=tracer_provider, config=config)
+                messages_hidden |= bool(config.hide_input_messages or config.hide_output_messages)
             else:
                 instrumentor.instrument(tracer_provider=tracer_provider)
             logger.info("Instrumented %s via %s", instrument.value, entry.module_path)
             instrumented.append(instrument)
         except Exception:
             logger.warning("Failed to instrument %s", instrument.value, exc_info=True)
+
+    if messages_hidden:
+        logger.info(
+            "traceroot: LLM spans leave out llm.input_messages.* and llm.output_messages.*, which "
+            "input.value and output.value already cover. If another exporter needs them, set "
+            "OPENINFERENCE_HIDE_INPUT_MESSAGES=false and OPENINFERENCE_HIDE_OUTPUT_MESSAGES=false."
+        )
 
     return instrumented
