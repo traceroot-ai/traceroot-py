@@ -132,10 +132,12 @@ def _openai_usage(usage: Any) -> dict[str, int] | None:
         return None
     prompt = _as_int(getattr(usage, "prompt_tokens", None))
     completion = _as_int(getattr(usage, "completion_tokens", None))
+    details = getattr(usage, "prompt_tokens_details", None)
     counts = {
         "prompt": prompt,
         "completion": completion,
         "total": _as_int(getattr(usage, "total_tokens", None)) or prompt + completion,
+        "cache_read": _as_int(getattr(details, "cached_tokens", None)),
     }
     return {k: v for k, v in counts.items() if v > 0} or None
 

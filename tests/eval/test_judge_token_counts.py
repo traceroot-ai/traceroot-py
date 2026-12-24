@@ -113,6 +113,25 @@ class TestOpenAIUsage:
         assert text == "0.8"
         assert usage == {"prompt": 120, "completion": 7, "total": 127}
 
+    def test_cached_prompt_tokens_are_surfaced(self, monkeypatch):
+        # OpenAI's prompt_tokens already includes the cached ones, so prompt stays as reported.
+        _install_openai(
+            monkeypatch,
+            types.SimpleNamespace(
+                choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="0.8"))],
+                usage=_Usage(
+                    prompt_tokens=3006,
+                    completion_tokens=7,
+                    total_tokens=3013,
+                    prompt_tokens_details=types.SimpleNamespace(cached_tokens=2920),
+                ),
+            ),
+        )
+
+        _, usage = judge_mod._default_complete("gpt-5", MESSAGES)
+
+        assert usage == {"prompt": 3006, "completion": 7, "total": 3013, "cache_read": 2920}
+
     def test_missing_total_is_derived(self, monkeypatch):
         _install_openai(
             monkeypatch,
