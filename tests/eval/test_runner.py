@@ -620,7 +620,10 @@ class TestAFinishedRunWhoseCloseFails:
         assert fatal["kind"] == "harness_error"
         assert fatal["message"] == _CLOSE_FAILED
         assert fatal["local_run_id"] == run_doc["local_run_id"]
-        assert "EvalCompletionError" in fatal["traceback"]
+        # The traceback is that failure's own: it ends with it, and shows no other.
+        lines = fatal["traceback"].rstrip().splitlines()
+        assert lines[-1] == f"traceroot.eval.transport.{_CLOSE_FAILED}"
+        assert lines.count("Traceback (most recent call last):") == 1
 
     def test_without_artifacts_the_run_is_still_reported_then_named(self, tmp_path, monkeypatch):
         # no_artifact writes no files, as for any run: the run is reported all the same, and the
@@ -651,12 +654,9 @@ class TestAFinishedRunWhoseCloseFails:
         # the run was left unfinished on TraceRoot.
         blocker = tmp_path / "not-a-directory"
         blocker.write_text("")
+        options = {"reporting": True, "out_dir": str(blocker / "runs")}
         code, events, _ = _run_close_eval(
-            tmp_path,
-            monkeypatch,
-            "failing",
-            fail=True,
-            options={"reporting": True, "out_dir": str(blocker / "runs")},
+            tmp_path, monkeypatch, "failing", fail=True, options=options
         )
         assert code == 0
         types = [e["type"] for e in events]
@@ -677,6 +677,39 @@ class TestAFinishedRunWhoseCloseFails:
         assert lines[-1].startswith(("NotADirectoryError:", "FileExistsError:"))
         assert "The above exception was the direct cause of the following exception:" in lines
         assert any(line.endswith(_CLOSE_FAILED) for line in lines)
+
+        # A run TraceRoot did close has only the write's failure to report.
+        _, events, _ = _run_close_eval(tmp_path, monkeypatch, "closed", fail=False, options=options)
+        assert events[-1]["type"] == "fatal"
+        assert events[-1]["message"] == write_failed
+
+    @pytest.mark.parametrize("chained", ["during handling", "direct cause"])
+    def test_what_led_to_the_write_failure_stays_in_the_traceback(
+        self, tmp_path, monkeypatch, chained
+    ):
+        from traceroot.eval import runner
+
+        def refuse(path, text):
+            if chained == "direct cause":
+                raise OSError("the run file was not written") from OSError("the disk is full")
+            try:
+                raise OSError("the disk is full")
+            finally:
+                raise OSError("the run file was not written")
+
+        monkeypatch.setattr(runner, "_atomic_write", refuse)
+        _, events, _ = _run_close_eval(tmp_path, monkeypatch, "failing", fail=True)
+        fatal = events[-1]
+        assert fatal["message"].startswith("OSError: the run file was not written; the run also ")
+        # The close's failure, what went wrong first, then the failure reported.
+        lines = fatal["traceback"].rstrip().splitlines()
+        errors = [line for line in lines if line.startswith(("OSError: ", "traceroot."))]
+        assert errors == [
+            f"traceroot.eval.transport.{_CLOSE_FAILED}",
+            "OSError: the disk is full",
+            "OSError: the run file was not written",
+        ]
+        assert lines[-1] == errors[-1]
 
 
 def _run_capturing_result(tmp_path, monkeypatch, name, body):
