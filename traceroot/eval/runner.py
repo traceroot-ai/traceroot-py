@@ -758,7 +758,9 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
             "status": status,
             "created_at": created_at,
             "local_run_id": result.local_run_id,
-            # The TraceRoot run id when the run was uploaded; a run TraceRoot didn't close wasn't.
+            # Null when every case ran but closing the run on TraceRoot failed, which the `fatal`
+            # event then reports. A cancelled run keeps its id here even if its close failed too.
+            # The run's file keeps the id it registered under either way.
             "run_id": None if unfinalized is not None else result.run_id,
             "dataset": {
                 "dataset_id": result.dataset.dataset_id if result.dataset else None,
