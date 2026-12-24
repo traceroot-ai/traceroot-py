@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _STRANDS_SCOPE = "strands.telemetry.tracer"
+_OI_CACHE_READ = "llm.token_count.prompt_details.cache_read"
 _PROVIDER_SCOPES = (ANTHROPIC_SCOPE, "mistralai_sdk_tracer", "openinference.instrumentation")
 
 
@@ -97,6 +98,15 @@ def _recorded_tokens(stop_event: Any) -> int:
         return 0
 
 
+def _keep_cached_tokens(chat_span: Span, provider_span: ReadableSpan | None) -> None:
+    # Strands' Mistral model does not report them. A count from Strands itself replaces this one.
+    if provider_span is None or not chat_span.is_recording():
+        return
+    for key in ("gen_ai.usage.cache_read.input_tokens", _OI_CACHE_READ):
+        if cached := provider_span.attributes.get(key):
+            chat_span.set_attribute("gen_ai.usage.cache_read.input_tokens", cached)
+
+
 async def _hold_provider_spans(events: AsyncIterator[Any], chat_span: Span) -> AsyncIterator[Any]:
     held = HeldSpans()
     recorded_tokens = 0
@@ -118,7 +128,7 @@ async def _hold_provider_spans(events: AsyncIterator[Any], chat_span: Span) -> A
             chat_span.set_attributes(
                 {"gen_ai.usage.input_tokens": 0, "gen_ai.usage.output_tokens": 0}
             )
-        held.settle(recorded_tokens)
+        _keep_cached_tokens(chat_span, held.settle(recorded_tokens))
         await events.aclose()
 
 

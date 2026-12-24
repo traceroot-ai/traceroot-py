@@ -183,7 +183,7 @@ class HeldSpans:
         self._lock = threading.Lock()
         self._settled = False
         self._export_late = False
-        self._ended: list[tuple[int, Callable[[], None]]] = []
+        self._ended: list[tuple[ReadableSpan, Callable[[], None]]] = []
 
     def start(self) -> None:
         with self._lock:
@@ -198,28 +198,35 @@ class HeldSpans:
             return
         with self._lock:
             if not self._settled:
-                self._ended.append((_total_tokens(span), export))
+                self._ended.append((span, export))
                 return
         # A provider can end its span after the call is settled.
         if self._export_late:
             export()
 
-    def settle(self, recorded_tokens: int) -> None:
-        """Export the spans whose tokens are not in ``recorded_tokens``, the integration's total."""
+    def settle(self, recorded_tokens: int) -> ReadableSpan | None:
+        """Export the spans whose tokens are not in ``recorded_tokens``, the integration's total.
+
+        Returns the span of the call that the integration recorded, if it is known.
+        """
         with self._lock:
             if self._settled:
-                return
+                return None
             self._settled = True
             self._export_late = not recorded_tokens
             ended, self._ended = self._ended, []
-        totals = [total for total, _ in ended]
+        recorded = None
         if recorded_tokens:
-            if sum(totals) <= recorded_tokens or recorded_tokens not in totals:
-                return
+            totals = [_total_tokens(span) for span, _ in ended]
+            if recorded_tokens not in totals:
+                return None
+            recorded, _ = ended.pop(totals.index(recorded_tokens))
+            if sum(totals) <= recorded_tokens:
+                return recorded
             # A custom model made more calls than the one it reported.
-            del ended[totals.index(recorded_tokens)]
         for _, export in ended:
             export()
+        return recorded
 
 
 def _total_tokens(span: ReadableSpan) -> int:

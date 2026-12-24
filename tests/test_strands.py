@@ -170,6 +170,8 @@ def test_mistral_sdks_own_span_is_left_out():
     data = run_scenario("mistral_sdk_span")
     assert data["usage_scopes"] == [STRANDS_SCOPE]
     assert data["input_tokens"] == INPUT_TOKENS
+    # Strands' Mistral model does not report it.
+    assert data["cached_tokens"] == CACHED_TOKENS
 
 
 def test_chain_in_custom_model_is_kept():
@@ -299,6 +301,19 @@ def test_chat_span_is_zeroed_only_while_open_and_without_usage(total, ended, zer
     with patch.object(chat, "set_attributes", wraps=chat.set_attributes) as set_attributes:
         asyncio.run(stop_after_the_usage())
     assert set_attributes.called is zeroed
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["gen_ai.usage.cache_read.input_tokens", "llm.token_count.prompt_details.cache_read"],
+)
+def test_cached_tokens_only_the_provider_reports_are_kept(key):
+    from traceroot.instrumentation import strands
+
+    tracer = TracerProvider().get_tracer("test")
+    chat = tracer.start_span("chat")
+    strands._keep_cached_tokens(chat, tracer.start_span("provider", attributes={key: 60}))
+    assert chat.attributes["gen_ai.usage.cache_read.input_tokens"] == 60
 
 
 def test_usage_that_cannot_be_read_does_not_break_the_call():
@@ -525,6 +540,7 @@ async def _run(scenario):
         async def stream(self, *args, **kwargs):
             usage = {"gen_ai.usage.input_tokens": INPUT_TOKENS}
             usage["gen_ai.usage.output_tokens"] = OUTPUT_TOKENS
+            usage["gen_ai.usage.cache_read.input_tokens"] = CACHED_TOKENS
             trace.get_tracer("mistralai_sdk_tracer").start_span("chat m", attributes=usage).end()
             yield {"messageStart": {"role": "assistant"}}
             yield {"contentBlockDelta": {"delta": {"text": "offline mock"}}}
@@ -643,6 +659,9 @@ async def _run(scenario):
         "usage_scopes": [s.instrumentation_scope.name for s in used],
         "input_tokens": sum(tokens(s, "prompt", "input_tokens") for s in used),
         "output_tokens": sum(tokens(s, "completion", "output_tokens") or 0 for s in used),
+        "cached_tokens": sum(
+            s.attributes.get("llm.token_count.prompt_details.cache_read", 0) for s in used
+        ),
         "agent_io": agent_io,
         "names": [s.name for s in spans],
         "wrapped_again": wrapped_again,
