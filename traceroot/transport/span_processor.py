@@ -179,13 +179,18 @@ class HeldSpans:
     """Provider spans of one call, kept back until it is known which tokens the integration has."""
 
     def __init__(self) -> None:
-        self.started = False
+        self.started = 0
         self._lock = threading.Lock()
         self._settled = False
         self._export_late = False
         self._ended: list[tuple[int, Callable[[], None]]] = []
 
     def add(self, span: ReadableSpan, export: Callable[[], None]) -> None:
+        if span.attributes.get("openinference.span.kind", "LLM") != "LLM":
+            # Not a model call, e.g. a chain that a custom model runs.
+            self.started -= 1
+            export()
+            return
         with self._lock:
             if not self._settled:
                 self._ended.append((_total_tokens(span), export))
@@ -262,14 +267,15 @@ def _is_duplicate_native_span(span: ReadableSpan) -> bool:
 
 
 # By instrumentation scope, for libraries that emit spans of their own.
-_converters: dict[str, SpanProcessor] = {}
+_converters: dict[str, SpanProcessor | None] = {}
 
 
-def convert_spans(scope: str, converter: SpanProcessor) -> None:
+def convert_spans(scope: str, converter: SpanProcessor | None) -> None:
     """Run ``converter`` on ``scope``'s spans, in on_end on the copy that traceroot exports.
 
     The copy leaves other processors on the provider with the original span, and is converted before
-    ``redact`` sees it.
+    ``redact`` sees it. on_start gets the original, for what only the caller's context has, e.g.
+    ``using_attributes``. ``None`` stops the conversion.
     """
     _converters[scope] = converter
 
@@ -453,8 +459,8 @@ class TracerootSpanProcessor(BatchSpanProcessor):
                 self._local_eval_span_ids[span.context.span_id] = None
             return
         if held is not None:
-            held.started = True
             with self._paths_lock:
+                held.started += 1
                 self._held_by_span_id[span.context.span_id] = held
                 self._held.add(held)
         converter = _converter(span)
@@ -551,7 +557,7 @@ class TracerootSpanProcessor(BatchSpanProcessor):
             span_id_hex = format(span.context.span_id, "016x")
             self._ids_path_by_span_id.pop(span_id_hex, None)
             self._name_path_by_span_id.pop(span_id_hex, None)
-        held = self._held_by_span_id.pop(span.context.span_id, None)
+            held = self._held_by_span_id.pop(span.context.span_id, None)
         if held is not None:
             held.add(span, partial(self._export_span, span))
         else:

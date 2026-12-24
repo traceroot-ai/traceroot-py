@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 pytestmark = pytest.mark.skipif(
@@ -85,9 +85,28 @@ def test_stopped_stream_keeps_the_providers_span(scenario):
     data = run_scenario(scenario)
     assert len(data["usage_scopes"]) == 1
     assert STRANDS_SCOPE not in data["usage_scopes"]
-    # Not None, for which the backend estimates tokens. Before 1.71 the chat span may never end.
-    assert set(data["chat_input_tokens"]) <= {0}
+    # Not None, for which the backend estimates tokens.
+    assert data["chat_input_tokens"] == [0]
+    if scenario == "cancelled":  # Strands sets that 0 itself, so check the conversion too.
+        assert data["agent_io"][0] == "question"
     assert data["input_tokens"] == INPUT_TOKENS + CACHED_TOKENS
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("strands") is None
+    or importlib.util.find_spec("strands.middleware") is None,
+    reason="this Strands has no middleware",
+)
+def test_middleware_that_stops_at_the_last_event_keeps_the_providers_span():
+    data = run_scenario("stopped_by_middleware")
+    assert data["usage_scopes"] == [NATIVE_SCOPE]
+    assert data["chat_input_tokens"] == [0]
+
+
+def test_stopped_stream_without_a_provider_span_is_left_to_the_backend():
+    data = run_scenario("stopped_early_untraced_model")
+    assert data["usage_scopes"] == []
+    assert data["chat_input_tokens"] == [None]
 
 
 @pytest.mark.parametrize(
@@ -105,6 +124,19 @@ def test_the_applications_own_call_is_kept(scenario):
     data = run_scenario(scenario)
     assert data["usage_scopes"].count(NATIVE_SCOPE) == 1
     assert STRANDS_SCOPE in data["usage_scopes"]
+    # Every call in the mock has the same usage.
+    assert data["input_tokens"] == len(data["usage_scopes"]) * (INPUT_TOKENS + CACHED_TOKENS)
+
+
+def test_uninstrument_and_instrument_again():
+    data = run_scenario("uninstrumented")
+    assert sorted(data["usage_scopes"]) == [NATIVE_SCOPE, STRANDS_SCOPE]
+    assert data["agent_io"] == ["", ""]
+
+    data = run_scenario("instrumented_again")
+    assert data["usage_scopes"] == [STRANDS_SCOPE]
+    assert data["agent_io"] == ["question", "offline mock"]
+    assert data["wrapped_again"] is False
 
 
 def test_other_processors_get_strands_own_spans():
@@ -113,10 +145,41 @@ def test_other_processors_get_strands_own_spans():
     assert data["agent_io"] == ["question", "offline mock"]
 
 
-@pytest.mark.parametrize("scenario", ["model_only", "strands_call_without_agent"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "model_only",
+        "strands_call_without_agent",
+        "strands_call_in_app_chat_span",
+        "strands_call_in_cycle_span",
+    ],
+)
 def test_model_used_without_an_agent_keeps_the_native_span(scenario):
     data = run_scenario(scenario)
     assert data["usage_scopes"] == [NATIVE_SCOPE]
+    assert data["input_tokens"] == INPUT_TOKENS + CACHED_TOKENS
+
+
+def test_agent_that_is_not_sampled_still_runs():
+    data = run_scenario("not_sampled")
+    assert data["usage_scopes"] == []
+
+
+def test_chain_in_custom_model_is_kept():
+    data = run_scenario("chain_in_custom_model")
+    assert data["usage_scopes"] == [STRANDS_SCOPE]
+    assert "my_chain" in data["names"]
+
+
+def test_metadata_is_only_what_the_application_set():
+    data = run_scenario("agent")
+    assert data["metadata"] == [""]
+
+
+def test_using_trace_config_hides_the_inputs():
+    data = run_scenario("hidden_inputs")
+    assert "question" not in data["agent_io"][0]
+    assert data["agent_io"][1] == "offline mock"
 
 
 def test_using_attributes_reaches_every_strands_span():
@@ -145,6 +208,7 @@ def _held(*tokens):
         ([10, 20], 30, []),  # one stream made of two requests
         ([10, 20], 20, [10]),  # a custom model's own call
         ([10, 20], 25, []),  # cannot tell which
+        ([0, 20], 20, []),  # the client's own retry
         ([10, 20], 0, [10, 20]),  # stopped
     ],
 )
@@ -162,6 +226,14 @@ def test_held_span_that_ends_after_the_call(recorded_tokens, expected):
     assert exported == expected
 
 
+def test_held_spans_are_settled_once():
+    held, end, exported = _held()
+    held.settle(10)
+    held.settle(0)  # shutdown() after the call.
+    end(10)
+    assert exported == []
+
+
 def test_shutdown_during_a_call_exports_the_held_span(monkeypatch):
     from traceroot.transport import span_processor
 
@@ -174,10 +246,85 @@ def test_shutdown_during_a_call_exports_the_held_span(monkeypatch):
     with provider.get_tracer(STRANDS_SCOPE).start_as_current_span("chat") as chat:
         with span_processor.mark_recorded_by(chat, held=held):
             provider.get_tracer(NATIVE_SCOPE).start_span("messages.create").end()
+            provider.get_tracer("app").start_span("app").end()
+        provider.get_tracer(NATIVE_SCOPE).start_span("after the call").end()
         processor.force_flush()
-        assert exporter.get_finished_spans() == ()
+        names = [span.name for span in exporter.get_finished_spans()]
+        assert names == ["app", "after the call"]
         provider.shutdown()
-    assert [span.name for span in exporter.get_finished_spans()] == ["messages.create"]
+    assert exporter.get_finished_spans()[-1].name == "messages.create"
+
+
+@pytest.mark.parametrize(
+    "total, ended, zeroed", [(0, False, True), (3, False, False), (0, True, False)]
+)
+def test_chat_span_is_zeroed_only_while_open_and_without_usage(total, ended, zeroed):
+    from traceroot.instrumentation import strands
+    from traceroot.transport.span_processor import _recording
+
+    closed = []
+
+    async def stream():
+        try:
+            _recording.get()[2].started += 1  # The provider's span.
+            yield {
+                "stop": (
+                    "end_turn",
+                    {},
+                    {"totalTokens": total, "inputTokens": 0, "outputTokens": 0},
+                )
+            }
+            yield {}
+        finally:
+            closed.append(True)
+
+    async def stop_after_the_usage():
+        events = strands._hold_provider_spans(stream(), chat)
+        await anext(events)
+        await anext(events)
+        if ended:
+            chat.end()
+        await events.aclose()
+        # Closed with the wrapper, not once it is garbage collected.
+        assert closed == [True]
+
+    chat = TracerProvider().get_tracer(STRANDS_SCOPE).start_span("chat")
+    with patch.object(chat, "set_attributes", wraps=chat.set_attributes) as set_attributes:
+        asyncio.run(stop_after_the_usage())
+    assert set_attributes.called is zeroed
+
+
+def test_provider_that_runs_its_processors_in_threads_is_wrapped_once():
+    from opentelemetry.sdk.trace import ConcurrentMultiSpanProcessor
+
+    from traceroot.instrumentation import strands
+
+    multi = ConcurrentMultiSpanProcessor()
+    strands._keep_context(multi)
+    submit = multi._submit_and_await
+    strands._keep_context(multi)
+    assert multi._submit_and_await is submit
+    multi.shutdown()
+
+
+@pytest.mark.parametrize("total, expected", [(35, 30), (15, 10), (0, 10)])
+def test_cached_tokens_are_added_only_when_the_total_says_they_are_missing(total, expected):
+    from traceroot.instrumentation.strands import _StrandsProcessor
+
+    usage = {"input_tokens": 10, "output_tokens": 5, "cache_read.input_tokens": 20}
+    attributes = {f"gen_ai.usage.{key}": value for key, value in usage.items()}
+    attributes |= {"gen_ai.system": "strands-agents", "gen_ai.usage.total_tokens": total}
+    span = ReadableSpan("chat", attributes=attributes)
+    _StrandsProcessor().on_end(span)
+    assert span.attributes["llm.token_count.prompt"] == expected
+
+
+def test_gemini_request_scope_is_still_left_in_its_own_context():
+    from traceroot.instrumentation import strands
+
+    left = []
+    strands._leave_request_scope(lambda *args: left.append(args), None, (None, None, None), {})
+    assert left == [(None, None, None)]
 
 
 def test_failure_to_wrap_a_model_does_not_break_its_import(caplog):
@@ -241,6 +388,7 @@ async def _run(scenario):
     from opentelemetry.sdk.trace import ConcurrentMultiSpanProcessor, TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 
     import traceroot
 
@@ -259,6 +407,8 @@ async def _run(scenario):
     if scenario == "concurrent_processors":
         multi = ConcurrentMultiSpanProcessor(num_threads=4)
         trace.set_tracer_provider(TracerProvider(active_span_processor=multi))
+    if scenario == "not_sampled":
+        trace.set_tracer_provider(TracerProvider(sampler=ALWAYS_OFF))
 
     exporter = InMemorySpanExporter()
     with patch("traceroot.transport.span_processor.OTLPSpanExporter", return_value=exporter):
@@ -268,11 +418,33 @@ async def _run(scenario):
             redact=redact if scenario in ("redact", "concurrent_processors") else None,
         )
 
+    # Kept from the start: before 1.71, Strands may never end the span of a stopped stream.
+    chat_spans = []
+
+    class ChatSpans(SpanProcessor):
+        def on_start(self, span, parent_context=None):
+            if span.name == "chat":
+                chat_spans.append(span)
+
+    trace.get_tracer_provider().add_span_processor(ChatSpans())
+
     host_exporter = InMemorySpanExporter()
+    wrapped_again = None
+    if scenario in ("uninstrumented", "instrumented_again"):
+        from strands.event_loop import streaming
+
+        from traceroot.instrumentation.strands import StrandsInstrumentor
+
+        process_stream = streaming.process_stream
+        StrandsInstrumentor().uninstrument()
+        if scenario == "instrumented_again":
+            StrandsInstrumentor().instrument(tracer_provider=trace.get_tracer_provider())
+        wrapped_again = streaming.process_stream is not process_stream
     if scenario == "host_processor":
         trace.get_tracer_provider().add_span_processor(SimpleSpanProcessor(host_exporter))
 
     from anthropic import AsyncAnthropic
+    from openinference.instrumentation import using_trace_config
     from pydantic import BaseModel
     from strands import Agent, tool
     from strands.event_loop.streaming import stream_messages
@@ -309,8 +481,30 @@ async def _run(scenario):
             async for event in super().stream(*args, **kwargs):
                 yield event
 
+    def run_chain():
+        tracer = trace.get_tracer("openinference.instrumentation.langchain")
+        kind = {"openinference.span.kind": "CHAIN"}
+        tracer.start_span("my_chain", attributes=kind).end()
+
+    class ChainModel(AnthropicModel):
+        async def stream(self, *args, **kwargs):
+            run_chain()
+            async for event in super().stream(*args, **kwargs):
+                yield event
+
     if scenario == "raw_call_in_custom_model":
         model = CustomModel(client_args=client, model_id=MODEL, max_tokens=100)
+
+    class UntracedModel(AnthropicModel):
+        async def stream(self, *args, **kwargs):
+            run_chain()
+            yield {"messageStart": {"role": "assistant"}}
+            yield {"contentBlockDelta": {"delta": {"text": "offline mock"}}}
+
+    if scenario == "stopped_early_untraced_model":
+        model = UntracedModel(client_args=client, model_id=MODEL, max_tokens=100)
+    if scenario == "chain_in_custom_model":
+        model = ChainModel(client_args=client, model_id=MODEL, max_tokens=100)
 
     question = [{"role": "user", "content": [{"text": "question"}]}]
 
@@ -346,6 +540,12 @@ async def _run(scenario):
     elif scenario == "strands_call_without_agent":
         with trace.get_tracer("app").start_as_current_span("app"):
             await strands_call()
+    elif scenario == "strands_call_in_app_chat_span":
+        with trace.get_tracer("app").start_as_current_span("chat"):
+            await strands_call()
+    elif scenario == "strands_call_in_cycle_span":
+        with trace.get_tracer(STRANDS_SCOPE).start_as_current_span("execute_event_loop_cycle"):
+            await strands_call()
     else:
         agent = Agent(
             name="a",
@@ -353,10 +553,21 @@ async def _run(scenario):
             tools=[ask_claude] if scenario == "raw_call_in_tool" else [],
             callback_handler=None,
         )
+        if scenario == "stopped_by_middleware":
+            from strands.middleware import InvokeModelStage
+
+            async def stop_at_last_event(context, call_model):
+                async for event in call_model(context):
+                    yield event
+                    if "stop" in event:
+                        return
+
+            agent.add_middleware(InvokeModelStage, stop_at_last_event)
         attributes = {}
         if scenario in ("using_attributes", "concurrent_processors"):
             attributes = {"user_id": "user-1", "metadata": {"team": "x"}}
-        with traceroot.using_attributes(**attributes):
+        hidden = {"hide_inputs": True} if scenario == "hidden_inputs" else {}
+        with using_trace_config(**hidden), traceroot.using_attributes(**attributes):
             events = agent.stream_async("question")
             async for event in events:
                 if "data" not in event:
@@ -399,10 +610,10 @@ async def _run(scenario):
         "input_tokens": sum(tokens(s, "prompt", "input_tokens") for s in used),
         "output_tokens": sum(tokens(s, "completion", "output_tokens") or 0 for s in used),
         "agent_io": agent_io,
+        "names": [s.name for s in spans],
+        "wrapped_again": wrapped_again,
         "users": sorted({s.attributes.get("user.id", "") for s in spans}),
-        "chat_input_tokens": [
-            s.attributes.get("llm.token_count.prompt") for s in spans if s.name == "chat"
-        ],
+        "chat_input_tokens": [s.attributes.get("gen_ai.usage.input_tokens") for s in chat_spans],
         "host_events": sorted(
             {
                 e.name

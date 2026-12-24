@@ -62,9 +62,9 @@ class _StrandsProcessor(StrandsAgentsToOpenInferenceProcessor):
             span._attributes = {**attributes, "gen_ai.usage.total_tokens": total}
         metadata = attributes.get("metadata")
         super().on_end(span)
-        # OpenInference replaces it with the span's leftover attributes.
-        if metadata is not None:
-            span._attributes = {**span.attributes, "metadata": metadata}
+        # OpenInference replaces it with a copy of the span's leftover attributes.
+        converted = {k: v for k, v in span.attributes.items() if k != "metadata"}
+        span._attributes = converted if metadata is None else {**converted, "metadata": metadata}
 
 
 # The chat spans whose model call has begun. Each has one.
@@ -73,6 +73,8 @@ _started: WeakSet[Span] = WeakSet()
 
 def _process_stream(wrapped: Callable[..., Any], _instance: Any, args: Any, kwargs: Any) -> Any:
     events = wrapped(*args, **kwargs)
+    if not StrandsInstrumentor._instrumented:
+        return events
     span = trace.get_current_span()
     scope = getattr(span, "instrumentation_scope", None)
     if scope is None or scope.name != _STRANDS_SCOPE or span.name != "chat" or span in _started:
@@ -94,13 +96,14 @@ async def _hold_provider_spans(events: AsyncIterator[Any], chat_span: Span) -> A
                     event = await anext(events)
                 except StopAsyncIteration:
                     return
+            yield event
+            # Strands records the usage only if it is not stopped at this event.
             if "stop" in event:
                 usage = event["stop"][2]
                 # A custom model can leave the total out.
                 recorded_tokens = usage.get("totalTokens") or (
                     usage["inputTokens"] + usage["outputTokens"]
                 )
-            yield event
     finally:
         if held.started and not recorded_tokens and chat_span.is_recording():
             # Without a count, the backend would estimate one from the text.
@@ -133,6 +136,8 @@ def _wrap(module: str, name: str, wrapper: Callable[..., Any]) -> None:
 
 def _keep_context(multi: ConcurrentMultiSpanProcessor) -> None:
     """Run ``multi``'s processors in the caller's context, which its threads do not have."""
+    if "_submit_and_await" in vars(multi):  # Done by an earlier instrument().
+        return
     submit = multi._submit_and_await
 
     def submit_in_context(func: Callable[[SpanProcessor], Any], *args: Any, **kwargs: Any) -> None:
@@ -145,14 +150,18 @@ class StrandsInstrumentor:
     """Converts Strands' spans and wraps how it reads a model's reply, now or once imported."""
 
     _instrumented: bool = False
+    _hooked: bool = False
 
     def instrument(self, tracer_provider: TracerProvider | None = None, **_kwargs: object) -> None:
         if StrandsInstrumentor._instrumented:
             return
-        convert_spans(_STRANDS_SCOPE, _StrandsProcessor())
         multi = getattr(tracer_provider, "_active_span_processor", None)
         if isinstance(multi, ConcurrentMultiSpanProcessor):
             _keep_context(multi)
+        convert_spans(_STRANDS_SCOPE, _StrandsProcessor())
+        StrandsInstrumentor._instrumented = True
+        if StrandsInstrumentor._hooked:
+            return
         # The agent calls it from _model_proxy since Strands 1.66, and from streaming before.
         _wrap("strands.event_loop.streaming", "process_stream", _process_stream)
         _wrap("strands.models._model_proxy", "process_stream", _process_stream)
@@ -162,7 +171,8 @@ class StrandsInstrumentor:
             "CapturedRequestScope.__exit__",
             _leave_request_scope,
         )
-        StrandsInstrumentor._instrumented = True
+        StrandsInstrumentor._hooked = True
 
     def uninstrument(self, **_kwargs: object) -> None:
+        convert_spans(_STRANDS_SCOPE, None)
         StrandsInstrumentor._instrumented = False
