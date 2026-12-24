@@ -24,6 +24,7 @@ from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
+from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.sdk.trace import SpanProcessor
 
@@ -31,7 +32,10 @@ from traceroot.span_attributes import SpanAttributes
 from traceroot.transport.span_processor import allow_local_capture, is_duplicate_native_span
 
 # Attribute names, first valid one wins per field (never summed across conventions). They are the
-# ones TraceRoot reads, in its order.
+# ones TraceRoot reads, in its order, less the ``ai.usage.*`` names only the Vercel AI SDK (a
+# TypeScript library) writes. ``llm.token_count.total`` is read here only: TraceRoot stores input
+# plus output as a call's total. TraceRoot's ``cache_write_1h`` names aren't read, on purpose: they
+# split the price within cache writes and add no tokens.
 _INPUT_KEYS = (
     "llm.token_count.prompt",
     "gen_ai.usage.input_tokens",
@@ -57,6 +61,7 @@ _CACHE_READ_KEYS = (
 _CACHE_WRITE_KEYS = (
     "llm.token_count.prompt_details.cache_write",
     "llm.token_count.prompt_details.cache_creation",
+    "gen_ai.usage.cache_write.input_tokens",
     "gen_ai.usage.cache_creation.input_tokens",
     "gen_ai.usage.cache_creation_input_tokens",
     "gen_ai.usage.cache_write_input_tokens",
@@ -65,6 +70,7 @@ _CACHE_WRITE_KEYS = (
 )
 _REASONING_KEYS = (
     "llm.token_count.completion_details.reasoning",
+    "gen_ai.usage.reasoning.output_tokens",
     "gen_ai.usage.reasoning_tokens",
     "gen_ai.usage.output_details.reasoning_tokens",
     "gen_ai.usage.details.reasoning_tokens",
@@ -376,12 +382,17 @@ class CaseUsage:
 _SCOPE: contextvars.ContextVar[tuple[CaseUsage, str] | None] = contextvars.ContextVar(
     "traceroot_eval_usage_scope", default=None
 )
+# The same scope in the OpenTelemetry context, for a thread that carries over only that context
+# (OpenTelemetry's threading instrumentor, or a hand-written context.attach()).
+_SCOPE_KEY = otel_context.create_key("traceroot-eval-usage-scope")
 
 
 @contextlib.contextmanager
 def scope(case: CaseUsage | None, role: str) -> Iterator[None]:
     """Attribute the LLM spans started in this block (and in tasks or threads that copy its
-    context) to ``case`` under ``role`` ("task" or "scorer"). A no-op when ``case`` is None.
+    context) to ``case`` under ``role`` ("task" or "scorer"). A no-op when ``case`` is None. The
+    scope is in the OpenTelemetry context too, so a thread that carries over only that context, such
+    as one under OpenTelemetry's threading instrumentor, attributes its spans the same way.
 
     In a local run the block also lets instrumentation build spans again: the run suppresses
     tracing, so without this the integrations would never create the LLM spans counted here. The
@@ -391,6 +402,7 @@ def scope(case: CaseUsage | None, role: str) -> Iterator[None]:
         yield
         return
     token = _SCOPE.set((case, role))
+    otel_token = otel_context.attach(otel_context.set_value(_SCOPE_KEY, (case, role)))
     try:
         if case.local:
             with allow_local_capture():
@@ -398,6 +410,7 @@ def scope(case: CaseUsage | None, role: str) -> Iterator[None]:
         else:
             yield
     finally:
+        otel_context.detach(otel_token)
         _SCOPE.reset(token)
 
 
@@ -464,7 +477,7 @@ class UsageCollector(SpanProcessor):
         self._cases: dict[int, CaseUsage] = {}
 
     def on_start(self, span: Any, parent_context: Any = None) -> None:
-        current = _SCOPE.get()
+        current = _SCOPE.get() or otel_context.get_value(_SCOPE_KEY, parent_context)
         # A client's own span for a call an integration records is left out of TraceRoot too.
         if current is None or is_duplicate_native_span(span):
             return

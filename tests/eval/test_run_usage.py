@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,6 +21,7 @@ import pytest
 from openinference.instrumentation import OITracer, TraceConfig
 from openinference.instrumentation.anthropic import AnthropicInstrumentor
 from openinference.instrumentation.openai import OpenAIInstrumentor
+from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, get_value
 from opentelemetry.sdk.trace import TracerProvider
@@ -188,6 +190,93 @@ class TestReadCall:
         assert _call(**{"llm.cost.total": 2})["cost"] == 2.0
         for bad in (-0.1, float("nan"), "0.2", True):
             assert _call(**{"llm.cost.total": bad})["cost"] is None
+
+    def test_the_current_genai_names_for_cache_writes_and_reasoning_come_first(self):
+        call = _call(
+            **{
+                "gen_ai.usage.cache_write.input_tokens": 200,
+                "gen_ai.usage.cache_creation.input_tokens": 9,
+                "gen_ai.usage.reasoning.output_tokens": 40,
+                "gen_ai.usage.reasoning_tokens": 6,
+            }
+        )
+        assert (call["cache_write_tokens"], call["reasoning_tokens"]) == (200, 40)
+
+
+# The usage attribute names TraceRoot reads, in its order, copied from
+# backend/worker/otel_transform.py at traceroot main 9d8612d07. Change them together with it.
+_TRACEROOT_KEYS = {
+    "input": [
+        "llm.token_count.prompt",
+        "gen_ai.usage.input_tokens",
+        "gen_ai.usage.prompt_tokens",
+        "decision.token_count.input",
+        "ai.usage.inputTokens",
+        "ai.usage.promptTokens",
+        "ai.usage.tokens",
+    ],
+    "output": [
+        "llm.token_count.completion",
+        "gen_ai.usage.output_tokens",
+        "gen_ai.usage.completion_tokens",
+        "decision.token_count.output",
+        "ai.usage.outputTokens",
+        "ai.usage.completionTokens",
+    ],
+    "cache_read": [
+        "llm.token_count.prompt_details.cache_read",
+        "gen_ai.usage.cache_read.input_tokens",
+        "gen_ai.usage.cache_read_input_tokens",
+        "gen_ai.usage.input_cached_tokens",
+        "gen_ai.usage.details.cache_read_tokens",
+        "gen_ai.usage.cache_read_tokens",
+        "gen_ai.usage.details.cache_read_input_tokens",
+        "ai.usage.cachedInputTokens",
+        "ai.usage.inputTokenDetails.cacheReadTokens",
+    ],
+    "cache_write": [
+        "llm.token_count.prompt_details.cache_write",
+        "llm.token_count.prompt_details.cache_creation",
+        "gen_ai.usage.cache_write.input_tokens",
+        "gen_ai.usage.cache_creation.input_tokens",
+        "gen_ai.usage.cache_creation_input_tokens",
+        "gen_ai.usage.cache_write_input_tokens",
+        "gen_ai.usage.details.cache_write_tokens",
+        "gen_ai.usage.details.cache_creation_input_tokens",
+        "ai.usage.inputTokenDetails.cacheWriteTokens",
+    ],
+    "reasoning": [
+        "llm.token_count.completion_details.reasoning",
+        "gen_ai.usage.reasoning.output_tokens",
+        "gen_ai.usage.reasoning_tokens",
+        "gen_ai.usage.output_details.reasoning_tokens",
+        "gen_ai.usage.details.reasoning_tokens",
+        "ai.usage.outputTokenDetails.reasoningTokens",
+        "ai.usage.reasoningTokens",
+    ],
+    "cost": ["llm.cost.total"],
+}
+
+
+class TestTheNamesTraceRootReads:
+    @pytest.mark.parametrize(
+        "field, ours",
+        [
+            ("input", usage._INPUT_KEYS),
+            ("output", usage._OUTPUT_KEYS),
+            ("cache_read", usage._CACHE_READ_KEYS),
+            ("cache_write", usage._CACHE_WRITE_KEYS),
+            ("reasoning", usage._REASONING_KEYS),
+            ("cost", (usage._COST_KEY,)),
+        ],
+    )
+    def test_each_list_is_traceroots_in_its_order(self, field, ours):
+        # The ai.usage.* names are written only by the Vercel AI SDK, a TypeScript library.
+        assert list(ours) == [key for key in _TRACEROOT_KEYS[field] if not key.startswith("ai.")]
+
+    def test_a_reported_total_is_read_here_only(self):
+        # TraceRoot stores input plus output as a call's total and reads no total of its own.
+        assert usage._TOTAL_KEYS == ("llm.token_count.total",)
 
 
 class TestBuckets:
@@ -731,6 +820,73 @@ class TestCollector:
 def _thread_call(tracer, n):
     with _llm(tracer, **{PROMPT: 100 + n}):
         time.sleep(0.001)
+
+
+class TestThreadsWithOnlyTheTracingContext:
+    """A thread that carries over the OpenTelemetry context but not Python's context variables, as
+    OpenTelemetry's threading instrumentor does, counts its calls in the scope it came from."""
+
+    @staticmethod
+    def _call_attached(tracer, saved, n, scopes_seen=None):
+        token = otel_context.attach(saved)
+        try:
+            if scopes_seen is not None:
+                scopes_seen.append(usage._SCOPE.get())
+            with _llm(tracer, **{PROMPT: n, COMPLETION: 1}):
+                time.sleep(0.001)
+        finally:
+            otel_context.detach(token)
+
+    def _calls_in_a_pool(self, tracer, inputs, scopes_seen=None):
+        saved = otel_context.get_current()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for future in [
+                pool.submit(self._call_attached, tracer, saved, n, scopes_seen) for n in inputs
+            ]:
+                future.result()
+
+    def test_their_calls_count_in_the_case_and_role_of_their_scope(self, tracer):
+        # No span between the scope and the calls, as in a local run, whose own spans are no-ops.
+        case, scopes_seen = usage.CaseUsage("c"), []
+        with usage.scope(case, usage.TASK):
+            self._calls_in_a_pool(tracer, (100, 200), scopes_seen)
+        with usage.scope(case, usage.SCORER), tracer.start_as_current_span("scorer"):
+            self._calls_in_a_pool(tracer, (7,), scopes_seen)
+        taken = case.take()
+        assert scopes_seen == [None, None, None]
+        assert (taken["task"]["llm_calls"], taken["task"]["input_tokens"]) == (2, 300)
+        assert (taken["scorers"]["llm_calls"], taken["scorers"]["input_tokens"]) == (1, 7)
+
+    def test_concurrent_cases_keep_their_own_calls(self, tracer):
+        cases = {n: usage.CaseUsage(f"c{n}") for n in range(1, 7)}
+
+        def one(n):
+            with usage.scope(cases[n], usage.TASK):
+                self._calls_in_a_pool(tracer, (n, n))
+
+        threads = [threading.Thread(target=one, args=(n,)) for n in cases]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        for n, case in cases.items():
+            taken = case.take()
+            assert (taken["task"]["llm_calls"], taken["task"]["input_tokens"]) == (2, 2 * n)
+
+    def test_a_context_from_outside_every_scope_or_a_taken_case_adds_nothing(self, tracer):
+        case = usage.CaseUsage("c")
+        outside = otel_context.get_current()
+        with usage.scope(case, usage.TASK):
+            inside = otel_context.get_current()
+            worker = threading.Thread(target=self._call_attached, args=(tracer, outside, 5))
+            worker.start()
+            worker.join()
+        taken = case.take()
+        late = threading.Thread(target=self._call_attached, args=(tracer, inside, 9))
+        late.start()
+        late.join()
+        assert taken["task"]["llm_calls"] == 0
+        assert case.take()["task"]["llm_calls"] == 0
 
 
 # =============================================================================
