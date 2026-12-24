@@ -79,6 +79,16 @@ class _UnfinalizedRunError(Exception):
         self.local_run_id = local_run_id
 
 
+class _UnsavedRunError(Exception):
+    """Internal: an evaluation ran every case, but its run could neither be finalized on TraceRoot
+    (``close_error``) nor saved (``error``)."""
+
+    def __init__(self, error: Exception, close_error: EvalCompletionError) -> None:
+        super().__init__("the run could neither be finalized on the platform nor saved")
+        self.error = error
+        self.close_error = close_error
+
+
 # =============================================================================
 # Event emitter (NDJSON, thread-safe)
 # =============================================================================
@@ -736,9 +746,10 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
         except Exception as write_error:
             if unfinalized is None:
                 raise
-            # Not saved either. As for any run, the write's failure is the one reported; raised
-            # from the close's, it says that the run wasn't finalized on TraceRoot too (see main).
-            raise write_error from unfinalized
+            # Not saved either. As for any run, the write's failure is the one reported; it also
+            # says that the run wasn't finalized on TraceRoot (see main). Carried rather than raised
+            # from the close's: that would replace what led to the write's failure.
+            raise _UnsavedRunError(write_error, unfinalized) from write_error
 
     emitter.emit(
         {
@@ -912,8 +923,9 @@ def main(argv: list[str] | None = None) -> int:
             emitter.emit({"type": "fatal", "kind": "cancelled", "message": "interrupted"})
             return 130
         except Exception as exc:  # last-resort harness failure
-            # A run saved although TraceRoot didn't close it is reported by its own error, and named.
-            error = exc.error if isinstance(exc, _UnfinalizedRunError) else exc
+            # A run TraceRoot didn't close is reported by its own error: the close's, naming the run
+            # saved, or the write's, if it couldn't be saved either.
+            error = exc.error if isinstance(exc, (_UnfinalizedRunError, _UnsavedRunError)) else exc
             fatal = {
                 "type": "fatal",
                 "kind": "harness_error",
@@ -922,10 +934,15 @@ def main(argv: list[str] | None = None) -> int:
             }
             if isinstance(exc, _UnfinalizedRunError):
                 fatal["local_run_id"] = exc.local_run_id
-            elif isinstance(exc.__cause__, EvalCompletionError):
-                # One that couldn't be saved either is reported by that failure, which says so.
+            elif isinstance(exc, _UnsavedRunError):
                 fatal["message"] += (
-                    f"; the run also couldn't be finalized on TraceRoot: {exc.__cause__}"
+                    f"; the run also couldn't be finalized on TraceRoot: {exc.close_error}"
+                )
+                # Both failures in full, as Python shows an error raised from another.
+                fatal["traceback"] = (
+                    "".join(traceback.format_exception(exc.close_error))
+                    + "\nThe above exception was the direct cause of the following exception:\n\n"
+                    + fatal["traceback"]
                 )
             emitter.emit(fatal)
         finally:
