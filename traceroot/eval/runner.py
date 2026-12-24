@@ -45,6 +45,7 @@ from typing import Any
 import traceroot
 import traceroot.eval as ev
 from traceroot.constants import SDK_VERSION
+from traceroot.eval.engine import _normalize_data, _to_snapshot
 from traceroot.eval.evaluation import Evaluation
 from traceroot.eval.ids import new_run_id
 from traceroot.eval.platform import PlatformTransport
@@ -442,7 +443,52 @@ def _safe_payload(value: Any) -> Any:
     try:
         return serialize_value(value)
     except Exception as exc:
-        return {"unserializable": True, "reason": _fmt(exc)}
+        return _unserializable(exc)
+
+
+def _unserializable(exc: Exception) -> dict[str, Any]:
+    """What a value JSON can't hold is replaced with. The reason is the error's text, or only its
+    type when that can't be written either."""
+    try:
+        reason = _fmt(exc)
+        reason.encode("utf-8")
+    except Exception:
+        reason = type(exc).__name__
+    return {"unserializable": True, "reason": reason}
+
+
+def _run_json(run_doc: dict[str, Any]) -> str:
+    return json.dumps(serialize_value(run_doc), ensure_ascii=False, indent=2)
+
+
+def _as_run_file_metadata(metadata: dict[Any, Any]) -> dict[str, Any]:
+    """``metadata`` as it reads back from a run file. Raises if the file couldn't hold it."""
+    text = _run_json({"metadata": metadata})
+    text.encode("utf-8")
+    return json.loads(text)["metadata"]
+
+
+def _safe_metadata(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The run's metadata, each top-level key reduced on its own to something the run file can
+    hold: one bad value costs that key, never the other keys or the run.
+
+    Each key goes through the whole write, where the file will hold it. A value that only
+    serializes can still fail later: text that isn't valid Unicode, an integer too long to print,
+    or nesting that fits by itself but not inside the file.
+    """
+    if metadata is None:
+        return None
+    safe: dict[str, Any] = {}
+    for key, value in metadata.items():
+        try:
+            safe.update(_as_run_file_metadata({key: value}))
+        except Exception as exc:
+            marker = _unserializable(exc)
+            try:
+                safe.update(_as_run_file_metadata({key: marker}))
+            except Exception:  # the key itself
+                safe[f"<unserializable key {len(safe)}>"] = marker
+    return safe
 
 
 def _truncate(value: Any, limit: int | None) -> tuple[Any, bool]:
@@ -512,7 +558,7 @@ def write_artifacts(
         "status": status,
         "candidate_version": candidate_version,
         # The run's context (user metadata plus git/CI provenance), as a saved result keeps it.
-        "metadata": result.metadata,
+        "metadata": _safe_metadata(result.metadata),
         "run_mode": run_mode,
         "is_final": is_final,
         "sample": {"count": sample_count, "seed": sample_seed},
@@ -535,7 +581,7 @@ def write_artifacts(
         "artifact": artifact,
         "cases": [_case_metadata(it, policy) for it in result.item_results],
     }
-    _atomic_write(run_path, json.dumps(serialize_value(run_doc), ensure_ascii=False, indent=2))
+    _atomic_write(run_path, _run_json(run_doc))
     return artifact
 
 
@@ -803,7 +849,12 @@ def _partial_result(
     """
     data = evaluation.dataset
     if isinstance(data, DatasetSnapshot):
-        dataset_id, revision, version_id = data.dataset_id, data.revision, data.base_version_id
+        dataset_id, version_id = data.dataset_id, data.base_version_id
+        try:
+            # The revision of its own cases, as the engine records it.
+            revision = _to_snapshot(data, _normalize_data(data)).revision
+        except Exception:  # stopped before the engine refused its cases
+            revision = "rev_partial"
     elif isinstance(data, Dataset):
         snap = data.snapshot()
         dataset_id, revision, version_id = snap.dataset_id, snap.revision, data.dataset_version_id

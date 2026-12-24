@@ -1,15 +1,20 @@
 """DS-2: Evaluation object + evaluate() convenience + enriched run result."""
 
+import dataclasses
+
 import pytest
 
 from traceroot.eval import (
     Dataset,
+    EvalCase,
     EvalRunResult,
     Evaluation,
     RunDatasetRef,
     ScorerContext,
     evaluate,
 )
+from traceroot.eval.canonical import CanonicalizationError
+from traceroot.eval.types import DatasetSnapshot
 
 
 def _ds():
@@ -17,6 +22,13 @@ def _ds():
     ds.add(input={"m": "charge"}, id="a", expected={"r": "billing"})
     ds.add(input={"m": "hello"}, id="b", expected={"r": "general"})
     return ds
+
+
+def _nested(levels):
+    value = 1
+    for _ in range(levels):
+        value = [value]
+    return value
 
 
 def route(x):
@@ -85,6 +97,46 @@ class TestRunDatasetRef:
         assert run.dataset.revision == ds.snapshot().revision
         assert run.dataset.case_count == 2
         assert run.local_run_id.startswith("run_")
+
+
+class TestSnapshotRevision:
+    """A run over a snapshot records the content of the snapshot's own cases. Its ``revision``
+    field can't stand in for them: a copy given other cases keeps the one it was copied from."""
+
+    def test_an_edited_copy_records_the_revision_of_its_own_cases(self):
+        snap = _ds().snapshot()
+        edited_case = dataclasses.replace(snap.cases[0], metadata={"must_mention": "refund"})
+        edited = dataclasses.replace(snap, cases=(edited_case, *snap.cases[1:]))
+        assert edited.revision == snap.revision  # what the copy still says
+
+        run = evaluate(name="q", dataset=edited, task=route, scorers=[acc])
+
+        same_edit = _ds()
+        same_edit.update("a", metadata={"must_mention": "refund"})
+        assert run.dataset.revision == same_edit.snapshot().revision
+        assert run.dataset.revision != snap.revision
+        # Still that dataset, and every case ran.
+        assert run.dataset.dataset_id == snap.dataset_id
+        assert run.case_count == 2
+
+    @pytest.mark.parametrize(
+        ("value", "why"),
+        [
+            (object(), "value of type 'object' is not JSON-serializable"),
+            ("\ud800", "unpaired UTF-16 surrogate"),
+            (_nested(3000), "maximum recursion depth exceeded"),
+        ],
+        ids=["object", "lone-surrogate", "deep-nesting"],
+    )
+    def test_cases_without_a_revision_are_refused_before_any_runs(self, value, why):
+        started = []
+        cases = (EvalCase(input="ok", id="a"), EvalCase(input="x", id="b", metadata={"v": value}))
+        data = DatasetSnapshot(
+            dataset_id="ds_x", name="by hand", description=None, revision="r1", cases=cases
+        )
+        with pytest.raises(CanonicalizationError, match="dataset snapshot 'by hand'.*" + why):
+            evaluate(name="q", dataset=data, task=started.append, scorers=[acc], local=True)
+        assert started == []
 
 
 class TestSnapshotImmutability:

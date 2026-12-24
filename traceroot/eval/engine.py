@@ -26,6 +26,7 @@ from opentelemetry.context import Context
 from opentelemetry.trace import Status, StatusCode
 
 from traceroot.constants import SpanKind
+from traceroot.eval.canonical import CanonicalizationError
 from traceroot.eval.ids import new_run_id
 from traceroot.eval.results import (
     EvalItemResult,
@@ -860,21 +861,28 @@ def _to_snapshot(
     data: Dataset | DatasetSnapshot | Sequence[EvalCase | dict],
     cases: list[EvalCase],
 ) -> DatasetSnapshot:
-    """The immutable description of exactly which cases ran (post-select)."""
-    if isinstance(data, DatasetSnapshot) and len(data.cases) == len(cases):
-        return data
+    """The immutable description of exactly which cases ran (post-select).
+
+    Its revision is always computed from those cases. A DatasetSnapshot's own ``revision`` can't
+    stand in for it: a copy given other cases (``dataclasses.replace``) keeps the old one, and the
+    run would pass for one over the dataset it was copied from.
+    """
+    cases_t = tuple(cases)
+    if isinstance(data, DatasetSnapshot):
+        try:
+            revision = _content_revision(cases_t)
+        except Exception as exc:  # a snapshot built by hand: nothing has checked its cases yet
+            raise CanonicalizationError(
+                f"can't compute the revision of dataset snapshot {data.name!r}: {exc}"
+            ) from exc
+        return dataclasses.replace(data, revision=revision, cases=cases_t)
     if isinstance(data, Dataset):
         name, description, dataset_id = data.name, data.description, data.dataset_id
         base_version_id = data.dataset_version_id
         key = data.key
-    elif isinstance(data, DatasetSnapshot):
-        name, description, dataset_id = data.name, data.description, data.dataset_id
-        base_version_id = data.base_version_id
-        key = data.key
     else:
         name, description, dataset_id, base_version_id = _INLINE_DATASET, None, "ds_inline", None
         key = None
-    cases_t = tuple(cases)
     return DatasetSnapshot(
         dataset_id=dataset_id,
         name=name,

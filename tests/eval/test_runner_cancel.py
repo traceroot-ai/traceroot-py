@@ -20,6 +20,7 @@ too, stop a run the same way.
 """
 
 import asyncio
+import dataclasses
 import http.server
 import json
 import os
@@ -34,7 +35,7 @@ from pathlib import Path
 import pytest
 
 import traceroot
-from traceroot.eval import Dataset, Evaluation, engine, runner
+from traceroot.eval import Dataset, EvalCase, Evaluation, engine, runner
 from traceroot.eval.engine import _CANCEL_SAVE_S, _SAVE_NOW_CLOSE_S
 from traceroot.eval.platform import PlatformTransport
 from traceroot.eval.runner import (
@@ -712,6 +713,25 @@ class TestRunSavedBeforeItWasFinalized:
     def test_a_run_that_never_registered_has_nothing_to_close(self):
         evaluation = _evaluation(FakeTransport(), ["a"])
         assert _partial_result(evaluation, [], None).upload_state.close_confirmed is True
+
+
+class TestRevisionOfAnInterruptedSnapshotRun:
+    """An interrupted run over a snapshot records the revision the whole run would have."""
+
+    def _evaluation(self, *cases):
+        snap = dataclasses.replace(Dataset("d").snapshot(), revision="r1", cases=cases)
+        return Evaluation(name="q", dataset=snap, task=str, scorers=[lambda ctx: 1.0])
+
+    def test_it_is_the_revision_of_the_snapshots_own_cases(self):
+        evaluation = self._evaluation(EvalCase(input="a", id="a"), EvalCase(input="b"))
+        whole = evaluation.run(local=True)
+        partial = _partial_result(evaluation, [], None)
+        assert partial.dataset.revision == whole.dataset.revision != "r1"
+
+    def test_cases_without_a_revision_still_save_the_interrupted_run(self):
+        # Stopped before the engine refused them, in a select that takes its time, say.
+        evaluation = self._evaluation(EvalCase(input=object(), id="a"))
+        assert _partial_result(evaluation, [], None).dataset.revision == "rev_partial"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGHUP and raise_signal semantics are POSIX")
