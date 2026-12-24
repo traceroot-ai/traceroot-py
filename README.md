@@ -12,6 +12,12 @@
 
 Please see the [Python SDK Docs](https://traceroot.ai/docs/tracing/get-started) for details.
 
+- [Python SDK reference](https://traceroot.ai/docs/tracing/python-sdk)
+- [Cost tracking](https://traceroot.ai/docs/tracing/cost-tracking)
+- [Integrations](https://traceroot.ai/docs/integrations/overview)
+- [MCP server](https://traceroot.ai/docs/mcp/get-started)
+- [CLI](https://traceroot.ai/docs/cli/get-started)
+
 <!-- Links -->
 
 [discord-image]: https://img.shields.io/discord/1395844148568920114?logo=discord&labelColor=%235462eb&logoColor=%23f5f5f5&color=%235462eb
