@@ -5,9 +5,10 @@ events that the traceroot backend does not read. OpenInference's processor resha
 on the copy that traceroot exports, so other exporters on the provider still get Strands' own spans.
 
 Strands records each model call on a ``chat`` span. The provider's client can record the same call:
-Anthropic's SDK on its own, the others with their integration (e.g. ``Integration.OPENAI``) on too.
-Strands reads every reply through ``process_stream``, whose last event has the usage. The provider's
-span is left out once Strands has that, and kept when the stream is stopped before.
+Anthropic's SDK on its own, Mistral's if ``MISTRAL_SDK_TELEMETRY`` asks it to, and any of them with
+its integration (e.g. ``Integration.OPENAI``) on too. Strands reads every reply through
+``process_stream``, whose last event has the usage. The provider's span is left out once Strands has
+that, and kept when the stream is stopped before.
 """
 
 from __future__ import annotations
@@ -41,7 +42,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _STRANDS_SCOPE = "strands.telemetry.tracer"
-_PROVIDER_SCOPES = (ANTHROPIC_SCOPE, "openinference.instrumentation")
+_PROVIDER_SCOPES = (ANTHROPIC_SCOPE, "mistralai_sdk_tracer", "openinference.instrumentation")
 
 
 class _StrandsProcessor(StrandsAgentsToOpenInferenceProcessor):
@@ -85,6 +86,17 @@ def _process_stream(wrapped: Callable[..., Any], _instance: Any, args: Any, kwar
     return _hold_provider_spans(events, span)
 
 
+def _recorded_tokens(stop_event: Any) -> int:
+    # Runs inside the application's model call, which must not fail because of it.
+    try:
+        usage = stop_event["stop"][2]
+        # A custom model can leave the total out.
+        return usage.get("totalTokens") or usage["inputTokens"] + usage["outputTokens"]
+    except Exception:
+        logger.debug("traceroot: could not read Strands' token usage", exc_info=True)
+        return 0
+
+
 async def _hold_provider_spans(events: AsyncIterator[Any], chat_span: Span) -> AsyncIterator[Any]:
     held = HeldSpans()
     recorded_tokens = 0
@@ -99,11 +111,7 @@ async def _hold_provider_spans(events: AsyncIterator[Any], chat_span: Span) -> A
             yield event
             # Strands records the usage only if it is not stopped at this event.
             if "stop" in event:
-                usage = event["stop"][2]
-                # A custom model can leave the total out.
-                recorded_tokens = usage.get("totalTokens") or (
-                    usage["inputTokens"] + usage["outputTokens"]
-                )
+                recorded_tokens = _recorded_tokens(event)
     finally:
         if held.started and not recorded_tokens and chat_span.is_recording():
             # Without a count, the backend would estimate one from the text.

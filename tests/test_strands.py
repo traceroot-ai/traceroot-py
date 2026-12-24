@@ -165,6 +165,13 @@ def test_agent_that_is_not_sampled_still_runs():
     assert data["usage_scopes"] == []
 
 
+def test_mistral_sdks_own_span_is_left_out():
+    # Mistral's SDK emits it with MISTRAL_SDK_TELEMETRY=global.
+    data = run_scenario("mistral_sdk_span")
+    assert data["usage_scopes"] == [STRANDS_SCOPE]
+    assert data["input_tokens"] == INPUT_TOKENS
+
+
 def test_chain_in_custom_model_is_kept():
     data = run_scenario("chain_in_custom_model")
     assert data["usage_scopes"] == [STRANDS_SCOPE]
@@ -292,6 +299,19 @@ def test_chat_span_is_zeroed_only_while_open_and_without_usage(total, ended, zer
     with patch.object(chat, "set_attributes", wraps=chat.set_attributes) as set_attributes:
         asyncio.run(stop_after_the_usage())
     assert set_attributes.called is zeroed
+
+
+def test_usage_that_cannot_be_read_does_not_break_the_call():
+    from traceroot.instrumentation import strands
+
+    async def stream():
+        yield {"stop": ("end_turn", {})}
+
+    async def read():
+        return [event async for event in strands._hold_provider_spans(stream(), chat)]
+
+    chat = TracerProvider().get_tracer(STRANDS_SCOPE).start_span("chat")
+    assert asyncio.run(read()) == [{"stop": ("end_turn", {})}]
 
 
 def test_provider_that_runs_its_processors_in_threads_is_wrapped_once():
@@ -501,6 +521,20 @@ async def _run(scenario):
             yield {"messageStart": {"role": "assistant"}}
             yield {"contentBlockDelta": {"delta": {"text": "offline mock"}}}
 
+    class MistralSpanModel(AnthropicModel):
+        async def stream(self, *args, **kwargs):
+            usage = {"gen_ai.usage.input_tokens": INPUT_TOKENS}
+            usage["gen_ai.usage.output_tokens"] = OUTPUT_TOKENS
+            trace.get_tracer("mistralai_sdk_tracer").start_span("chat m", attributes=usage).end()
+            yield {"messageStart": {"role": "assistant"}}
+            yield {"contentBlockDelta": {"delta": {"text": "offline mock"}}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+            usage = {"inputTokens": INPUT_TOKENS, "outputTokens": OUTPUT_TOKENS}
+            usage["totalTokens"] = INPUT_TOKENS + OUTPUT_TOKENS
+            yield {"metadata": {"usage": usage, "metrics": {"latencyMs": 1}}}
+
+    if scenario == "mistral_sdk_span":
+        model = MistralSpanModel(client_args=client, model_id=MODEL, max_tokens=100)
     if scenario == "stopped_early_untraced_model":
         model = UntracedModel(client_args=client, model_id=MODEL, max_tokens=100)
     if scenario == "chain_in_custom_model":
