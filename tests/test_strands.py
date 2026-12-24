@@ -266,7 +266,7 @@ def test_chat_span_is_zeroed_only_while_open_and_without_usage(total, ended, zer
 
     async def stream():
         try:
-            _recording.get()[2].started += 1  # The provider's span.
+            _recording.get()[2].start()  # The provider's span.
             yield {
                 "stop": (
                     "end_turn",

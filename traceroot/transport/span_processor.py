@@ -185,10 +185,15 @@ class HeldSpans:
         self._export_late = False
         self._ended: list[tuple[int, Callable[[], None]]] = []
 
+    def start(self) -> None:
+        with self._lock:
+            self.started += 1
+
     def add(self, span: ReadableSpan, export: Callable[[], None]) -> None:
         if span.attributes.get("openinference.span.kind", "LLM") != "LLM":
             # Not a model call, e.g. a chain that a custom model runs.
-            self.started -= 1
+            with self._lock:
+                self.started -= 1
             export()
             return
         with self._lock:
@@ -459,8 +464,8 @@ class TracerootSpanProcessor(BatchSpanProcessor):
                 self._local_eval_span_ids[span.context.span_id] = None
             return
         if held is not None:
+            held.start()
             with self._paths_lock:
-                held.started += 1
                 self._held_by_span_id[span.context.span_id] = held
                 self._held.add(held)
         converter = _converter(span)
