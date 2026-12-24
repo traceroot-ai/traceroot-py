@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -191,6 +192,13 @@ def test_using_trace_config_hides_the_inputs():
     assert data["agent_io"][1] == "offline mock"
 
 
+def test_second_client_on_the_provider_gets_the_same():
+    data = run_scenario("second_client_hidden_inputs")
+    assert data["usage_scopes"] == [STRANDS_SCOPE]
+    assert "question" not in data["agent_io"][0]
+    assert data["agent_io"][1] == "offline mock"
+
+
 def test_using_attributes_reaches_every_strands_span():
     data = run_scenario("using_attributes")
     assert data["users"] == ["user-1"]
@@ -225,6 +233,26 @@ def test_held_spans_export_what_the_integration_does_not_have(ended, recorded_to
     held, _, exported = _held(*ended)
     held.settle(recorded_tokens)
     assert exported == expected
+
+
+def test_span_held_for_two_exporters_counts_once():
+    from traceroot.transport.span_processor import HeldSpans
+
+    # Two clients can share the provider. Both get the same span.
+    held, exported = HeldSpans(), []
+    for total in (10, 20):
+        span = ReadableSpan("call", attributes={"gen_ai.usage.input_tokens": total})
+        for exporter in ("a", "b"):
+            held.add(span, partial(exported.append, (exporter, total)))
+    held.settle(20)
+    assert exported == [("a", 10), ("b", 10)]
+
+
+@pytest.mark.parametrize("tokens", ["20", [20]])
+def test_held_span_whose_tokens_are_not_a_number(tokens):
+    held, _, exported = _held(tokens)
+    held.settle(20)
+    assert exported == []
 
 
 @pytest.mark.parametrize("recorded_tokens, expected", [(10, []), (0, [10])])
@@ -453,6 +481,11 @@ async def _run(scenario):
             redact=redact if scenario in ("redact", "concurrent_processors") else None,
         )
 
+    if scenario == "second_client_hidden_inputs":
+        exporter = InMemorySpanExporter()
+        with patch("traceroot.transport.span_processor.OTLPSpanExporter", return_value=exporter):
+            traceroot.TracerootClient(api_key="other-key")
+
     # Kept from the start: before 1.71, Strands may never end the span of a stopped stream.
     chat_spans = []
 
@@ -616,7 +649,7 @@ async def _run(scenario):
         attributes = {}
         if scenario in ("using_attributes", "concurrent_processors"):
             attributes = {"user_id": "user-1", "metadata": {"team": "x"}}
-        hidden = {"hide_inputs": True} if scenario == "hidden_inputs" else {}
+        hidden = {"hide_inputs": True} if "hidden_inputs" in scenario else {}
         with using_trace_config(**hidden), traceroot.using_attributes(**attributes):
             events = agent.stream_async("question")
             async for event in events:
@@ -640,7 +673,7 @@ async def _run(scenario):
             # Before 1.71, Strands leaves closing the stream to the event loop.
             await asyncio.sleep(0.1)
 
-    traceroot.flush()
+    trace.get_tracer_provider().force_flush()
     spans = exporter.get_finished_spans()
 
     # The backend reads llm.token_count.* first, and skips the total on the agent span.

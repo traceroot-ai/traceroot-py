@@ -176,7 +176,7 @@ class StrandsInstrumentor:
         multi = getattr(tracer_provider, "_active_span_processor", None)
         if isinstance(multi, ConcurrentMultiSpanProcessor):
             _keep_context(multi)
-        convert_spans(_STRANDS_SCOPE, _StrandsProcessor())
+        convert_spans(_STRANDS_SCOPE, _StrandsProcessor)
         StrandsInstrumentor._instrumented = True
         if StrandsInstrumentor._hooked:
             return
