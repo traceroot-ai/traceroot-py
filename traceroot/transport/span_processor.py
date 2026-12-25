@@ -53,6 +53,7 @@ _REDACTABLE_KEYS = frozenset(
         SpanAttributes.SPAN_METADATA,
         SpanAttributes.TRACE_METADATA,
         SpanAttributes.LLM_PROMPT,
+        SpanAttributes.LLM_FINISH_REASON,
         SpanAttributes.LLM_MODEL_PARAMETERS,
         SpanAttributes.EVAL_ERROR,
         SpanAttributes.EVAL_SCORE_COMMENT,
