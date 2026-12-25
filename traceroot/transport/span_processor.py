@@ -11,7 +11,9 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import partial
 from typing import Any
+from weakref import WeakSet
 
 from openinference.instrumentation import suppress_tracing
 from opentelemetry import trace as otel_trace
@@ -20,7 +22,7 @@ from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
     OTLPSpanExporter,
 )
 from opentelemetry.instrumentation.utils import is_instrumentation_enabled
-from opentelemetry.sdk.trace import Event, ReadableSpan
+from opentelemetry.sdk.trace import Event, ReadableSpan, SpanProcessor
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
 from opentelemetry.trace import Span, Status
@@ -171,36 +173,129 @@ def mark_local_eval_run():
 # and traceroot would price both. Nothing in either span links them, and equal token counts do not
 # prove they are one call, so the integration says so while the call runs, with mark_recorded_by.
 # Platform clients add a suffix to the scope, e.g. "com.anthropic.sdk.python.bedrock".
-_ANTHROPIC_SCOPE = "com.anthropic.sdk.python"
-_recording_span: ContextVar[Span | None] = ContextVar("traceroot_recording_span", default=None)
+ANTHROPIC_SCOPE = "com.anthropic.sdk.python"
+
+
+class HeldSpans:
+    """Provider spans of one call, kept back until it is known which tokens the integration has."""
+
+    def __init__(self) -> None:
+        self.started = 0
+        self._lock = threading.Lock()
+        self._settled = False
+        self._export_late = False
+        # A span has an export for each traceroot processor on the provider.
+        self._ended: dict[ReadableSpan, list[Callable[[], None]]] = {}
+
+    def start(self) -> None:
+        with self._lock:
+            self.started += 1
+
+    def add(self, span: ReadableSpan, export: Callable[[], None]) -> None:
+        if span.attributes.get("openinference.span.kind", "LLM") != "LLM":
+            # Not a model call, e.g. a chain that a custom model runs.
+            with self._lock:
+                self.started -= 1
+            export()
+            return
+        with self._lock:
+            if not self._settled:
+                self._ended.setdefault(span, []).append(export)
+                return
+        # A provider can end its span after the call is settled.
+        if self._export_late:
+            export()
+
+    def settle(self, recorded_tokens: int) -> ReadableSpan | None:
+        """Export the spans whose tokens are not in ``recorded_tokens``, the integration's total.
+
+        Returns the span of the call that the integration recorded, if it is known.
+        """
+        with self._lock:
+            if self._settled:
+                return None
+            self._settled = True
+            self._export_late = not recorded_tokens
+            ended, self._ended = self._ended, {}
+        recorded = None
+        if recorded_tokens:
+            totals = [_total_tokens(span) for span in ended]
+            if recorded_tokens not in totals:
+                return None
+            recorded = list(ended)[totals.index(recorded_tokens)]
+            del ended[recorded]
+            if sum(totals) <= recorded_tokens:
+                return recorded
+            # A custom model made more calls than the one it reported.
+        for exports in ended.values():
+            for export in exports:
+                export()
+        return recorded
+
+
+def _total_tokens(span: ReadableSpan) -> int:
+    # A span has either the GenAI or the OpenInference names.
+    keys = (
+        "gen_ai.usage.input_tokens",
+        "gen_ai.usage.output_tokens",
+        "llm.token_count.prompt",
+        "llm.token_count.completion",
+    )
+    values = (span.attributes.get(key) for key in keys)
+    # An application can set anything on a span of its own.
+    return sum(value for value in values if isinstance(value, int | float))
+
+
+_recording: ContextVar[tuple[Span | None, tuple[str, ...], HeldSpans | None]] = ContextVar(
+    "traceroot_recording", default=(None, (), None)
+)
 
 
 @contextmanager
-def mark_recorded_by(span: Span | None) -> Iterator[None]:
-    """Keep Anthropic's native spans started in the block out of traceroot's export.
+def mark_recorded_by(
+    span: Span | None,
+    scopes: tuple[str, ...] = (ANTHROPIC_SCOPE,),
+    held: HeldSpans | None = None,
+) -> Iterator[None]:
+    """Keep the provider's own spans started in the block out of traceroot's export.
 
-    ``span`` records the call.
+    ``span`` records the call. ``scopes`` are the provider's, by default Anthropic's native one.
+    With ``held``, the spans wait there until it is settled.
 
     Keep the block to the code that makes the call: it must not span a ``yield`` to the application,
     whose own API calls are not the recorded one. ``None`` marks nothing. Other processors on the
     provider still get the native span.
     """
-    token = _recording_span.set(span)
+    token = _recording.set((span, scopes, held))
     try:
         yield
     finally:
-        _recording_span.reset(token)
+        _recording.reset(token)
 
 
 def _is_duplicate_native_span(span: ReadableSpan) -> bool:
-    recording = _recording_span.get()
+    recording, scopes, _ = _recording.get()
     # A call whose integration span is not recorded keeps its native span: it is the only record.
     if recording is None or not recording.is_recording():
         return False
     scope = span.instrumentation_scope
-    return scope is not None and (
-        scope.name == _ANTHROPIC_SCOPE or scope.name.startswith(f"{_ANTHROPIC_SCOPE}.")
+    return scope is not None and any(
+        scope.name == s or scope.name.startswith(f"{s}.") for s in scopes
     )
+
+
+# By instrumentation scope, for libraries that emit spans of their own.
+_converters: dict[str, Callable[[], SpanProcessor] | None] = {}
+
+
+def convert_spans(scope: str, converter: Callable[[], SpanProcessor] | None) -> None:
+    """Run a ``converter()`` on ``scope``'s spans, in on_end on the copy that traceroot exports.
+
+    Each traceroot processor makes its own. The copy leaves other processors on the provider with
+    the original span, and is converted before ``redact`` sees it. on_start gets the original, for
+    what only the caller's context has, e.g. ``using_attributes``. ``None`` stops the conversion.
+    """
+    _converters[scope] = converter
 
 
 class LocalEvalSampler(Sampler):
@@ -231,6 +326,23 @@ class LocalEvalSampler(Sampler):
 
     def get_description(self) -> str:
         return f"LocalEvalSampler({self._inner.get_description()})"
+
+
+def _copy(span, attributes, events, status) -> ReadableSpan:
+    return ReadableSpan(
+        name=span.name,
+        context=span.context,
+        parent=span.parent,
+        resource=span.resource,
+        attributes=dict(attributes or {}),
+        events=list(events),
+        links=span.links,
+        kind=span.kind,
+        status=status,
+        start_time=span.start_time,
+        end_time=span.end_time,
+        instrumentation_scope=span.instrumentation_scope,
+    )
 
 
 class TracerootSpanProcessor(BatchSpanProcessor):
@@ -345,14 +457,30 @@ class TracerootSpanProcessor(BatchSpanProcessor):
         # is left alone): drop them at on_end so they never reach traceroot. Also holds the native
         # spans of a model call an integration records (see mark_recorded_by).
         self._local_eval_span_ids: OrderedDict[int, None] = OrderedDict()
+        # Where a provider's open span goes when it ends, and every one not yet settled, for
+        # shutdown().
+        self._held_by_span_id: dict[int, HeldSpans] = {}
+        self._held: WeakSet[HeldSpans] = WeakSet()
+        # Not shared: a converter forgets a span's TraceConfig once it has converted it.
+        self._converters: dict[Callable[[], SpanProcessor], SpanProcessor] = {}
 
     def on_start(self, span, parent_context=None):
         if self._shut_down:
             return
-        if not is_instrumentation_enabled() or _is_duplicate_native_span(span):
+        is_duplicate = _is_duplicate_native_span(span)
+        held = _recording.get()[2] if is_duplicate else None
+        if not is_instrumentation_enabled() or (is_duplicate and held is None):
             with self._paths_lock:
                 self._local_eval_span_ids[span.context.span_id] = None
             return
+        if held is not None:
+            held.start()
+            with self._paths_lock:
+                self._held_by_span_id[span.context.span_id] = held
+                self._held.add(held)
+        converter = self._converter(span)
+        if converter is not None:
+            converter.on_start(span, parent_context)
         if span.is_recording():
             span.set_attribute("traceroot.sdk.name", SDK_NAME)
             span.set_attribute("traceroot.sdk.version", SDK_VERSION)
@@ -444,6 +572,24 @@ class TracerootSpanProcessor(BatchSpanProcessor):
             span_id_hex = format(span.context.span_id, "016x")
             self._ids_path_by_span_id.pop(span_id_hex, None)
             self._name_path_by_span_id.pop(span_id_hex, None)
+            held = self._held_by_span_id.pop(span.context.span_id, None)
+        if held is not None:
+            held.add(span, partial(self._export_span, span))
+        else:
+            self._export_span(span)
+
+    def _converter(self, span) -> SpanProcessor | None:
+        scope = getattr(span, "instrumentation_scope", None)
+        create = None if scope is None else _converters.get(scope.name)
+        if create is None:
+            return None
+        return self._converters.get(create) or self._converters.setdefault(create, create())
+
+    def _export_span(self, span) -> None:
+        converter = self._converter(span)
+        if converter is not None:
+            span = _copy(span, span.attributes, span.events, span.status)
+            converter.on_end(span)
         super().on_end(self._redacted(span) if self._redact else span)
 
     def _redacted(self, span) -> ReadableSpan:
@@ -460,26 +606,19 @@ class TracerootSpanProcessor(BatchSpanProcessor):
             status = Status(
                 status.status_code, description if isinstance(description, str) else None
             )
-        return ReadableSpan(
-            name=span.name,
-            context=span.context,
-            parent=span.parent,
-            resource=span.resource,
-            attributes={**attrs, "traceroot.redacted": True},
-            events=[
-                Event(e.name, redact_attributes(self._redact, e.attributes), e.timestamp)
-                for e in span.events
-            ],
-            links=span.links,
-            kind=span.kind,
-            status=status,
-            start_time=span.start_time,
-            end_time=span.end_time,
-            instrumentation_scope=span.instrumentation_scope,
-        )
+        events = [
+            Event(e.name, redact_attributes(self._redact, e.attributes), e.timestamp)
+            for e in span.events
+        ]
+        return _copy(span, {**attrs, "traceroot.redacted": True}, events, status)
 
     def shutdown(self):
         self._shut_down = True
+        with self._paths_lock:
+            open_calls = list(self._held)
+        # The integration will not record these any more.
+        for held in open_calls:
+            held.settle(0)
         super().shutdown()
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
