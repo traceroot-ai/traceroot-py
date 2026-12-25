@@ -135,6 +135,8 @@ def evaluate(
 
     ``dataset`` is a ``Dataset`` / ``DatasetSnapshot`` or an inline ``list`` of cases. Reporting to
     the platform requires a synced dataset, so an inline list must be run with ``local=True``.
+    Selected cases must have unique ids, including the ``case-{index}`` ids assigned to
+    anonymous inline cases. Duplicate ids raise ``ValueError`` before any task runs.
     ``local=True`` is the shortcut for ``transport=FakeTransport()``: the run executes in full and
     returns a complete result, but reports nowhere -- no credentials, no dataset publish, no run record.
     """
