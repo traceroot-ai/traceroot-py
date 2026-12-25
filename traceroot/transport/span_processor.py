@@ -23,6 +23,7 @@ from opentelemetry.instrumentation.utils import is_instrumentation_enabled
 from opentelemetry.sdk.trace import Event, ReadableSpan
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
+from opentelemetry.sdk.util import BoundedList
 from opentelemetry.trace import Span, Status
 
 from traceroot.constants import (
@@ -100,6 +101,46 @@ def _blanked(theirs: dict[str, Any], ours: dict[str, Any]) -> dict[str, Any]:
         if k not in _METADATA_KEYS
     }
     return {**failed, **ours}
+
+
+def _escaped(text: Any) -> Any:
+    # Anything but a str (e.g. a None span name) is left as it is.
+    if not isinstance(text, str) or text.isascii():
+        return text
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _encodable(span: ReadableSpan) -> ReadableSpan:
+    # str(exc), or text decoded with surrogateescape, can carry a lone surrogate, which UTF-8 can't
+    # encode. The OTLP encoder drops such an attribute, but one in the span name, an event name or
+    # the status message fails the whole batch, so export a copy with those escaped.
+    try:
+        description = span.status.description or ""
+        events = span._events if hasattr(span, "_events") else span.events
+        if any(_escaped(e.name) != e.name for e in events):
+            escaped = [Event(_escaped(e.name), e.attributes, e.timestamp) for e in events]
+            dropped = getattr(events, "dropped", 0)
+            events = BoundedList.from_seq(len(escaped), escaped)
+            events.dropped = dropped
+        elif _escaped(span.name) == span.name and _escaped(description) == description:
+            return span
+        return ReadableSpan(
+            name=_escaped(span.name),
+            context=span.context,
+            parent=span.parent,
+            resource=span.resource,
+            # The bounded originals, so the dropped counts survive.
+            attributes=getattr(span, "_attributes", span.attributes),
+            events=events,
+            links=getattr(span, "_links", span.links),
+            kind=span.kind,
+            status=Status(span.status.status_code, _escaped(description) or None),
+            start_time=span.start_time,
+            end_time=span.end_time,
+            instrumentation_scope=span.instrumentation_scope,
+        )
+    except Exception:  # never raise into span.end(); export the span as it is
+        return span
 
 
 def redact_attributes(redact: Redact, attrs: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -399,7 +440,7 @@ class TracerootSpanProcessor(BatchSpanProcessor):
                             if raw_ids is not None:
                                 parent_ids_path = list(raw_ids)
 
-                    span_name = getattr(span, "name", "") or ""
+                    span_name = _escaped(getattr(span, "name", "") or "")
 
                     # path: [root_name, ..., current_name]
                     span_path = (
@@ -443,7 +484,7 @@ class TracerootSpanProcessor(BatchSpanProcessor):
             span_id_hex = format(span.context.span_id, "016x")
             self._ids_path_by_span_id.pop(span_id_hex, None)
             self._name_path_by_span_id.pop(span_id_hex, None)
-        super().on_end(self._redacted(span) if self._redact else span)
+        super().on_end(_encodable(self._redacted(span) if self._redact else span))
 
     def _redacted(self, span) -> ReadableSpan:
         # Only traceroot's exporter gets this copy; other processors see the original span.

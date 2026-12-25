@@ -9,17 +9,22 @@ Covers:
   - SDK name/version attributes are stamped on every recording span
   - Non-recording spans are silently skipped (no attributes, no map entries)
   - redact rewrites a copy for export, keeps traceroot.* keys, and fails closed
+  - a status message the OTLP encoder can't encode doesn't lose the export batch
 """
 
 import pytest
 from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from opentelemetry.sdk.trace import SpanLimits, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
+from opentelemetry.trace import Link, NonRecordingSpan, SpanContext, Status, StatusCode, TraceFlags
 
+from traceroot import decorators, observe
 from traceroot.constants import SDK_NAME, SDK_VERSION
 from traceroot.span_attributes import SpanAttributes
+from traceroot.transport import span_processor
 from traceroot.transport.span_processor import _REDACTABLE_KEYS, TracerootSpanProcessor
 
 # ── Fixture ────────────────────────────────────────────────────────────────────
@@ -641,3 +646,141 @@ def test_every_traceroot_key_is_classified():
     defined = {v for k, v in vars(SpanAttributes).items() if k.isupper()}
     assert _REDACTABLE_KEYS.isdisjoint(_BOOKKEEPING_KEYS)
     assert defined == _REDACTABLE_KEYS | _BOOKKEEPING_KEYS
+
+
+# ── export ─────────────────────────────────────────────────────────────────────
+# A lone surrogate (str(exc), text decoded with surrogateescape) can't be encoded as UTF-8, and the
+# OTLP exporter encodes a batch at once: one such name or status message used to lose every span.
+_LATIN1_NAME = b"caf\xe9".decode("utf-8", "surrogateescape")  # a Latin-1 file name, read as UTF-8
+
+
+@pytest.fixture
+def encoded(monkeypatch):
+    """Spans as traceroot's exporter sends them, encoded with the real OTLP encoder."""
+    exported = []
+
+    class EncodingExporter(SpanExporter):
+        def __init__(self, **kwargs):
+            pass
+
+        def export(self, spans):
+            request = ExportTraceServiceRequest.FromString(encode_spans(spans).SerializeToString())
+            exported.extend(
+                s for rs in request.resource_spans for ss in rs.scope_spans for s in ss.spans
+            )
+            return SpanExportResult.SUCCESS
+
+    monkeypatch.setattr(span_processor, "OTLPSpanExporter", EncodingExporter)
+    return exported
+
+
+def _provider(redact=None, **limits):
+    provider = TracerProvider(span_limits=SpanLimits(**limits))
+    provider.add_span_processor(
+        TracerootSpanProcessor(api_key="test-key", host_url="http://localhost:9999", redact=redact)
+    )
+    return provider
+
+
+@pytest.mark.parametrize("redact", [None, lambda a: a], ids=["plain", "redacted"])
+def test_lone_surrogate_in_status_message_does_not_lose_the_batch(encoded, redact):
+    provider = _provider(redact)
+    tracer = provider.get_tracer("test")
+    with tracer.start_as_current_span("ok"):
+        pass
+    with tracer.start_as_current_span("failed") as span:
+        span.set_status(Status(StatusCode.ERROR, "no such user: \ud800"))
+    provider.shutdown()
+    by_name = {s.name: s for s in encoded}
+    assert {name: s.status.message for name, s in by_name.items()} == {
+        "ok": "",
+        "failed": "no such user: \\ud800",
+    }
+    assert [a.key for a in by_name["failed"].attributes] == [
+        a.key for a in by_name["ok"].attributes
+    ]
+
+
+def test_lone_surrogate_in_span_or_event_name_does_not_lose_the_batch(encoded):
+    provider = _provider()
+    tracer = provider.get_tracer("test")
+    with tracer.start_as_current_span("ok"):
+        pass
+    with tracer.start_as_current_span(f"open {_LATIN1_NAME}") as span:
+        span.add_event(f"retry {_LATIN1_NAME}")
+    provider.shutdown()
+    assert {s.name: [e.name for e in s.events] for s in encoded} == {
+        "ok": [],
+        "open caf\\udce9": ["retry caf\\udce9"],
+    }
+
+
+def test_lone_surrogate_in_span_name_keeps_the_path(encoded):
+    provider = _provider()
+    tracer = provider.get_tracer("test")
+    with tracer.start_as_current_span(f"open {_LATIN1_NAME}"), tracer.start_as_current_span("read"):
+        pass
+    provider.shutdown()
+    paths = {
+        s.name: [v.string_value for v in a.value.array_value.values]
+        for s in encoded
+        for a in s.attributes
+        if a.key == "traceroot.span.path"
+    }
+    assert paths == {
+        "open caf\\udce9": ["open caf\\udce9"],
+        "read": ["open caf\\udce9", "read"],
+    }
+
+
+def test_span_without_a_name_still_ends(encoded):
+    provider = _provider()
+    span = provider.get_tracer("test").start_span(None)
+    span.add_event(None)
+    span.set_status(Status(StatusCode.ERROR, "no such user: \ud800"))
+    span.end()
+    provider.shutdown()
+    assert [s.status.message for s in encoded] == ["no such user: \\ud800"]
+    # Whatever it is handed, the export copy never raises into span.end().
+    unexpected = object()
+    assert span_processor._encodable(unexpected) is unexpected
+
+
+@pytest.mark.parametrize("event", ["second", f"retry {_LATIN1_NAME}"], ids=["kept", "escaped"])
+def test_escaped_copy_keeps_dropped_counts(encoded, event):
+    provider = _provider(max_span_attributes=4, max_events=1, max_links=1)
+    tracer = provider.get_tracer("test")
+    other = SpanContext(trace_id=1, span_id=1, is_remote=False)
+    with tracer.start_as_current_span("open \udce9", links=[Link(other), Link(other)]) as span:
+        span.set_attribute("extra", 1)  # traceroot sets 4 at start
+        span.add_event("first")
+        span.add_event(event)
+    provider.shutdown()
+    [exported] = encoded
+    assert exported.name == "open \\udce9"
+    assert exported.dropped_attributes_count == 1
+    assert exported.dropped_events_count == 1
+    assert exported.dropped_links_count == 1
+
+
+def test_observe_error_with_lone_surrogate_does_not_lose_the_batch(encoded, monkeypatch):
+    provider = _provider()
+    monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
+    monkeypatch.setattr(decorators, "_ensure_initialized", lambda: None)
+
+    @observe()
+    def greet():
+        return "hi"
+
+    @observe()
+    def find_user(name):
+        raise LookupError(f"no such user: {name}")
+
+    greet()
+    with pytest.raises(LookupError):
+        find_user("\ud800")
+    provider.shutdown()
+    by_name = {s.name: s for s in encoded}
+    assert sorted(by_name) == ["find_user", "greet"]
+    assert "no such user: \\ud800" in by_name["find_user"].status.message
+    assert {e.name for e in by_name["find_user"].events} == {"exception"}
