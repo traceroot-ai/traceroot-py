@@ -10,7 +10,8 @@ scorer's ``key``. Parity with traceroot-ts/tests/eval-evaluation-key.test.ts.
 
 from __future__ import annotations
 
-from traceroot.eval import Dataset, EvalCase, evaluate
+from traceroot.eval import Dataset, EvalCase, EvalRunResult, evaluate
+from traceroot.eval import platform as platform_mod
 from traceroot.eval.platform import PlatformTransport
 
 
@@ -101,3 +102,73 @@ class TestEvaluateThreadsTheKey:
             evaluation_key="from-the-call",
         )
         assert t.register_body["evaluation_key"] == "from-the-transport"
+
+
+def _capture_upload_transport(monkeypatch) -> list[dict]:
+    """Patch the transport ``upload()`` builds internally so a test can inspect the
+    re-registration body it puts on the wire. Returns the list of registration bodies sent."""
+    bodies: list[dict] = []
+
+    class _UploadCapture(_Recording):
+        def __init__(self, dataset_id, **kwargs):
+            super().__init__(dataset_id, api_key="tr-x", host_url="https://h", **kwargs)
+
+        def _request(self, method, path, body=None):
+            if path == "/api/v1/public/evaluation-runs":
+                bodies.append(body)
+            return super()._request(method, path, body)
+
+    monkeypatch.setattr(platform_mod, "PlatformTransport", _UploadCapture)
+    return bodies
+
+
+class TestReuploadKeepsTheIdentity:
+    """Regression (traceroot-ai/traceroot#3656): a run saved and re-uploaded through
+    ``EvalRunResult.load(...).upload()`` re-registered under the display name and the default
+    environment instead of the identity it ran under. The platform resolves ``evaluation_key``
+    before looking up ``client_run_id`` within that evaluation, so the retry landed in a
+    different evaluation history under the same idempotency key."""
+
+    def test_reupload_sends_the_original_key_environment_and_run_id(self, monkeypatch, tmp_path):
+        result = evaluate(
+            name="City lookup",
+            dataset=_ds(),
+            task=lambda x: x,
+            scorers=[lambda ctx: 1.0],
+            # An explicit transport's own environment is what registration sends (the engine has
+            # no environment seam onto a caller transport); "staging" here stands in for the
+            # environment the auto-built transport would get from evaluate(environment=...).
+            transport=_transport(environment="staging"),
+            evaluation_key="capitals-ci",
+        )
+        artifact = tmp_path / "run.json"
+        result.save(str(artifact))
+
+        bodies = _capture_upload_transport(monkeypatch)
+        EvalRunResult.load(str(artifact)).upload()
+
+        (body,) = bodies
+        assert body["evaluation_key"] == "capitals-ci"
+        assert body["environment"] == "staging"
+        assert body["client_run_id"] == result.local_run_id
+
+    def test_reupload_without_a_key_still_falls_back_to_the_name(self, monkeypatch, tmp_path):
+        """A run with no explicit key keeps the pre-existing grouping: name as key, the
+        ``evaluation`` environment -- identical wire values on registration and re-upload."""
+        result = evaluate(
+            name="City lookup",
+            dataset=_ds(),
+            task=lambda x: x,
+            scorers=[lambda ctx: 1.0],
+            transport=_transport(),
+        )
+        artifact = tmp_path / "run.json"
+        result.save(str(artifact))
+
+        bodies = _capture_upload_transport(monkeypatch)
+        EvalRunResult.load(str(artifact)).upload()
+
+        (body,) = bodies
+        assert body["evaluation_key"] == "City lookup"
+        assert body["environment"] == "evaluation"
+        assert body["client_run_id"] == result.local_run_id
