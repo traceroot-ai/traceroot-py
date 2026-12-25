@@ -15,15 +15,30 @@ from typing import Any
 
 from openinference.instrumentation import suppress_tracing
 from opentelemetry import trace as otel_trace
+from opentelemetry.context import (
+    _SUPPRESS_INSTRUMENTATION_KEY,
+    attach,
+    create_key,
+    detach,
+    get_current,
+    get_value,
+    set_value,
+)
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
     Compression,
     OTLPSpanExporter,
 )
 from opentelemetry.instrumentation.utils import is_instrumentation_enabled
-from opentelemetry.sdk.trace import Event, ReadableSpan
+from opentelemetry.sdk.trace import (
+    Event,
+    ReadableSpan,
+    SpanProcessor,
+    SynchronousMultiSpanProcessor,
+)
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
-from opentelemetry.trace import Span, Status
+from opentelemetry.trace import NonRecordingSpan, Span, Status
+from wrapt import wrap_function_wrapper
 
 from traceroot.constants import (
     DEFAULT_FLUSH_AT,
@@ -153,17 +168,185 @@ def redact_attributes(redact: Redact, attrs: Mapping[str, Any] | None) -> dict[s
 # covered. It reads the AMBIENT context, which is what we want: the engine sets the flag ambiently for
 # the run, so a caller passing an explicit parent Context (as the engine does for its per-case roots)
 # cannot step around the gate. Same ambient read OpenInference's own tracer does.
+#
+# Alongside the flag, the run sets traceroot's own local-run marker. The flag is what instrumentors
+# honour; the marker is what the sampler and the processor below honour. They differ only inside an
+# eval usage scope (allow_local_capture), where the flag is lifted so the integrations build the LLM
+# spans the usage collector counts, on a provider that exports nothing, while the marker keeps
+# every traceroot exporter dropping them.
+_LOCAL_EVAL_RUN_KEY = create_key("traceroot-local-eval-run")
+# Set inside a local run's usage scope, where only the capture provider records.
+_LOCAL_CAPTURE_KEY = create_key("traceroot-local-capture")
 
 
-def mark_local_eval_run():
+@contextmanager
+def mark_local_eval_run() -> Iterator[None]:
     """Suppress tracing for the current context for the duration of a ``local=True`` eval run.
 
-    Returns OpenInference's ``suppress_tracing`` context manager, which sets OTel's tracing
-    suppression flag -- the Python counterpart of the TS SDK's ``suppressTracing(context.active())``.
-    Context-scoped, so it follows asyncio tasks and any worker whose context is copied in, and a
-    concurrent *reported* run in its own context is untouched.
+    Sets OTel's tracing suppression flag through OpenInference's ``suppress_tracing`` -- the Python
+    counterpart of the TS SDK's ``suppressTracing(context.active())`` -- plus traceroot's local-run
+    marker. Context-scoped, so it follows asyncio tasks and any worker whose context is copied in,
+    and a concurrent *reported* run in its own context is untouched.
     """
-    return suppress_tracing()
+    token = attach(set_value(_LOCAL_EVAL_RUN_KEY, True))
+    try:
+        with suppress_tracing():
+            yield
+    finally:
+        detach(token)
+
+
+def in_local_eval_run() -> bool:
+    """True when the current context belongs to a local eval run (or tracing is suppressed)."""
+    return not is_instrumentation_enabled() or bool(get_value(_LOCAL_EVAL_RUN_KEY))
+
+
+@contextmanager
+def allow_local_capture() -> Iterator[None]:
+    """Lift the tracing suppression flag inside a local eval run, for the capture provider alone.
+
+    Only for an eval usage scope. Instrumentors build their spans again, but for the block only the
+    provider given to :func:`build_local_spans_only_on` records: a span started on any other
+    OpenTelemetry SDK provider's tracer is non-recording, and every SDK log record and synchronous
+    metric measurement (counter, up-down counter, histogram, gauge) is dropped. That holds for a
+    provider the app makes inside the block too. The capture provider's spans, in the block or
+    not, reach traceroot's own span processors alone (see :class:`CaptureSpanProcessors`). The
+    local-run marker stays set, so the sampler and processor below still drop any span bound for a
+    traceroot exporter. OpenTelemetry's older spelling of the flag stays set, so the instrumentors
+    that read it through ``is_instrumentation_enabled``, such as HTTP and database clients', build
+    nothing, as without capture.
+
+    Outside a local run it lifts the flag and changes nothing else.
+    """
+    context = get_current()
+    if get_value(_LOCAL_EVAL_RUN_KEY):
+        _guard_the_sdk()
+        context = set_value("suppress_instrumentation", True, context)
+        context = set_value(_LOCAL_CAPTURE_KEY, True, context)
+    token = attach(set_value(_SUPPRESS_INSTRUMENTATION_KEY, False, context))
+    try:
+        yield
+    finally:
+        detach(token)
+
+
+# The span processor of the provider a local run counts LLM usage on. A tracer holds its provider's
+# span processor, not the provider, so that is what tells one provider's tracers from another's.
+_capture_processor: Any = None
+_guards_lock = threading.Lock()
+_guarded = False
+
+
+def build_local_spans_only_on(provider: Any) -> None:
+    """Make ``provider`` the one whose tracers record spans in a local run's usage scopes (see
+    :func:`allow_local_capture`)."""
+    global _capture_processor
+    _capture_processor = provider._active_span_processor
+
+
+def _guard_the_sdk() -> None:
+    """Patch the SDK's tracer, logger and synchronous instruments, once, so that a local run's usage
+    scope records nothing but the capture provider's spans."""
+    global _guarded
+    if _guarded:
+        return
+    with _guards_lock:
+        if _guarded:
+            return
+        from opentelemetry.sdk import metrics
+        from opentelemetry.sdk.trace import Tracer
+
+        wrap_function_wrapper(Tracer, "start_span", _start_span)
+        wrap_function_wrapper(sdk_logs().Logger, "emit", _dropped)
+        for instrument, method in (
+            (metrics.Counter, "add"),
+            (metrics.UpDownCounter, "add"),
+            (metrics.Histogram, "record"),
+            (metrics._Gauge, "set"),
+        ):
+            wrap_function_wrapper(instrument, method, _dropped)
+        _guarded = True
+
+
+def sdk_logs() -> Any:
+    """OpenTelemetry's SDK logs module: ``opentelemetry.sdk.logs`` from 1.46, ``_logs`` before."""
+    try:
+        from opentelemetry.sdk import logs
+    except ImportError:
+        from opentelemetry.sdk import _logs as logs
+    return logs
+
+
+def _start_span(wrapped: Callable[..., Any], instance: Any, args: Any, kwargs: Any) -> Any:
+    """In a local run's usage scope, a tracer of any provider but the capture one returns a
+    non-recording span with the context of the span it would have had as parent, so the spans
+    started beneath it keep their place."""
+    if not get_value(_LOCAL_CAPTURE_KEY) or instance.span_processor is _capture_processor:
+        return wrapped(*args, **kwargs)
+    return NonRecordingSpan(_parent(*args, **kwargs).get_span_context())
+
+
+def _parent(name: str, context: Any = None, *args: Any, **kwargs: Any) -> Span:
+    return otel_trace.get_current_span(context)
+
+
+def _dropped(wrapped: Callable[..., Any], instance: Any, args: Any, kwargs: Any) -> Any:
+    """In a local run's usage scope, drop the log record or the measurement."""
+    if get_value(_LOCAL_CAPTURE_KEY):
+        return None
+    return wrapped(*args, **kwargs)
+
+
+# True while traceroot adds its own span processors to a capture provider.
+_adding_traceroot_processors: ContextVar[bool] = ContextVar(
+    "traceroot_adding_span_processors", default=False
+)
+
+
+@contextmanager
+def traceroot_processors() -> Iterator[None]:
+    """Mark the span processors added to a capture provider in this block as traceroot's own (see
+    :class:`CaptureSpanProcessors`)."""
+    token = _adding_traceroot_processors.set(True)
+    try:
+        yield
+    finally:
+        _adding_traceroot_processors.reset(token)
+
+
+class CaptureSpanProcessors(SynchronousMultiSpanProcessor):
+    """The span processors of the provider an evaluation runner counts LLM usage on.
+
+    That provider exists only in a process where the runner armed usage capture, and only for the
+    usage collector, so every one of its spans reaches only the processors added inside
+    :func:`traceroot_processors`: the collector, and those traceroot's integrations add to reshape
+    spans for it. Any other processor added to it gets no span at all, only ``force_flush`` and
+    ``shutdown``. A library that adds its exporter to the global provider on first use does that,
+    and in a local run the global provider is this one.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._traceroot_lock = threading.Lock()
+        self._traceroot: tuple[SpanProcessor, ...] = ()
+
+    def add_span_processor(self, span_processor: SpanProcessor) -> None:
+        if _adding_traceroot_processors.get():
+            with self._traceroot_lock:
+                self._traceroot += (span_processor,)
+        super().add_span_processor(span_processor)
+
+    def on_start(self, span: Any, parent_context: Any = None) -> None:
+        for processor in self._traceroot:
+            processor.on_start(span, parent_context=parent_context)
+
+    def _on_ending(self, span: Any) -> None:
+        for processor in self._traceroot:
+            processor._on_ending(span)
+
+    def on_end(self, span: ReadableSpan) -> None:
+        for processor in self._traceroot:
+            processor.on_end(span)
 
 
 # Anthropic's SDK (>=1.14.0) starts a span of its own for each API call, on the global tracer
@@ -192,7 +375,7 @@ def mark_recorded_by(span: Span | None) -> Iterator[None]:
         _recording_span.reset(token)
 
 
-def _is_duplicate_native_span(span: ReadableSpan) -> bool:
+def is_duplicate_native_span(span: ReadableSpan) -> bool:
     recording = _recording_span.get()
     # A call whose integration span is not recorded keeps its native span: it is the only record.
     if recording is None or not recording.is_recording():
@@ -206,8 +389,9 @@ def _is_duplicate_native_span(span: ReadableSpan) -> bool:
 class LocalEvalSampler(Sampler):
     """Makes OTel-Python honour the tracing-suppression flag that OTel-JS honours natively.
 
-    Delegates to the provider's real sampler unless tracing is suppressed for this context, in
-    which case the span is DROPped and OTel returns a NonRecordingSpan.
+    Delegates to the provider's real sampler unless tracing is suppressed for this context or it
+    belongs to a local eval run, in which case the span is DROPped and OTel returns a
+    NonRecordingSpan.
     """
 
     def __init__(self, inner: Sampler):
@@ -223,7 +407,7 @@ class LocalEvalSampler(Sampler):
         links=None,
         trace_state=None,
     ) -> SamplingResult:
-        if not is_instrumentation_enabled():
+        if in_local_eval_run():
             return SamplingResult(Decision.DROP, None, trace_state)
         return self._inner.should_sample(
             parent_context, trace_id, name, kind, attributes, links, trace_state
@@ -349,7 +533,7 @@ class TracerootSpanProcessor(BatchSpanProcessor):
     def on_start(self, span, parent_context=None):
         if self._shut_down:
             return
-        if not is_instrumentation_enabled() or _is_duplicate_native_span(span):
+        if in_local_eval_run() or is_duplicate_native_span(span):
             with self._paths_lock:
                 self._local_eval_span_ids[span.context.span_id] = None
             return
