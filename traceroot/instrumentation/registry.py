@@ -206,7 +206,7 @@ def initialize_integrations(
         List of Integration values that were successfully instrumented.
     """
     instrumented: list[Integration] = []
-    messages_hidden = False
+    hidden: list[str] = []
 
     for instrument in integrations:
         entry = _BUILTIN_REGISTRY[instrument]
@@ -246,7 +246,8 @@ def initialize_integrations(
             if entry.hide_messages and not shared_provider:
                 config = _hide_messages_config()
                 instrumentor.instrument(tracer_provider=tracer_provider, config=config)
-                messages_hidden |= bool(config.hide_input_messages or config.hide_output_messages)
+                if config.hide_input_messages or config.hide_output_messages:
+                    hidden.append(instrument.value)
             else:
                 instrumentor.instrument(tracer_provider=tracer_provider)
             logger.info("Instrumented %s via %s", instrument.value, entry.module_path)
@@ -254,11 +255,14 @@ def initialize_integrations(
         except Exception:
             logger.warning("Failed to instrument %s", instrument.value, exc_info=True)
 
-    if messages_hidden:
+    if hidden:
         logger.info(
-            "traceroot: LLM spans leave out llm.input_messages.* and llm.output_messages.*, which "
-            "input.value and output.value already cover. If another exporter needs them, set "
-            "OPENINFERENCE_HIDE_INPUT_MESSAGES=false and OPENINFERENCE_HIDE_OUTPUT_MESSAGES=false."
+            "traceroot: %s LLM spans leave out OpenInference's per-message attributes "
+            "(llm.input_messages.*, llm.output_messages.*); input.value and output.value hold the "
+            "same messages. To keep them for another exporter, set "
+            "OPENINFERENCE_HIDE_INPUT_MESSAGES=false and OPENINFERENCE_HIDE_OUTPUT_MESSAGES=false "
+            "before traceroot.initialize().",
+            ", ".join(hidden),
         )
 
     return instrumented
