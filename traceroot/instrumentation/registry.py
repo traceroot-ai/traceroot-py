@@ -129,7 +129,7 @@ _BUILTIN_REGISTRY: dict[Integration, InstrumentorEntry] = {
     ),
     Integration.GOOGLE_ADK: InstrumentorEntry(
         package="google-adk",
-        module_path="traceroot.instrumentation.google_adk",
+        module_path="openinference.instrumentation.google_adk",
         class_name="GoogleADKInstrumentor",
     ),
     Integration.MISTRAL: InstrumentorEntry(
@@ -206,7 +206,6 @@ def spans_reach(integration: Integration, providers: Container[Any]) -> bool:
     if integration is Integration.CLAUDE_AGENT_SDK:
         return True  # traceroot's own wrapper, which nothing else installs
     instrumentor = getattr(importlib.import_module(entry.module_path), entry.class_name)()
-    instrumentor = getattr(instrumentor, "openinference", instrumentor)
     if getattr(instrumentor, "is_instrumented_by_opentelemetry", True) is False:
         return False
     provider = _provider_of.get(type(instrumentor))

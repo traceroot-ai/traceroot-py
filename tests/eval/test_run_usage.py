@@ -1734,11 +1734,11 @@ class TestClientWiring:
             assert self._captures(enabled) is False
 
     def test_google_adk_reports_what_its_openinference_instrumentor_does(self):
-        adk = pytest.importorskip("traceroot.instrumentation.google_adk")
+        adk = pytest.importorskip("openinference.instrumentation.google_adk")
         reaches = partial(registry.spans_reach, Integration.GOOGLE_ADK)
-        with patch.object(adk._OIInstrumentor, "_is_instrumented_by_opentelemetry", False):
+        with patch.object(adk.GoogleADKInstrumentor, "_is_instrumented_by_opentelemetry", False):
             assert reaches([]) is False
-        private, instrumentor = TracerProvider(), adk._OIInstrumentor
+        private, instrumentor = TracerProvider(), adk.GoogleADKInstrumentor
         with (
             patch.object(instrumentor, "_is_instrumented_by_opentelemetry", True),
             patch.dict(registry._provider_of, {instrumentor: private}),
