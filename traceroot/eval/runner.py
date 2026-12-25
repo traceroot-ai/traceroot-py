@@ -706,10 +706,12 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
                 registered.get("local_run_id"),
                 registered.get("run_id"),
                 registered.get("upload_state"),
-                # The engine's own setting: a reported run keeps the Evaluation's local=.
-                usage_captured=eval_usage.capture_active(
-                    local=bool(run_kwargs.get("local", evaluation.local))
-                ),
+                # A finished case has usage only if the run captured it; capture_active can say
+                # otherwise by now, once the task has made a provider of its own. With no case
+                # finished, ask it, with the engine's own setting: a reported run keeps the
+                # Evaluation's local=.
+                usage_captured=any(item.usage is not None for item in collected)
+                or eval_usage.capture_active(local=bool(run_kwargs.get("local", evaluation.local))),
             )
 
     status = _run_status(result, cancelled=cancelled)

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import gc
 import json
 import math
 import threading
@@ -27,9 +28,15 @@ from typing import Any
 from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.sdk.trace import SpanProcessor
+from wrapt import wrap_function_wrapper
 
 from traceroot.span_attributes import SpanAttributes
-from traceroot.transport.span_processor import allow_local_capture, is_duplicate_native_span
+from traceroot.transport.span_processor import (
+    allow_local_capture,
+    is_duplicate_native_span,
+    sdk_logs,
+    traceroot_processors,
+)
 
 # Attribute names, first valid one wins per field (never summed across conventions). They are the
 # ones TraceRoot reads, in its order, less the ``ai.usage.*`` names only the Vercel AI SDK (a
@@ -394,9 +401,10 @@ def scope(case: CaseUsage | None, role: str) -> Iterator[None]:
     scope is in the OpenTelemetry context too, so a thread that carries over only that context, such
     as one under OpenTelemetry's threading instrumentor, attributes its spans the same way.
 
-    In a local run the block also lets instrumentation build spans again: the run suppresses
-    tracing, so without this the integrations would never create the LLM spans counted here. The
-    local-run marker stays set, so nothing started in the block can reach a traceroot exporter.
+    In a local run the block also lets instrumentation build spans again, on the capture provider
+    alone: the run suppresses tracing, so without this the integrations would never create the LLM
+    spans counted here. Nothing started in the block reaches another provider or a traceroot
+    exporter (see ``allow_local_capture``).
     """
     if case is None:
         yield
@@ -537,7 +545,102 @@ def attach(provider: Any) -> None:
         if provider in _attached:
             return
         _attached.add(provider)
-    provider.add_span_processor(collector())
+    with traceroot_processors():
+        provider.add_span_processor(collector())
+
+
+# =============================================================================
+# The process's OpenTelemetry pipelines
+# =============================================================================
+# Every OpenTelemetry SDK tracer, logger and meter provider in the process, subclasses included:
+# those already made when capture is first armed, found by one scan of the objects the garbage
+# collector tracks, and each one made after, recorded by the SDK class's constructor. A provider
+# shut down from then on is recorded by the SDK class's ``shutdown``; of those shut down before, only
+# a meter provider says so. One no longer referenced anywhere drops out once it is collected. One
+# with nowhere to send what it records (no span or log record processor, no metric reader) is
+# left out when providers are counted: given one later, in a usage scope it still records nothing.
+_providers_lock = threading.RLock()
+_providers: weakref.WeakSet[Any] = weakref.WeakSet()
+_shut_down: weakref.WeakSet[Any] = weakref.WeakSet()
+_hooked = False
+_scanned = False
+
+
+def _provider_classes() -> tuple[type, ...]:
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.trace import TracerProvider
+
+    return TracerProvider, sdk_logs().LoggerProvider, MeterProvider
+
+
+def _track_providers() -> None:
+    global _hooked, _scanned
+    with _providers_lock:
+        if not _hooked:
+            for cls in _provider_classes():
+                wrap_function_wrapper(cls, "__init__", _made)
+                wrap_function_wrapper(cls, "shutdown", _stopped)
+            _hooked = True
+        if not _scanned:
+            kinds = _subclasses(_provider_classes())
+            _providers.update(obj for obj in gc.get_objects() if type(obj) in kinds)
+            _scanned = True
+
+
+def _made(wrapped: Any, instance: Any, args: Any, kwargs: Any) -> None:
+    wrapped(*args, **kwargs)
+    with _providers_lock:
+        _providers.add(instance)
+
+
+def _stopped(wrapped: Any, instance: Any, args: Any, kwargs: Any) -> Any:
+    try:
+        return wrapped(*args, **kwargs)
+    finally:
+        with _providers_lock:
+            _shut_down.add(instance)
+
+
+def _subclasses(classes: Iterable[type]) -> set[type]:
+    found: set[type] = set()
+    pending = list(classes)
+    while pending:
+        cls = pending.pop()
+        if cls not in found:
+            found.add(cls)
+            pending.extend(cls.__subclasses__())
+    return found
+
+
+def _other_providers(provider: Any) -> list[Any]:
+    """The process's OpenTelemetry SDK providers other than ``provider`` that can export, less those
+    known to be shut down (see above)."""
+    from opentelemetry.sdk.metrics import MeterProvider
+
+    _track_providers()
+    with _providers_lock:
+        others = [p for p in _providers if p is not provider and p not in _shut_down]
+    return [
+        p
+        for p in others
+        if _can_export(p) and not (isinstance(p, MeterProvider) and p._shutdown is True)
+    ]
+
+
+def _can_export(provider: Any) -> bool:
+    """Whether ``provider`` has a span or log record processor, or a metric reader. A provider whose
+    internals aren't the SDK's known ones counts as one that can."""
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.trace import TracerProvider
+
+    if isinstance(provider, MeterProvider):
+        consumer = getattr(provider, "_measurement_consumer", None)
+        return bool(getattr(consumer, "_reader_storages", True))
+    if isinstance(provider, TracerProvider):
+        processors = getattr(provider, "_active_span_processor", None)
+        return getattr(processors, "_span_processors", None) != ()
+    processors = getattr(provider, "_multi_log_record_processor", None)
+    return getattr(processors, "_log_record_processors", None) != ()
 
 
 @contextlib.contextmanager
@@ -545,6 +648,7 @@ def armed() -> Iterator[None]:
     """Capture usage for the evaluations run in this block. A client initialized inside it adds
     the collector to its provider; one already running gets it now."""
     global _armed_depth
+    _track_providers()
     _armed_depth += 1
     try:
         import traceroot
@@ -562,11 +666,21 @@ def armed() -> Iterator[None]:
 
 def start_capture(local: bool) -> bool:
     """Called as a run starts, once the evaluation and the app have set up what they need. Returns
-    ``capture_active``."""
+    ``capture_active``.
+
+    A local run's capture starts only when no other OpenTelemetry SDK provider that can export is in
+    the process (see ``capture_active``). Otherwise the capture provider isn't made the global one
+    either, and the run is left as without usage capture.
+    """
     import traceroot
 
     client = getattr(traceroot, "_client", None)
-    if local and is_armed() and client is not None:
+    if (
+        local
+        and is_armed()
+        and client is not None
+        and not _other_providers(getattr(client, "_provider", None))
+    ):
         client.start_usage_capture()
     return capture_active(local)
 
@@ -579,8 +693,12 @@ def capture_active(local: bool) -> bool:
 
     A local run suppresses tracing, which stops the integrations from building spans. The
     suppression is lifted inside a usage scope only when the client exports nothing (it built a
-    provider just for the collector) and that provider is the global one, so no other provider
-    receives the spans. Any other local setup reports usage as not captured.
+    provider just for the collector), that provider is the global one, and no other OpenTelemetry
+    SDK tracer, logger or meter provider that can export is in the process (``_other_providers``:
+    one counts until it is shut down, and a tracer or logger provider shut down before capture was
+    first armed still counts). Otherwise lifting it would let the app's own instrumentors send its
+    pipeline the run's spans, log records and measurements; the run stays suppressed instead, as
+    without capture, and its usage is reported as not captured.
     """
     if not is_armed():
         return False
@@ -598,7 +716,9 @@ def capture_active(local: bool) -> bool:
     if not all(spans_reach(integration, _attached) for integration in client._instrumented):
         return False
     if local:
-        return bool(getattr(client, "_capture_only", False)) and (
-            trace.get_tracer_provider() is provider
+        return (
+            bool(getattr(client, "_capture_only", False))
+            and trace.get_tracer_provider() is provider
+            and not _other_providers(provider)
         )
     return True

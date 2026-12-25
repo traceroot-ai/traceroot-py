@@ -251,20 +251,24 @@ class TracerootClient:
         API key and no network call. It takes effect when a run starts (``start_usage_capture``).
 
         It counts every call whatever the environment says about sampling, and a long conversation
-        can't push a call's token counts off its span.
+        can't push a call's token counts off its span. A span processor that anything but traceroot
+        adds to it gets no span (``CaptureSpanProcessors``).
         """
         from traceroot.instrumentation.registry import USES_GLOBAL_PROVIDER, initialize_integrations
+        from traceroot.transport.span_processor import CaptureSpanProcessors, traceroot_processors
 
         unlimited = SpanLimits.UNSET
         self._provider = TracerProvider(
             sampler=ALWAYS_ON,
             span_limits=SpanLimits(max_attributes=unlimited, max_span_attributes=unlimited),
+            active_span_processor=CaptureSpanProcessors(),
         )
         self._capture_only = True
-        self._instrumented = initialize_integrations(
-            tracer_provider=self._provider,
-            integrations=[i for i in self._integrations or [] if i not in USES_GLOBAL_PROVIDER],
-        )
+        with traceroot_processors():
+            self._instrumented = initialize_integrations(
+                tracer_provider=self._provider,
+                integrations=[i for i in self._integrations or [] if i not in USES_GLOBAL_PROVIDER],
+            )
 
     def start_usage_capture(self) -> None:
         """As a local run starts, make the capture provider the global one, so @observe spans (an
@@ -276,17 +280,21 @@ class TracerootClient:
         """
         from traceroot.eval import usage
         from traceroot.instrumentation.registry import USES_GLOBAL_PROVIDER, initialize_integrations
-        from traceroot.transport.span_processor import build_local_spans_only_on
+        from traceroot.transport.span_processor import (
+            build_local_spans_only_on,
+            traceroot_processors,
+        )
 
         if not self._capture_only or not isinstance(
             trace.get_tracer_provider(), trace.ProxyTracerProvider
         ):
             return
         trace.set_tracer_provider(self._provider)
-        self._instrumented += initialize_integrations(
-            tracer_provider=self._provider,
-            integrations=[i for i in self._integrations or [] if i in USES_GLOBAL_PROVIDER],
-        )
+        with traceroot_processors():
+            self._instrumented += initialize_integrations(
+                tracer_provider=self._provider,
+                integrations=[i for i in self._integrations or [] if i in USES_GLOBAL_PROVIDER],
+            )
         build_local_spans_only_on(self._provider)
         usage.attach(self._provider)
 

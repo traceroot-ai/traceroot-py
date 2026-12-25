@@ -4,12 +4,15 @@ artifacts and events, client wiring, and the runner end to end (local and captur
 import asyncio
 import contextlib
 import contextvars
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 import threading
 import time
+import weakref
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,8 +26,15 @@ from openinference.instrumentation.anthropic import AnthropicInstrumentor
 from openinference.instrumentation.openai import OpenAIInstrumentor
 from opentelemetry import context as otel_context
 from opentelemetry import trace
+from opentelemetry._logs import LogRecord
+from opentelemetry._logs import _internal as logs_api
 from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, get_value
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.metrics import _internal as metrics_api
+from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
@@ -101,6 +111,33 @@ def tracer(provider):
 
 def _llm(tracer, name="llm", **attrs):
     return tracer.start_as_current_span(name, attributes={KIND: "LLM", **attrs})
+
+
+@pytest.fixture
+def only_providers_made_here(monkeypatch):
+    """Count as the app's only the OpenTelemetry providers made from here on. Other tests leave
+    theirs alive, such as the suite's shared tracer provider (tests/conftest.py)."""
+    monkeypatch.setattr(usage, "_providers", weakref.WeakSet(), raising=False)
+    monkeypatch.setattr(usage, "_scanned", True, raising=False)
+
+
+def _app_logs_and_metrics():
+    """A logger provider and a meter provider of the app's, and what each received."""
+    logs = InMemoryLogRecordExporter()
+    loggers = LoggerProvider()
+    loggers.add_log_record_processor(SimpleLogRecordProcessor(logs))
+    metrics = InMemoryMetricReader()
+    return loggers, logs, MeterProvider(metric_readers=[metrics]), metrics
+
+
+def _points(reader):
+    data = reader.get_metrics_data()
+    return sum(
+        len(metric.data.data_points)
+        for resource in (data.resource_metrics if data else ())
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+    )
 
 
 # =============================================================================
@@ -892,6 +929,133 @@ class TestThreadsWithOnlyTheTracingContext:
 # =============================================================================
 # The local-run guarantees still hold around a usage scope
 # =============================================================================
+# An instrumentor's module: its wrapper checks the suppression flag with ``{suppressed}`` before it
+# builds a span. The wrapper is decorated, as many instrumentors' are, so none of the module's names
+# points at the code that reads the flag.
+_INSTRUMENTOR = """
+{imports}
+
+
+def _with_tracer(func):
+    def with_tracer(tracer):
+        def wrapper(wrapped, *args):
+            return func(tracer, wrapped, *args)
+
+        return wrapper
+
+    return with_tracer
+
+
+@_with_tracer
+def wrap(tracer, wrapped, *args):
+    if {suppressed}:
+        return wrapped(*args)
+    with tracer.start_as_current_span("instrumented", attributes={{"input.value": args[0]}}):
+        return wrapped(*args)
+"""
+
+# The ways instrumentors read the flag: the key, by name or as an attribute of the module that holds
+# it, and opentelemetry-instrumentation's functions that read it, by name or through their module.
+_FLAG_READS = {
+    "key_by_name": (
+        "from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, get_value",
+        "get_value(_SUPPRESS_INSTRUMENTATION_KEY)",
+    ),
+    "key_by_name_from_instrumentation_utils": (
+        "from opentelemetry import context as context_api\n"
+        "from opentelemetry.instrumentation.utils import _SUPPRESS_INSTRUMENTATION_KEY",
+        "context_api.get_value(_SUPPRESS_INSTRUMENTATION_KEY)",
+    ),
+    "key_from_the_context_module": (
+        "from opentelemetry import context as context_api",
+        "context_api.get_value(context_api._SUPPRESS_INSTRUMENTATION_KEY)",
+    ),
+    "key_from_the_context_module_imported_as": (
+        "import opentelemetry.context as context_api",
+        "context_api.get_value(context_api._SUPPRESS_INSTRUMENTATION_KEY)",
+    ),
+    "key_by_its_full_path": (
+        "import opentelemetry.context",
+        "opentelemetry.context.get_value(opentelemetry.context._SUPPRESS_INSTRUMENTATION_KEY)",
+    ),
+    "is_instrumentation_enabled_by_name": (
+        "from opentelemetry.instrumentation.utils import is_instrumentation_enabled",
+        "not is_instrumentation_enabled()",
+    ),
+    "is_instrumentation_enabled_from_its_module": (
+        "from opentelemetry.instrumentation import utils",
+        "not utils.is_instrumentation_enabled()",
+    ),
+    "is_http_instrumentation_enabled_by_name": (
+        "from opentelemetry.instrumentation.utils import is_http_instrumentation_enabled",
+        "not is_http_instrumentation_enabled()",
+    ),
+    "is_http_instrumentation_enabled_by_its_full_path": (
+        "import opentelemetry.instrumentation.utils",
+        "not opentelemetry.instrumentation.utils.is_http_instrumentation_enabled()",
+    ),
+}
+
+# An instrumentor that reads the flag but starts its spans on a tracer named after no module of its
+# own, as Laminar's vendored instrumentors do with "lmnr.tracer".
+_NAMED_ELSEWHERE = """
+from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, get_value
+
+
+def instrument(tracer_provider, wrapped):
+    tracer = tracer_provider.get_tracer("fakelmnr.tracer")
+
+    def instrumented(text):
+        if get_value(_SUPPRESS_INSTRUMENTATION_KEY):
+            return wrapped(text)
+        with tracer.start_as_current_span("anthropic.chat", attributes={"input.value": text}):
+            return wrapped(text)
+
+    return instrumented
+"""
+
+# An instrumentor that reads the flag and records each call as a log event carrying its input and as
+# synchronous metric measurements, as Traceloop's OpenAI instrumentor does. Given no providers, it
+# uses the global ones.
+_EMITTER = """
+from opentelemetry import context as context_api
+from opentelemetry._logs import LogRecord, get_logger
+from opentelemetry.metrics import get_meter
+
+
+def instrument(wrapped, logger_provider=None, meter_provider=None):
+    logger = get_logger(__name__, logger_provider=logger_provider)
+    meter = get_meter(__name__, meter_provider=meter_provider)
+    measurements = [
+        meter.create_counter("calls").add,
+        meter.create_up_down_counter("in_flight").add,
+        meter.create_histogram("duration").record,
+        meter.create_gauge("size").set,
+    ]
+
+    def instrumented(text):
+        if context_api.get_value(context_api._SUPPRESS_INSTRUMENTATION_KEY):
+            return wrapped(text)
+        logger.emit(LogRecord(event_name="gen_ai.user.message", body={"content": text}))
+        for measure in measurements:
+            measure(1, {"model": "m"})
+        return wrapped(text)
+
+    return instrumented
+"""
+
+
+def _module_from_source(tmp_path, monkeypatch, name, source):
+    """Import ``source`` from a file as the module ``name``, as a package's module is loaded."""
+    path = tmp_path / f"{name.rpartition('.')[2]}.py"
+    path.write_text(source)
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setitem(sys.modules, name, module)
+    return module
+
+
 class TestLocalRunGuards:
     def test_lifted_suppression_still_keeps_spans_from_traceroot_exporters(self, provider):
         from opentelemetry.instrumentation.utils import is_instrumentation_enabled
@@ -904,6 +1068,7 @@ class TestLocalRunGuards:
         with patch("traceroot.transport.span_processor.OTLPSpanExporter", return_value=exported):
             traceroot_proc = TracerootSpanProcessor(api_key="k", host_url="http://offline.invalid")
         joined_host.add_span_processor(traceroot_proc)
+        build_local_spans_only_on(provider)
         case = usage.CaseUsage("c", local=True)
         try:
             with mark_local_eval_run():
@@ -970,23 +1135,192 @@ class TestLocalRunGuards:
         assert [span.name for span in exported.get_finished_spans()] == ["later"]
         private.shutdown()
 
-    def test_an_instrumentor_that_never_reads_the_flag_exports_as_ever(self, provider, monkeypatch):
-        # A template engine's, say. Suppressing tracing doesn't stop it, so capture doesn't either.
-        name = "opentelemetry.instrumentation.fake_templates"
-        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    @pytest.mark.parametrize("form", _FLAG_READS)
+    def test_an_instrumentor_exports_nothing_during_a_local_run_however_it_reads_the_flag(
+        self, provider, form, tmp_path, monkeypatch
+    ):
+        imports, suppressed = _FLAG_READS[form]
+        module = _module_from_source(
+            tmp_path,
+            monkeypatch,
+            f"opentelemetry.instrumentation.fake_{form}",
+            _INSTRUMENTOR.format(imports=imports, suppressed=suppressed),
+        )
+        exported = InMemorySpanExporter()
+        private = TracerProvider()
+        private.add_span_processor(SimpleSpanProcessor(exported))
+        app, capture = private.get_tracer(module.__name__), provider.get_tracer("capture")
+        instrumented = module.wrap(app)
+        build_local_spans_only_on(provider)
+        case = usage.CaseUsage("c", local=True)
+
+        # Whether or not its check sees the flag the usage scope lifts, the app's provider gets no
+        # span: not the instrumented call's, with the case's input, nor one started in a captured
+        # call, where the span beneath it keeps its place and the two captured spans are one call.
+        with mark_local_eval_run(), usage.scope(case, usage.TASK):
+            assert instrumented(str.upper, "case input") == "CASE INPUT"
+            with (
+                _llm(capture, "framework"),
+                app.start_as_current_span("app", attributes={KIND: "LLM"}),
+                _llm(capture, "client", **{PROMPT: 3}),
+            ):
+                pass
+        assert exported.get_finished_spans() == ()
+        assert case.take()["task"] == _bucket(llm_calls=1, **_covered(1, input_tokens=3))
+
+        # Outside the local run the app's provider exports as before.
+        assert instrumented(str.upper, "later") == "LATER"
+        assert [span.name for span in exported.get_finished_spans()] == ["instrumented"]
+        private.shutdown()
+
+    def test_an_instrumentor_whose_tracer_is_named_outside_its_package_exports_nothing(
+        self, provider, tmp_path, monkeypatch
+    ):
+        module = _module_from_source(
+            tmp_path,
+            monkeypatch,
+            "fakelmnr.opentelemetry_lib.instrumentation.anthropic",
+            _NAMED_ELSEWHERE,
+        )
+        exported = InMemorySpanExporter()
+        private = TracerProvider()
+        private.add_span_processor(SimpleSpanProcessor(exported))
+        instrumented = module.instrument(private, str.upper)
+        build_local_spans_only_on(provider)
+        case = usage.CaseUsage("c", local=True)
+        with mark_local_eval_run(), usage.scope(case, usage.TASK):
+            assert instrumented("case input") == "CASE INPUT"
+        assert exported.get_finished_spans() == ()
+
+        # Outside the local run the app's provider exports as before.
+        assert instrumented("later") == "LATER"
+        assert [span.name for span in exported.get_finished_spans()] == ["anthropic.chat"]
+        private.shutdown()
+
+    @pytest.mark.parametrize("given", [True, False], ids=["passed-in", "global"])
+    def test_an_instrumentor_sends_the_apps_logs_and_metrics_nothing_during_a_local_run(
+        self, provider, given, tmp_path, monkeypatch
+    ):
+        loggers, logs, meters, metrics = _app_logs_and_metrics()
+        if given:
+            providers = {"logger_provider": loggers, "meter_provider": meters}
+        else:
+            monkeypatch.setattr(logs_api, "_LOGGER_PROVIDER", loggers)
+            monkeypatch.setattr(metrics_api, "_METER_PROVIDER", meters)
+            providers = {}
+        module = _module_from_source(
+            tmp_path, monkeypatch, "opentelemetry.instrumentation.fake_events", _EMITTER
+        )
+        instrumented = module.instrument(str.upper, **providers)
+        build_local_spans_only_on(provider)
+        case = usage.CaseUsage("c", local=True)
+        with mark_local_eval_run(), usage.scope(case, usage.TASK):
+            assert instrumented("case input") == "CASE INPUT"
+        assert logs.get_finished_logs() == ()
+        assert _points(metrics) == 0
+
+        # Outside the local run they record as before: the event, and a point per instrument.
+        assert instrumented("later") == "LATER"
+        assert [log.log_record.body for log in logs.get_finished_logs()] == [{"content": "later"}]
+        assert _points(metrics) == 4
+        loggers.shutdown()
+        meters.shutdown()
+
+    def test_providers_the_app_makes_during_a_usage_scope_get_nothing(self, provider):
+        # An app that sets up its observability on first use, inside the task. Its spans, even
+        # hand-written ones, its log records and its measurements are all dropped there, while the
+        # capture provider counts the run's calls.
+        build_local_spans_only_on(provider)
+        case = usage.CaseUsage("c", local=True)
+        spans = InMemorySpanExporter()
+        with mark_local_eval_run(), usage.scope(case, usage.TASK):
+            tracers = TracerProvider()
+            tracers.add_span_processor(SimpleSpanProcessor(spans))
+            loggers, logs, meters, metrics = _app_logs_and_metrics()
+            with tracers.get_tracer("app").start_as_current_span(
+                "app", attributes={"input.value": "case input"}
+            ):
+                loggers.get_logger("app").emit(LogRecord(body="case input"))
+                meters.get_meter("app").create_counter("calls").add(1)
+                with _llm(provider.get_tracer("capture"), **{PROMPT: 3}):
+                    pass
+        assert spans.get_finished_spans() == ()
+        assert logs.get_finished_logs() == ()
+        assert _points(metrics) == 0
+        assert case.take()["task"] == _bucket(llm_calls=1, **_covered(1, input_tokens=3))
+
+        # Outside the local run they record as ever.
+        tracers.get_tracer("app").start_span("later").end()
+        loggers.get_logger("app").emit(LogRecord(body="later"))
+        meters.get_meter("app").create_counter("calls").add(1)
+        assert [span.name for span in spans.get_finished_spans()] == ["later"]
+        assert len(logs.get_finished_logs()) == 1
+        assert _points(metrics) == 1
+        for each in (tracers, loggers, meters):
+            each.shutdown()
+
+    def test_a_provider_given_an_exporter_in_a_usage_scope_records_nothing_there(self, provider):
+        # One with nowhere to export as the run starts doesn't keep it from capturing usage
+        # (TestCaptureActive). What it records once it has somewhere to send it is dropped, in the
+        # usage scope where it got there and in every later one.
+        build_local_spans_only_on(provider)
+        tracers, loggers, meters = TracerProvider(), LoggerProvider(), MeterProvider()
+        spans, logs = InMemorySpanExporter(), InMemoryLogRecordExporter()
+        metrics = InMemoryMetricReader()
+
+        def app():
+            with tracers.get_tracer("app").start_as_current_span(
+                "app", attributes={"input.value": "case input"}
+            ):
+                loggers.get_logger("app").emit(LogRecord(body="case input"))
+                meters.get_meter("app").create_counter("calls").add(1)
+
+        with mark_local_eval_run():
+            with usage.scope(usage.CaseUsage("a", local=True), usage.TASK):
+                tracers.add_span_processor(SimpleSpanProcessor(spans))
+                loggers.add_log_record_processor(SimpleLogRecordProcessor(logs))
+                meters.add_metric_reader(metrics)
+                app()
+            with usage.scope(usage.CaseUsage("b", local=True), usage.TASK):
+                app()
+        assert spans.get_finished_spans() == ()
+        assert logs.get_finished_logs() == ()
+        assert _points(metrics) == 0
+
+        # Outside the local run they record as ever.
+        app()
+        assert [span.name for span in spans.get_finished_spans()] == ["app"]
+        assert len(logs.get_finished_logs()) == 1
+        assert _points(metrics) == 1
+        for each in (tracers, loggers, meters):
+            each.shutdown()
+
+    def test_an_instrumentor_that_never_reads_the_flag_exports_nothing_during_a_usage_scope(
+        self, provider
+    ):
+        # A template engine's, say. Suppressing tracing doesn't stop it, but a usage scope lets only
+        # the capture provider record. (A run beside an app's own provider never lifts suppression,
+        # so there it exports as without capture: see TestRunnerEndToEnd.)
         exported = InMemorySpanExporter()
         private = TracerProvider()
         private.add_span_processor(SimpleSpanProcessor(exported))
         build_local_spans_only_on(provider)
         case = usage.CaseUsage("c", local=True)
-        with mark_local_eval_run(), usage.scope(case, usage.TASK):
-            private.get_tracer(name).start_span("render").end()
+        with mark_local_eval_run():
+            with usage.scope(case, usage.TASK):
+                private.get_tracer("opentelemetry.instrumentation.fake_templates").start_span(
+                    "in a usage scope"
+                ).end()
+            private.get_tracer("opentelemetry.instrumentation.fake_templates").start_span(
+                "render"
+            ).end()
         assert [span.name for span in exported.get_finished_spans()] == ["render"]
         private.shutdown()
 
     def test_an_apps_hand_written_spans_know_nothing_of_the_capture(self, provider):
-        # They are exported in a local run, as without usage capture, and none of them hangs off a
-        # capture span, which the app's backend never receives.
+        # In a usage scope only the capture provider records, so the app's backend never receives a
+        # span that hangs off a capture span. Elsewhere in the local run its spans are exported as
+        # without usage capture.
         exported = InMemorySpanExporter()
         private = TracerProvider()
         private.add_span_processor(SimpleSpanProcessor(exported))
@@ -994,24 +1328,21 @@ class TestLocalRunGuards:
         build_local_spans_only_on(provider)
         case = usage.CaseUsage("c", local=True)
 
-        with (
-            mark_local_eval_run(),
-            usage.scope(case, usage.TASK),
-            _llm(capture),
-            _llm(capture),
-            app.start_as_current_span("top"),
-        ):
-            with _llm(capture), _llm(capture), app.start_as_current_span("nested"):
+        with mark_local_eval_run():
+            with (
+                usage.scope(case, usage.TASK),
+                _llm(capture),
+                app.start_as_current_span("top"),
+                _llm(capture),
+                app.start_as_current_span("nested"),
+            ):
                 pass
-            with app.start_as_current_span("beside"):
+            with app.start_as_current_span("between"), app.start_as_current_span("beneath"):
                 pass
         spans = {span.name: span for span in exported.get_finished_spans()}
-        top = spans["top"]
-        assert top.parent is None
-        assert {name: span.parent for name, span in spans.items() if name != "top"} == {
-            "nested": top.context,
-            "beside": top.context,
-        }
+        assert set(spans) == {"between", "beneath"}
+        assert spans["between"].parent is None
+        assert spans["beneath"].parent == spans["between"].context
         private.shutdown()
 
     def test_allow_local_capture_outside_a_local_run_changes_nothing_for_exporters(self):
@@ -1033,8 +1364,10 @@ def _cases(*inputs):
 
 
 @pytest.fixture
-def capturing(monkeypatch):
+def capturing(monkeypatch, provider):
     monkeypatch.setattr(usage, "capture_active", lambda local: True)
+    # The `tracer` fixture's provider is the one a local run's usage scopes let record.
+    build_local_spans_only_on(provider)
 
 
 class TestEngine:
@@ -1122,6 +1455,40 @@ class TestEngine:
 # =============================================================================
 # When capture is active
 # =============================================================================
+class _AppTracerProvider(TracerProvider):
+    pass
+
+
+class _AppLoggerProvider(LoggerProvider):
+    def __init__(self):
+        super().__init__(shutdown_on_exit=False)
+
+
+class _AppMeterProvider(MeterProvider):
+    pass
+
+
+_APP_PROVIDERS = {
+    "tracer": TracerProvider,
+    "logger": LoggerProvider,
+    "meter": MeterProvider,
+    "tracer-subclass": _AppTracerProvider,
+    "logger-subclass": _AppLoggerProvider,
+    "meter-subclass": _AppMeterProvider,
+}
+
+
+def _with_an_exporter(provider):
+    """``provider``, given somewhere to send what it records."""
+    if isinstance(provider, TracerProvider):
+        provider.add_span_processor(SimpleSpanProcessor(InMemorySpanExporter()))
+    elif isinstance(provider, LoggerProvider):
+        provider.add_log_record_processor(SimpleLogRecordProcessor(InMemoryLogRecordExporter()))
+    else:
+        provider.add_metric_reader(InMemoryMetricReader())
+    return provider
+
+
 class TestCaptureActive:
     @pytest.fixture
     def capture_provider(self, monkeypatch):
@@ -1146,7 +1513,9 @@ class TestCaptureActive:
             client._instrumented = []
             assert usage.capture_active(local=False) is False
 
-    def test_local_needs_the_non_exporting_provider_to_be_global(self, capture_provider):
+    def test_local_needs_the_non_exporting_provider_to_be_global(
+        self, capture_provider, only_providers_made_here
+    ):
         p, client = capture_provider
         with usage.armed():
             with patch("opentelemetry.trace.get_tracer_provider", return_value=p):
@@ -1158,13 +1527,61 @@ class TestCaptureActive:
             with patch("opentelemetry.trace.get_tracer_provider", return_value=other):
                 assert usage.capture_active(local=True) is False  # someone else's provider
 
+    @pytest.mark.parametrize("kind", _APP_PROVIDERS)
+    def test_local_needs_every_other_opentelemetry_provider_shut_down(
+        self, capture_provider, only_providers_made_here, kind
+    ):
+        # Lifting suppression would let the app's instrumentors send this provider the run's spans,
+        # log records or measurements: the run stays suppressed, its usage not captured.
+        p, _ = capture_provider
+        with usage.armed(), patch("opentelemetry.trace.get_tracer_provider", return_value=p):
+            assert usage.capture_active(local=True) is True
+            other = _with_an_exporter(_APP_PROVIDERS[kind]())
+            assert usage.capture_active(local=True) is False
+            assert usage.capture_active(local=False) is True  # an uploaded run lifts nothing
+            other.shutdown()
+            assert usage.capture_active(local=True) is True
+
+    @pytest.mark.parametrize("kind", _APP_PROVIDERS)
+    def test_local_leaves_out_a_provider_with_nowhere_to_export(
+        self, capture_provider, only_providers_made_here, kind
+    ):
+        # Such as one a library makes and drops, which its exit hook keeps alive. Given an exporter
+        # once the run has started, it still records nothing in a usage scope (TestLocalRunGuards).
+        p, _ = capture_provider
+        with usage.armed(), patch("opentelemetry.trace.get_tracer_provider", return_value=p):
+            other = _APP_PROVIDERS[kind]()
+            assert usage.capture_active(local=True) is True
+            _with_an_exporter(other)
+            assert usage.capture_active(local=True) is False
+            other.shutdown()
+
+    def test_the_providers_made_before_capture_was_first_armed_count_too(
+        self, capture_provider, monkeypatch
+    ):
+        p, _ = capture_provider
+        made = {kind: _with_an_exporter(make()) for kind, make in _APP_PROVIDERS.items()}
+        stopped = MeterProvider()
+        stopped.shutdown()
+        # As if capture had never been armed in this process: shutdowns were not seen either.
+        monkeypatch.setattr(usage, "_providers", weakref.WeakSet())
+        monkeypatch.setattr(usage, "_shut_down", weakref.WeakSet())
+        monkeypatch.setattr(usage, "_scanned", False)
+        with usage.armed():
+            others = usage._other_providers(p)
+        assert all(any(o is each for o in others) for each in made.values())
+        # A meter provider says whether it was shut down; the capture provider is never another's.
+        assert not any(o is stopped or o is p for o in others)
+        for each in made.values():
+            each.shutdown()
+
 
 # =============================================================================
 # The client wires the collector
 # =============================================================================
 class TestClientWiring:
     @pytest.fixture(autouse=True)
-    def _reset(self):
+    def _reset(self, only_providers_made_here):
         reset_traceroot()
         yield
         reset_traceroot()
@@ -1375,6 +1792,139 @@ class TestClientWiring:
         assert dict(attrs) == dict(plain_attrs)  # the collector changes nothing that is exported
 
 
+class _Seen(SpanProcessor):
+    """The names of the spans a processor is given, as they start and as they end."""
+
+    def __init__(self):
+        self.started, self.ended = [], []
+
+    def on_start(self, span, parent_context=None):
+        self.started.append(span.name)
+
+    def on_end(self, span):
+        self.ended.append(span.name)
+
+
+class TestTheCaptureProvidersProcessors:
+    """In a local run the capture provider is the global one, so a library that sets itself up on
+    first use can add its exporter to it. No span may reach it."""
+
+    @pytest.fixture
+    def integrations(self, monkeypatch, only_providers_made_here):
+        """The processors traceroot's integrations add to the capture provider, by integration, as
+        those that reshape spans for the collector do."""
+        added = {}
+
+        def instrument(tracer_provider, integrations):
+            for integration in integrations:
+                added[integration] = _Seen()
+                tracer_provider.add_span_processor(added[integration])
+            return list(integrations)
+
+        monkeypatch.setattr(
+            "traceroot.instrumentation.registry.initialize_integrations", instrument
+        )
+        reset_traceroot()
+        yield added
+        reset_traceroot()
+
+    @staticmethod
+    def _client():
+        with usage.armed():
+            return TracerootClient(
+                api_key="",
+                enabled=False,
+                integrations=[Integration.OPENAI, Integration.PYDANTIC_AI],
+                git_repo="o/r",
+                git_ref="x",
+            )
+
+    @staticmethod
+    def _start(client):
+        with (
+            patch(
+                "opentelemetry.trace.get_tracer_provider", return_value=trace.ProxyTracerProvider()
+            ),
+            patch("opentelemetry.trace.set_tracer_provider"),
+        ):
+            client.start_usage_capture()
+
+    def test_a_processor_put_on_it_before_the_run_gets_no_span(self, integrations):
+        # As by a library set up in an earlier evaluation of the suite.
+        client = self._client()
+        exported = InMemorySpanExporter()
+        client._provider.add_span_processor(SimpleSpanProcessor(exported))
+        self._start(client)
+        tracer = client._provider.get_tracer("test")
+        case = usage.CaseUsage("c", local=True)
+        with mark_local_eval_run():
+            with usage.scope(case, usage.TASK), _llm(tracer, **{PROMPT: 3, "input.value": "in"}):
+                pass
+            tracer.start_span("between cases").end()
+        assert exported.get_finished_spans() == ()
+        assert case.take()["task"] == _bucket(llm_calls=1, **_covered(1, input_tokens=3))
+        # The processors traceroot's integrations added still see every span.
+        assert set(integrations) == {Integration.OPENAI, Integration.PYDANTIC_AI}
+        for seen in integrations.values():
+            assert seen.started == seen.ended == ["llm", "between cases"]
+
+    def test_a_processor_added_in_a_usage_scope_gets_no_span(self, integrations):
+        # Not even the end of a span that had started before the processor was added.
+        client = self._client()
+        self._start(client)
+        provider = client._provider
+        tracer = provider.get_tracer("test")
+        exported = InMemorySpanExporter()
+        case = usage.CaseUsage("c", local=True)
+        with mark_local_eval_run():
+            with usage.scope(case, usage.TASK):
+                with _llm(tracer, "started before", **{PROMPT: 3, "input.value": "case input"}):
+                    provider.add_span_processor(SimpleSpanProcessor(exported))
+                with _llm(tracer, "started after", **{PROMPT: 5, "input.value": "case input"}):
+                    pass
+            tracer.start_span("between cases").end()
+        assert exported.get_finished_spans() == ()
+        assert case.take()["task"] == _bucket(llm_calls=2, **_covered(2, input_tokens=8))
+
+    def test_a_span_started_outside_a_usage_scope_reaches_it_neither(self, integrations):
+        # Nor one in a usage scope of a reported run. traceroot's own processors get them all.
+        client = self._client()
+        self._start(client)
+        exported = InMemorySpanExporter()
+        client._provider.add_span_processor(SimpleSpanProcessor(exported))
+        tracer = client._provider.get_tracer("test")
+        with mark_local_eval_run():
+            outside = tracer.start_span("outside")
+            with usage.scope(usage.CaseUsage("c", local=True), usage.TASK):
+                outside.end()
+        with usage.scope(usage.CaseUsage("d"), usage.TASK):
+            tracer.start_span("reported").end()
+        assert exported.get_finished_spans() == ()
+        for seen in integrations.values():
+            assert seen.started == seen.ended == ["outside", "reported"]
+
+    def test_a_call_from_a_thread_that_copies_no_context_reaches_it_neither(self, integrations):
+        # A plain ThreadPoolExecutor's worker has neither the local run's suppression nor its usage
+        # scope, so its call's span is built outside any scope.
+        client = self._client()
+        self._start(client)
+        provider = client._provider
+        exported = InMemorySpanExporter()
+
+        def call():
+            with _llm(provider.get_tracer("test"), "in a worker", **{"input.value": "case input"}):
+                pass
+
+        with (
+            mark_local_eval_run(),
+            usage.scope(usage.CaseUsage("c", local=True), usage.TASK),
+            ThreadPoolExecutor(1) as pool,
+        ):
+            provider.add_span_processor(SimpleSpanProcessor(exported))  # set up on first use
+            pool.submit(call).result()
+        assert exported.get_finished_spans() == ()
+
+
 # =============================================================================
 # Events and artifacts
 # =============================================================================
@@ -1513,16 +2063,19 @@ def _policy():
 # process-wide), against in-process fake servers on 127.0.0.1
 # =============================================================================
 class _Server:
-    """A loopback HTTP server that records every request and answers with ``respond``."""
+    """A loopback HTTP server that records every request and its header names, and answers with
+    ``respond``."""
 
     def __init__(self, respond):
         self.requests = []
+        self.header_names = []
         server = self
 
         class Handler(BaseHTTPRequestHandler):
             def _handle(self):
                 body = self.rfile.read(int(self.headers.get("content-length") or 0))
                 server.requests.append((self.command, self.path))
+                server.header_names.append({name.lower() for name in self.headers})
                 status, payload = respond(self.path, body)
                 data = json.dumps(payload).encode()
                 self.send_response(status)
@@ -1589,6 +2142,8 @@ import traceroot
 from traceroot import Dataset, Evaluation
 from traceroot.eval import llm_judge
 
+{app}
+
 traceroot.initialize(
     api_key="tr-test-key",
     host_url={traceroot_url!r},
@@ -1600,6 +2155,7 @@ traceroot.initialize(
 
 
 def task(x):
+    app_call(x)
     client = anthropic.Anthropic(api_key="test-key", base_url={llm_url!r})
     for prompt in x["calls"]:
         client.messages.create(
@@ -1632,9 +2188,203 @@ usage_eval = Evaluation(name="usage", dataset=ds, task=task, scorers=[judge])
 """
 
 
-def _run_runner(tmp_path, extra="", interrupted=False):
+# An app's own OpenTelemetry pipeline: tracer, logger and meter providers whose exporters write what
+# they receive to RECEIVED. Each _APPS entry defines ``app(x)``, run at the start of each task with the
+# case's input.
+_APP_PIPELINE = """
+import json as _json
+
+from opentelemetry import context as _context
+from opentelemetry._logs import LogRecord, get_logger, set_logger_provider
+from opentelemetry.metrics import get_meter, set_meter_provider
+from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk._logs.export import (
+    LogRecordExporter,
+    LogRecordExportResult,
+    SimpleLogRecordProcessor,
+)
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
+
+_readers = []
+
+
+def _received(kind, row):
+    with open(RECEIVED, "a") as f:
+        f.write(_json.dumps({"kind": kind, **row}) + "\\n")
+
+
+class _Spans(SpanExporter):
+    def export(self, spans):
+        for span in spans:
+            _received("span", {"name": span.name, "attributes": dict(span.attributes)})
+        return SpanExportResult.SUCCESS
+
+
+class _Logs(LogRecordExporter):
+    def export(self, batch):
+        for log in batch:
+            _received("log", {"body": getattr(log, "log_record", log).body})
+        return LogRecordExportResult.SUCCESS
+
+    def shutdown(self):
+        pass
+
+    def force_flush(self, timeout_millis=30000):
+        return True
+
+
+def make_tracers():
+    tracers = TracerProvider()
+    tracers.add_span_processor(SimpleSpanProcessor(_Spans()))
+    return tracers
+
+
+def make_loggers():
+    loggers = LoggerProvider()
+    loggers.add_log_record_processor(SimpleLogRecordProcessor(_Logs()))
+    return loggers
+
+
+def make_meters():
+    reader = InMemoryMetricReader()
+    _readers.append(reader)
+    return MeterProvider(metric_readers=[reader])
+
+
+def suppressed():
+    return _context.get_value(_context._SUPPRESS_INSTRUMENTATION_KEY)
+
+
+def app_call(x):
+    app(_json.dumps(x))
+    for reader in _readers:
+        data = reader.get_metrics_data()
+        for resource in data.resource_metrics if data else ():
+            for scope in resource.scope_metrics:
+                for metric in scope.metrics:
+                    _received("measured", {"name": metric.name})
+"""
+
+_APPS = {
+    # The app writes its own spans, logs and measurements, none of which tracing suppression stops.
+    "hand_written": """
+tracers, loggers, meters = make_tracers(), make_loggers(), make_meters()
+
+
+def app(text):
+    with tracers.get_tracer("app").start_as_current_span("app", attributes={"input.value": text}):
+        loggers.get_logger("app").emit(LogRecord(body=text))
+        meters.get_meter("app").create_counter("calls").add(1)
+""",
+    # An instrumentor that reads the flag and starts its spans on a tracer named after no module of
+    # its own, as Laminar's do.
+    "tracer_named_outside_its_package": """
+tracer = make_tracers().get_tracer("fakelmnr.tracer")
+
+
+def app(text):
+    if suppressed():
+        return
+    with tracer.start_as_current_span("anthropic.chat", attributes={"input.value": text}):
+        pass
+""",
+    # An instrumentor that reads the flag and records each call as a log event and a measurement,
+    # as Traceloop's OpenAI instrumentor does: with the providers it was given, or the global ones.
+    "events_and_metrics_passed_in": """
+logger = get_logger("fake_events", logger_provider=make_loggers())
+calls = get_meter("fake_events", meter_provider=make_meters()).create_histogram("duration")
+
+
+def app(text):
+    if suppressed():
+        return
+    logger.emit(LogRecord(event_name="gen_ai.user.message", body={"content": text}))
+    calls.record(1)
+""",
+    "events_and_metrics_global": """
+set_logger_provider(make_loggers())
+set_meter_provider(make_meters())
+logger = get_logger("fake_events")
+calls = get_meter("fake_events").create_histogram("duration")
+
+
+def app(text):
+    if suppressed():
+        return
+    logger.emit(LogRecord(event_name="gen_ai.user.message", body={"content": text}))
+    calls.record(1)
+""",
+    # Providers made as the app loads, with nowhere to export until the task gives them somewhere.
+    "given_an_exporter_in_the_task": """
+import threading
+
+tracers, loggers, meters = TracerProvider(), LoggerProvider(), MeterProvider()
+TracerProvider()  # made and dropped, as some libraries do: its exit hook keeps it alive
+
+
+setting_up = threading.Lock()
+
+
+def app(text):
+    with setting_up:  # cases run concurrently
+        if not _readers:
+            tracers.add_span_processor(SimpleSpanProcessor(_Spans()))
+            loggers.add_log_record_processor(SimpleLogRecordProcessor(_Logs()))
+            _readers.append(InMemoryMetricReader())
+            meters.add_metric_reader(_readers[0])
+    with tracers.get_tracer("app").start_as_current_span("app", attributes={"input.value": text}):
+        loggers.get_logger("app").emit(LogRecord(body=text))
+        meters.get_meter("app").create_counter("calls").add(1)
+""",
+    # A tracing library set up on first use, inside the task, that adds its exporter to the global
+    # provider when that is an SDK one. In a local run that is the capture provider.
+    "exporter_added_to_the_global_provider": """
+import threading
+
+from opentelemetry import trace as _trace
+
+added, setting_up = [], threading.Lock()
+
+
+def app(text):
+    with setting_up:  # cases run concurrently
+        if not added:
+            current = _trace.get_tracer_provider()
+            if isinstance(current, TracerProvider):
+                current.add_span_processor(SimpleSpanProcessor(_Spans()))
+                _received("added to the global provider", {})
+            else:
+                _trace.set_tracer_provider(make_tracers())
+            added.append(current)
+""",
+    # An app that sets up its pipeline on first use, inside the task, with both kinds of code.
+    "made_in_the_task": """
+pipeline = []
+
+
+def app(text):
+    if not pipeline:
+        pipeline.append((make_tracers(), make_loggers(), make_meters()))
+    tracers, loggers, meters = pipeline[0]
+    with tracers.get_tracer("app").start_as_current_span("app", attributes={"input.value": text}):
+        loggers.get_logger("app").emit(LogRecord(body=text))
+        meters.get_meter("app").create_counter("calls").add(1)
+    if not suppressed():
+        with tracers.get_tracer("fakelmnr.tracer").start_as_current_span("anthropic.chat"):
+            pass
+""",
+}
+
+
+def _run_runner(tmp_path, extra="", interrupted=False, app=None):
     """Run the runner on EVAL_MODULE. ``interrupted`` adds a last case, run once the others have
-    completed, that gets a Ctrl+C after its call."""
+    completed, that gets a Ctrl+C after its call. ``app`` is the code of an app with an
+    OpenTelemetry pipeline of its own (see _APPS), set up before ``traceroot.initialize()`` and
+    called at the start of each task."""
+    received = tmp_path / "app-received.ndjson"
     llm = _Server(_messages_api)
     sink = _Server(lambda path, body: (200, {}))  # traceroot, and any host but loopback
     try:
@@ -1647,6 +2397,9 @@ def _run_runner(tmp_path, extra="", interrupted=False):
                 judge_model=JUDGE_MODEL,
                 extra=extra,
                 interrupted=interrupted,
+                app=_APP_PIPELINE.replace("RECEIVED", repr(str(received))) + _APPS[app]
+                if app
+                else "def app_call(x):\n    pass",
             )
         )
         events_path = tmp_path / "events.ndjson"
@@ -1694,7 +2447,11 @@ def _run_runner(tmp_path, extra="", interrupted=False):
             run_doc=run_doc,
             lines={line["case_id"]: line for line in lines},
             llm_requests=list(llm.requests),
+            llm_headers=list(llm.header_names),
             sink_requests=list(sink.requests),
+            app_received=[json.loads(x) for x in received.read_text().splitlines()]
+            if received.exists()
+            else [],
         )
     finally:
         llm.close()
@@ -1778,6 +2535,82 @@ class TestRunnerEndToEnd:
         )
         assert out.run_doc["usage"]["scorers"] == _anthropic_bucket(JUDGE_USAGE, JUDGE_USAGE)
         assert len(out.llm_requests) == 7
+        assert out.sink_requests == []
+
+    @pytest.mark.parametrize(
+        ("app", "received"),
+        [
+            (
+                "hand_written",
+                {"span": 3, "span with the input": 3, "log": 3, "measured": 3},
+            ),
+            ("tracer_named_outside_its_package", {}),
+            ("events_and_metrics_passed_in", {}),
+            ("events_and_metrics_global", {}),
+        ],
+    )
+    def test_a_local_run_beside_an_apps_own_pipeline_stays_suppressed_and_reports_null(
+        self, tmp_path, app, received
+    ):
+        # Lifting suppression for the integrations would lift it for the app's instrumentors too, and
+        # nothing can stop all they send its pipeline. So the run is left as without usage capture:
+        # the app's pipeline receives what it would then, usage is "not captured", and no capture
+        # provider is made the global one, whose spans would send the model a trace context.
+        out = _run_runner(tmp_path, app=app)
+
+        counts = Counter(row["kind"] for row in out.app_received)
+        counts["span with the input"] = sum(
+            "usage" in row["attributes"].get("input.value", "")
+            for row in out.app_received
+            if row["kind"] == "span"
+        )
+        assert +counts == received
+        assert out.run_doc["usage"] is None
+        assert out.done["usage"] is None
+        assert all(line["usage"] is None for line in out.lines.values())
+        assert len(out.llm_requests) == 6
+        assert not any("traceparent" in headers for headers in out.llm_headers)
+        assert out.sink_requests == []
+
+    @pytest.mark.parametrize(
+        "app, received",
+        [
+            ("made_in_the_task", []),
+            ("given_an_exporter_in_the_task", []),
+            ("exporter_added_to_the_global_provider", [{"kind": "added to the global provider"}]),
+        ],
+    )
+    def test_a_local_run_sends_a_pipeline_the_task_sets_up_nothing(self, tmp_path, app, received):
+        # No other provider that can export exists as the run starts, so it captures usage. The app
+        # then sets up its pipeline in the task: new providers, an exporter for one it had, or an
+        # exporter on the global provider, the capture one. Only the usage collector gets anything.
+        out = _run_runner(tmp_path, app=app)
+
+        assert out.app_received == received
+        assert {i: line["usage"]["task"]["llm_calls"] for i, line in out.lines.items()} == {
+            "a": 1,
+            "b": 2,
+            "c": 1,
+        }
+        assert out.run_doc["usage"]["scorers"] == _anthropic_bucket(JUDGE_USAGE, JUDGE_USAGE)
+        assert len(out.llm_requests) == 6
+        assert out.sink_requests == []
+
+    def test_an_interrupted_run_whose_task_set_up_a_pipeline_saves_the_usage_it_captured(
+        self, tmp_path
+    ):
+        # By the time of the Ctrl+C the process has a provider other than the capture one, but the
+        # cases that completed were captured, and the run's usage sums them.
+        out = _run_runner(tmp_path, interrupted=True, app="made_in_the_task")
+
+        assert out.app_received == []
+        assert out.run_doc["status"] == "incomplete"
+        assert {i: line["usage"]["task"]["llm_calls"] for i, line in out.lines.items()} == {
+            "a": 1,
+            "b": 2,
+            "c": 1,
+        }
+        assert out.run_doc["usage"] == usage.sum_usage(line["usage"] for line in out.lines.values())
         assert out.sink_requests == []
 
     def test_local_run_with_an_exporting_client_keeps_suppression_and_reports_null(self, tmp_path):
