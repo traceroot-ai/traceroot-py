@@ -21,7 +21,11 @@ from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
 )
 from opentelemetry.instrumentation.utils import is_instrumentation_enabled
 from opentelemetry.sdk.trace import Event, ReadableSpan
-from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.sdk.trace.export import (
+    BatchSpanProcessor,
+    SpanExporter,
+    SpanExportResult,
+)
 from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
 from opentelemetry.trace import Span, Status
 
@@ -233,6 +237,30 @@ class LocalEvalSampler(Sampler):
         return f"LocalEvalSampler({self._inner.get_description()})"
 
 
+class _RedactingSpanExporter(SpanExporter):
+    """Wraps an exporter to redact each span immediately before it's sent.
+
+    BatchSpanProcessor.on_end only enqueues a span; the wrapped exporter's export()
+    runs later, on the batch worker thread, after span.end() -- and therefore every
+    processor's on_end, in registration order -- has already finished. Redacting here
+    instead of in on_end lets redact see attributes any later-registered processor
+    adds, not just the ones set before TracerootSpanProcessor's own on_end ran.
+    """
+
+    def __init__(self, inner: SpanExporter, redact_span: Callable[[ReadableSpan], ReadableSpan]):
+        self._inner = inner
+        self._redact_span = redact_span
+
+    def export(self, spans) -> SpanExportResult:
+        return self._inner.export([self._redact_span(span) for span in spans])
+
+    def shutdown(self) -> None:
+        self._inner.shutdown()
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return self._inner.force_flush(timeout_millis)
+
+
 class TracerootSpanProcessor(BatchSpanProcessor):
     """OpenTelemetry span processor that exports spans to traceroot API.
 
@@ -318,6 +346,21 @@ class TracerootSpanProcessor(BatchSpanProcessor):
             timeout=int(timeout),
             compression=Compression.Gzip,
         )
+        self._redact = redact
+        # Wrapped unconditionally, even when redact is None here: an @observe call can
+        # auto-create the client before initialize(redact=...) runs, which then sets
+        # self._redact on this already-constructed processor directly (see
+        # traceroot/__init__.py) rather than rebuilding it. _redacted() below passes a
+        # span through unchanged while self._redact is None, so that retrofit still
+        # takes effect on the next export.
+        #
+        # Redacting here instead of in on_end also means every processor on the host's
+        # TracerProvider -- including ones an integration adds after this one, and
+        # anyone's own processor added after initialize() -- has already run by the
+        # time redact sees the span. on_end runs synchronously in processor-
+        # registration order within the same span.end() call, so redacting there
+        # would only see attributes set by processors registered before this one.
+        exporter = _RedactingSpanExporter(exporter, self._redacted)
 
         # Initialize parent BatchSpanProcessor
         super().__init__(
@@ -330,7 +373,6 @@ class TracerootSpanProcessor(BatchSpanProcessor):
         self._flush_interval = flush_interval
         self._git_repo = git_repo
         self._git_ref = git_ref
-        self._redact = redact
         self._paths_lock = threading.RLock()
         # Bounded OrderedDict: evicts oldest entry when capacity is exceeded,
         # eliminating the on_end race where a parent was removed before a
@@ -444,9 +486,16 @@ class TracerootSpanProcessor(BatchSpanProcessor):
             span_id_hex = format(span.context.span_id, "016x")
             self._ids_path_by_span_id.pop(span_id_hex, None)
             self._name_path_by_span_id.pop(span_id_hex, None)
-        super().on_end(self._redacted(span) if self._redact else span)
+        # Redaction (if configured) happens later, in _RedactingSpanExporter.export --
+        # not here. See the comment in __init__ for why.
+        super().on_end(span)
 
     def _redacted(self, span) -> ReadableSpan:
+        # self._redact can still be None here: the exporter wraps unconditionally (see
+        # __init__), to support redact being set onto an already-constructed processor
+        # after the fact. Nothing to do yet in that case.
+        if self._redact is None:
+            return span
         # Only traceroot's exporter gets this copy; other processors see the original span.
         # Attributes are a plain dict here, so dropped-attribute counts read 0 on the copy.
         # The status message rides along with the attributes and is popped back out.

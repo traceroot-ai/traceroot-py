@@ -207,9 +207,38 @@ class TracerootClient:
         # host's sampler (and so its own exporters) alone; TracerootSpanProcessor drops those spans.
         if owns_provider:
             self._provider.sampler = LocalEvalSampler(self._provider.sampler)
+
+        # Instrumentation (before our own span processor is registered, and
+        # before an owned provider is exposed globally). A processor an
+        # integration adds -- e.g. PydanticAIInstrumentor's
+        # OpenInferenceSpanProcessor -- rewrites GenAI attributes in on_end;
+        # SynchronousMultiSpanProcessor runs every processor's on_end in
+        # registration order, but only on the thread that called span.end().
+        # TracerootSpanProcessor's on_end just enqueues the span for its own
+        # background batch worker, which runs independently of that chain --
+        # so if TracerootSpanProcessor ran first, that worker could start
+        # exporting before a later-registered integration processor's on_end
+        # (still pending, same thread) had mutated the span. Registering
+        # integrations first means every in-place mutation on this provider
+        # has already happened, synchronously, before the span is ever
+        # enqueued. initialize_integrations() only needs self._provider as a
+        # plain object, not the global one, so this can run before the provider
+        # is set as global below.
+        if self._integrations is not None:
+            from traceroot.instrumentation.registry import initialize_integrations
+
+            self._instrumented = initialize_integrations(
+                tracer_provider=self._provider,
+                integrations=self._integrations,
+            )
+
         self._provider.add_span_processor(self._span_processor)
 
-        # Set as global provider so @observe decorator uses it
+        # Set as global provider so @observe decorator uses it. Deferred until
+        # every processor above is already attached: an owned provider that
+        # became globally visible any earlier would be reachable by concurrent
+        # application code with no processor on it yet, silently dropping
+        # whatever spans completed in that window.
         if owns_provider:
             trace.set_tracer_provider(self._provider)
 
@@ -218,15 +247,6 @@ class TracerootClient:
 
         self._initialized = True
         logger.debug("traceroot client initialized with TracerProvider")
-
-        # Instrumentation (after TracerProvider is set up)
-        if self._integrations is not None:
-            from traceroot.instrumentation.registry import initialize_integrations
-
-            self._instrumented = initialize_integrations(
-                tracer_provider=self._provider,
-                integrations=self._integrations,
-            )
 
     @property
     def enabled(self) -> bool:
