@@ -44,8 +44,8 @@ class GoogleADKInstrumentor:
         """The instrumentor that patches ADK, which knows whether it did."""
         return _OIInstrumentor()
 
-    def instrument(self, tracer_provider: TracerProvider | None = None, **_kwargs: object) -> None:
-        _OIInstrumentor().instrument(tracer_provider=tracer_provider)
+    def instrument(self, tracer_provider: TracerProvider | None = None, **kwargs: object) -> None:
+        _OIInstrumentor().instrument(tracer_provider=tracer_provider, **kwargs)
         try:
             from google.adk.telemetry import node_tracing
         except ImportError:  # google-adk 1.x: no workflow runtime
