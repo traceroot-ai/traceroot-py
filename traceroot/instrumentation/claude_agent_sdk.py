@@ -9,12 +9,14 @@ Uses a message-driven approach rather than hooks:
 - UserMessage tool_result blocks → tool span end
 - SystemMessage TaskStarted/TaskNotification → task spans
 - ResultMessage → usage of the main loop, cost/turns metadata
-- end of the query → spans for the usage that ResultMessage.model_usage has beyond that
+- end of the query → spans for the usage that ResultMessage has per model beyond that
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
+import importlib
 import json
 import logging
 import re
@@ -69,6 +71,9 @@ _USAGE_KEYS = {
     "cache_read_input_tokens": "cacheReadInputTokens",
     "cache_creation_input_tokens": "cacheCreationInputTokens",
 }
+# Usage per model since the last result. Claude Code sends it with every result since Agent SDK
+# 0.2.173, but ResultMessage has no field for it. wrap_parse_message() adds it under this name.
+_SINCE_LAST_RESULT = "model_usage_since_last_result"
 # The model on messages the Agent SDK writes itself, e.g. after an API error.
 _SYNTHETIC_MODEL = "<synthetic>"
 
@@ -239,6 +244,8 @@ class _QueryState:
         # None if unknown.
         self.start_totals = start_totals
         self.totals: _Usage | None = None
+        # What all results together say was used since the one before. None if one of them does not.
+        self.reported_usage: _Usage | None = Counter()
         # What the query's LLM spans have, and what the main loop's open one has.
         self.recorded_usage: _Usage = Counter()
         self.main_usage: Counter[str] = Counter()
@@ -504,11 +511,14 @@ class _QueryState:
 
     def _unrecorded_usage(self) -> _Usage | None:
         """What the session used since the query started and no LLM span has.
-        None if the totals can't be used."""
-        if self.start_totals is None or self.totals is None:
+        None if that can't be told."""
+        if self.reported_usage is not None:
+            rest = self.reported_usage.copy()
+        elif self.start_totals is not None and self.totals is not None:
+            rest = self.totals.copy()
+            rest.subtract(self.start_totals)
+        else:
             return None
-        rest = self.totals.copy()
-        rest.subtract(self.start_totals)
         rest.subtract(self.recorded_usage)
         # Below 0 if /clear reset the totals, or if they name a model differently.
         return rest if all(count >= 0 for count in rest.values()) else None
@@ -556,7 +566,7 @@ class _QueryState:
                 context=self.query_ctx,
                 start_time=now,
             )
-            _set_model(span, self.model_names[model])
+            _set_model(span, self.model_names.get(model, model))
             _set_usage_attrs(span, {key: rest[model, key] for key in _USAGE_KEYS})
             span.set_status(StatusCode.OK)
             span.end(end_time=now)
@@ -586,6 +596,9 @@ class _QueryState:
             # Only the orchestrator span gets usage; subagent turns stay empty (sparse).
             model_usage = getattr(message, "model_usage", None)
             self.totals = _usage_by_model(model_usage)
+            reported = _usage_by_model(getattr(message, _SINCE_LAST_RESULT, None))
+            if self.reported_usage is not None:
+                self.reported_usage = None if reported is None else self.reported_usage + reported
             for model in model_usage if self.totals else ():
                 self.model_names.setdefault(_base_model_name(model), model.removesuffix("[1m]"))
             self._record_main_usage(getattr(message, "usage", None))
@@ -864,6 +877,39 @@ def wrap_client(client_cls: Any, tracer_provider: Any = None) -> tuple[Any, Any,
 
 
 # ---------------------------------------------------------------------------
+# Usage since the last result
+# ---------------------------------------------------------------------------
+
+
+def wrap_parse_message(original: Any) -> Any:
+    """Wrap the Agent SDK's parse_message() to keep what it leaves out of a ResultMessage."""
+
+    @functools.wraps(original)
+    def wrapped_parse_message(data: Any, *args: Any, **kwargs: Any) -> Any:
+        message = original(data, *args, **kwargs)
+        try:
+            own = hasattr(message, _SINCE_LAST_RESULT)
+            if data.get("type") == "result" and _SINCE_LAST_RESULT in data and not own:
+                setattr(message, _SINCE_LAST_RESULT, data[_SINCE_LAST_RESULT])
+        except Exception:
+            logger.debug("traceroot: failed to keep claude_agent_sdk usage", exc_info=True)
+        return message
+
+    return wrapped_parse_message
+
+
+def _wrap_parser() -> None:
+    """Both modules have their own reference to parse_message(). It isn't public: if it moves, the
+    session's totals are used, as with older Agent SDKs."""
+    for name in ("message_parser", "client"):
+        try:
+            module = importlib.import_module(f"claude_agent_sdk._internal.{name}")
+            module.parse_message = wrap_parse_message(module.parse_message)
+        except Exception:
+            logger.debug("traceroot: no claude_agent_sdk parser in %s", name, exc_info=True)
+
+
+# ---------------------------------------------------------------------------
 # Public entry point — called by registry
 # ---------------------------------------------------------------------------
 
@@ -877,6 +923,7 @@ def instrument_claude_agent_sdk(tracer_provider: Any = None) -> None:
         return
     import claude_agent_sdk
 
+    _wrap_parser()
     claude_agent_sdk.query = wrap_query(claude_agent_sdk.query, tracer_provider)
 
     # Persistent streaming client: wrap the send / receive / teardown methods so
