@@ -196,9 +196,35 @@ def _serialize_object(value: Any, _seen: set[int]) -> Any:
         return [_serialize(v, _seen) for v in value]
 
     # Objects with __slots__
-    if hasattr(value, "__slots__"):
-        attrs = {slot: getattr(value, slot, None) for slot in value.__slots__}
-        return _serialize(attrs, _seen)
+    classes = type(value).__mro__
+    if any("__slots__" in vars(cls) for cls in classes):
+        obj_id = id(value)
+        if obj_id in _seen:
+            return f"<circular ref: {type(value).__name__}>"
+        _seen.add(obj_id)
+        try:
+            # Slotted subclasses can also have ordinary instance attributes.
+            try:
+                instance_dict = object.__getattribute__(value, "__dict__")
+            except AttributeError:
+                instance_dict = None
+            attrs: dict[str, Any] = dict(instance_dict) if isinstance(instance_dict, dict) else {}
+            # Each class declares only its own slots, not those inherited from bases.
+            for cls in reversed(classes):
+                slots = vars(cls).get("__slots__", ())
+                if isinstance(slots, str):
+                    slots = (slots,)
+                owner = cls.__name__.lstrip("_")
+                for slot in slots:
+                    if slot in ("__dict__", "__weakref__"):
+                        continue
+                    attr_name = slot
+                    if owner and slot.startswith("__") and not slot.endswith("__"):
+                        attr_name = f"_{owner}{slot}"
+                    attrs[slot] = getattr(value, attr_name, None)
+            return _serialize(attrs, _seen)
+        finally:
+            _seen.discard(obj_id)
 
     # Objects with __dict__ (most custom classes)
     if hasattr(value, "__dict__"):
