@@ -1024,6 +1024,7 @@ async def _run_async_inner(
     # scorer callables when the transport accepts specs and the caller did not pre-set them.
     # Must happen BEFORE create_run so the descriptors reach registration (each emitted score's
     # per-score ``passed`` is derived from its owning scorer's declared threshold/direction).
+    from traceroot.eval.platform import PlatformTransport
     from traceroot.eval.scorers import describe_scorers
 
     resolved_scorer_specs = describe_scorers(scorers)
@@ -1034,6 +1035,10 @@ async def _run_async_inner(
     # field and nothing has set it, so a transport constructed with an explicit key keeps it.
     if evaluation_key is not None and getattr(active_transport, "evaluation_key", "unset") is None:
         active_transport.evaluation_key = evaluation_key
+
+    platform = active_transport if isinstance(active_transport, PlatformTransport) else None
+    retained_key = platform.evaluation_key if platform is not None else evaluation_key
+    retained_environment = platform.environment if platform is not None else environment
 
     # Client-side run id: the idempotency key for run registration AND the id carried on
     # the result (the platform run_id is separate, assigned by the backend).
@@ -1289,6 +1294,8 @@ async def _run_async_inner(
         dataset=dataset_ref,
         run_id=getattr(active_transport, "run_id", None),
         metadata=run_metadata,
+        evaluation_key=retained_key,
+        environment=retained_environment,
         # Retain the declared scorer policy so an explicit result.upload() can re-declare each
         # metric's threshold/direction rather than re-register policy-less. It must be the policy
         # the run ACTUALLY registered under: a caller who pre-set transport.scorer_specs declared
