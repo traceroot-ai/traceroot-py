@@ -91,17 +91,38 @@ def capture_source_location() -> dict[str, str | int | None]:
 
 
 def _relative_path(filepath: str) -> str:
-    """Convert absolute path to relative (from git root, fallback to cwd)."""
+    """Convert absolute path to relative (from git root, fallback to cwd).
+
+    The result is used in GitHub links, so it always uses ``/`` separators.
+    """
     # Try git root first for correct GitHub links
     git_root = _get_git_root()
-    if git_root and filepath.startswith(git_root):
-        return filepath[len(git_root) :].lstrip(os.sep)
+    if git_root:
+        relative = _strip_base(filepath, git_root)
+        if relative is not None:
+            return relative
 
     # Fallback to cwd
-    cwd = os.getcwd()
-    if filepath.startswith(cwd):
-        return filepath[len(cwd) :].lstrip(os.sep)
-    return filepath
+    relative = _strip_base(filepath, os.getcwd())
+    return filepath if relative is None else relative
+
+
+def _strip_base(filepath: str, base: str) -> str | None:
+    """Return ``filepath`` relative to ``base`` with ``/`` separators, or None if outside it.
+
+    On Windows ``git rev-parse --show-toplevel`` prints ``C:/repo`` while code frames
+    carry ``C:\\repo\\...`` (and the drive letter's case can differ), so both sides
+    are normalized before comparing.
+    """
+    path = os.path.normpath(filepath)
+    base = os.path.normpath(base)
+    if not os.path.normcase(path).startswith(os.path.normcase(base)):
+        return None
+    rest = path[len(base) :]
+    # A sibling such as /repo-other shares the text prefix of /repo but is outside it.
+    if rest and not base.endswith(os.sep) and not rest.startswith(os.sep):
+        return None
+    return rest.lstrip(os.sep).replace(os.sep, "/")
 
 
 def git_context_from_files(cwd: str | None = None) -> dict[str, str | None]:
