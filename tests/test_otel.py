@@ -512,3 +512,126 @@ def test_int_output_survives_otlp_encoding(memory_exporter, value, field, expect
     assert output is not None
     assert output.WhichOneof("value") == field
     assert getattr(output, field) == expected
+
+
+@pytest.mark.parametrize("as_object", [False, True])
+def test_manual_llm_finish_reason(memory_exporter, as_object):
+    import json
+    from types import SimpleNamespace
+
+    @observe(type="llm")
+    def generate():
+        choices = [{"finish_reason": "tool_calls"}, {"finish_reason": "length"}]
+        response = (
+            SimpleNamespace(choices=[SimpleNamespace(**c) for c in choices])
+            if as_object
+            else {"choices": choices}
+        )
+        traceroot.update_current_span(output=response, usage={"output_tokens": 9})
+        traceroot.update_current_span(output={"choices": [{"finish_reason": "stop"}]})
+        return "answer"
+
+    assert generate() == "answer"
+    (span,) = memory_exporter.get_finished_spans()
+    assert span.attributes["llm.finish_reason"] == "tool_calls"
+    assert json.loads(span.attributes[SpanAttributes.LLM_USAGE]) == {"output_tokens": 9}
+    assert span.attributes[SpanAttributes.SPAN_OUTPUT] == "answer"
+
+
+@pytest.mark.parametrize("explicit_first", [False, True])
+async def test_explicit_finish_reason_wins(memory_exporter, explicit_first):
+    from opentelemetry import trace
+
+    @observe(type="llm")
+    async def generate():
+        span = trace.get_current_span()
+        if explicit_first:
+            span.set_attribute("llm.finish_reason", "length")
+        traceroot.update_current_span(output={"choices": [{"finish_reason": "stop"}]})
+        if not explicit_first:
+            span.set_attribute("llm.finish_reason", "length")
+
+    await generate()
+    (span,) = memory_exporter.get_finished_spans()
+    assert span.attributes["llm.finish_reason"] == "length"
+
+
+def test_finish_reason_ignores_unusable_output_and_non_llm_spans(memory_exporter):
+    class Unavailable:
+        @property
+        def choices(self):
+            raise ValueError("unavailable")
+
+    @observe(type="llm")
+    def generate():
+        for output in (None, "plain text", {}, Unavailable()):
+            traceroot.update_current_span(output=output)
+        for choices in (
+            [],
+            None,
+            {},
+            [None],
+            [{}],
+            [{"finish_reason": 5}],
+            [{"finish_reason": " "}],
+        ):
+            traceroot.update_current_span(output={"choices": choices})
+
+    @observe(type="tool")
+    def tool():
+        traceroot.update_current_span(output={"choices": [{"finish_reason": "stop"}]})
+        return {"choices": [{"finish_reason": "stop"}]}
+
+    generate()
+    tool()
+    spans = memory_exporter.get_finished_spans()
+    assert len(spans) == 2
+    assert all("llm.finish_reason" not in span.attributes for span in spans)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("as_object", [False, True])
+async def test_return_captured_llm_finish_reason(memory_exporter, is_async, as_object):
+    import json
+    from types import SimpleNamespace
+
+    from opentelemetry import trace
+
+    def make_response(reason: str):
+        choices = [{"finish_reason": reason}]
+        return (
+            SimpleNamespace(choices=[SimpleNamespace(**c) for c in choices])
+            if as_object
+            else {"choices": choices}
+        )
+
+    if is_async:
+
+        @observe(type="llm")
+        async def call_llm(explicit: str | None = None):
+            if explicit is not None:
+                trace.get_current_span().set_attribute("llm.finish_reason", explicit)
+            traceroot.update_current_span(usage={"output_tokens": 5})
+            return make_response("stop")
+
+        await call_llm()
+        await call_llm(explicit="length")
+    else:
+
+        @observe(type="llm")
+        def call_llm(explicit: str | None = None):
+            if explicit is not None:
+                trace.get_current_span().set_attribute("llm.finish_reason", explicit)
+            traceroot.update_current_span(usage={"output_tokens": 5})
+            return make_response("stop")
+
+        call_llm()
+        call_llm(explicit="length")
+
+    first, second = memory_exporter.get_finished_spans()
+    assert first.attributes["llm.finish_reason"] == "stop"
+    assert json.loads(first.attributes[SpanAttributes.SPAN_OUTPUT]) == {
+        "choices": [{"finish_reason": "stop"}]
+    }
+    assert json.loads(first.attributes[SpanAttributes.LLM_USAGE]) == {"output_tokens": 5}
+    assert second.attributes["llm.finish_reason"] == "length"
