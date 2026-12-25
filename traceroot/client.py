@@ -52,7 +52,7 @@ class TracerootClient:
         batch_size: int | None = None,
         timeout: float | None = None,
         enabled: bool | None = None,
-        integrations: list[Integration] | None = None,
+        integrations: list[Integration | str] | None = None,
         git_repo: str | None = None,
         git_ref: str | None = None,
         redact: Redact | None = None,
@@ -74,8 +74,9 @@ class TracerootClient:
                 back to TRACEROOT_TIMEOUT env var, then 30.0.
             enabled: Whether tracing is enabled. Falls back
                 to TRACEROOT_ENABLED env var.
-            integrations: Libraries to auto-instrument
-                (e.g. ["openai", "langchain"]).
+            integrations: Libraries to auto-instrument, as
+                Integration values or their strings (e.g.
+                ["openai", "langchain"]); see initialize().
             git_repo: Repository in "owner/repo" format.
                 Falls back to TRACEROOT_GIT_REPO env var,
                 then auto-detected from git remote.

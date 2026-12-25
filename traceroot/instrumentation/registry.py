@@ -217,13 +217,14 @@ def spans_reach(integration: Integration, providers: Container[Any]) -> bool:
 
 def initialize_integrations(
     tracer_provider: TracerProvider,
-    integrations: Sequence[Integration],
+    integrations: Sequence[Integration | str],
 ) -> list[Integration]:
     """Initialize instrumentation for the specified libraries.
 
     Args:
         tracer_provider: The OTel TracerProvider to pass to instrumentors.
-        integrations: List of Integration enum values to instrument.
+        integrations: Integration values, or their strings ("openai"), to instrument.
+            An unknown name raises ValueError.
 
     Returns:
         List of Integration values that were successfully instrumented.
@@ -231,6 +232,7 @@ def initialize_integrations(
     instrumented: list[Integration] = []
 
     for instrument in integrations:
+        instrument = Integration(instrument)
         entry = _BUILTIN_REGISTRY[instrument]
 
         if not any(_is_package_installed(p) for p in entry.all_packages):
