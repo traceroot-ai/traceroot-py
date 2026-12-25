@@ -1,5 +1,6 @@
 """Tests for auto-instrumentation registry and initialization."""
 
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -822,3 +823,90 @@ def test_agent_framework_idempotent(mock_installed):
 
     assert provider.add_span_processor.call_count == 1
     assert mock_enable.call_count == 1
+
+
+# =============================================================================
+# OpenAI Agents SDK: tracing turned off in the SDK itself
+# =============================================================================
+
+
+class _BaseProvider:
+    def is_disabled(self):
+        return True  # What the SDK's base class says for providers that don't report it.
+
+
+class _Provider(_BaseProvider):
+    disabled = False
+
+    def is_disabled(self):
+        return self.disabled
+
+
+def _agents_client(monkeypatch, provider):
+    """A client with the Agents integration on, next to a stand-in `agents.tracing`."""
+    tracing = MagicMock(TraceProvider=_BaseProvider)
+    tracing.get_trace_provider.return_value = provider
+    monkeypatch.setitem(sys.modules, "agents.tracing", tracing)
+    reset_traceroot()
+    with patch(
+        "traceroot.instrumentation.registry.initialize_integrations",
+        return_value=[Integration.OPENAI_AGENTS],
+    ):
+        return traceroot.initialize(api_key="k", integrations=[Integration.OPENAI_AGENTS])
+
+
+def _warnings(caplog):
+    return [r for r in caplog.records if "turned off in the OpenAI Agents SDK" in r.getMessage()]
+
+
+def test_warns_when_agents_tracing_is_off_at_initialize(monkeypatch, caplog):
+    provider = _Provider()
+    provider.disabled = True
+    _agents_client(monkeypatch, provider)
+    assert len(_warnings(caplog)) == 1
+    reset_traceroot()
+
+
+def test_warns_once_when_agents_tracing_is_turned_off_later(monkeypatch, caplog):
+    provider = _Provider()
+    client = _agents_client(monkeypatch, provider)
+    client.flush()
+    assert _warnings(caplog) == []
+
+    provider.disabled = True  # agents.set_tracing_disabled(True) after initialize()
+    client.flush()
+    client.flush()
+    client.shutdown()
+    assert len(_warnings(caplog)) == 1
+    reset_traceroot()
+
+
+def test_warns_on_shutdown_without_a_flush(monkeypatch, caplog):
+    provider = _Provider()
+    client = _agents_client(monkeypatch, provider)
+    provider.disabled = True
+    client.shutdown()
+    assert len(_warnings(caplog)) == 1
+    reset_traceroot()
+
+
+def test_no_warning_when_the_provider_cannot_say(monkeypatch, caplog):
+    class Legacy(_BaseProvider):
+        pass
+
+    for provider in (Legacy(), object()):  # Default answer only; no is_disabled() at all.
+        _agents_client(monkeypatch, provider).flush()
+    assert _warnings(caplog) == []
+    reset_traceroot()
+
+
+def test_no_warning_without_the_agents_integration(monkeypatch, caplog):
+    provider = _Provider()
+    provider.disabled = True
+    tracing = MagicMock(TraceProvider=_BaseProvider)
+    tracing.get_trace_provider.return_value = provider
+    monkeypatch.setitem(sys.modules, "agents.tracing", tracing)
+    reset_traceroot()
+    traceroot.initialize(api_key="k").flush()
+    assert _warnings(caplog) == []
+    reset_traceroot()

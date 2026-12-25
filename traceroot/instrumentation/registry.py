@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import importlib.metadata
 import logging
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -219,3 +220,23 @@ def initialize_integrations(
             logger.warning("Failed to instrument %s", instrument.value, exc_info=True)
 
     return instrumented
+
+
+def is_openai_agents_tracing_disabled() -> bool:
+    """Whether the OpenAI Agents SDK is set to record no traces.
+
+    `agents.set_tracing_disabled(True)` and OPENAI_AGENTS_DISABLE_TRACING turn off every trace
+    processor, including the one our instrumentor registers, so runs never reach traceroot.
+    Returns False when the state can't be read: this only drives a warning.
+    """
+    tracing = sys.modules.get("agents.tracing")
+    if tracing is None:
+        return False
+    try:
+        provider = tracing.get_trace_provider()
+        # A custom provider that predates is_disabled() inherits a default that always says True.
+        if type(provider).is_disabled is tracing.TraceProvider.is_disabled:
+            return False
+        return bool(provider.is_disabled())
+    except Exception:
+        return False
