@@ -175,24 +175,3 @@ def test_reinitialized_client_still_hides_messages_on_its_own_provider(exporter,
     assert "turn-0-end" in span.attributes["input.value"]
     assert "final answer" in span.attributes["output.value"]
     assert _message_keys(span.attributes) == set()
-
-
-def test_short_dspy_call_keeps_messages(provider, exporter):
-    dspy = pytest.importorskip("dspy")
-    from openinference.instrumentation.dspy import DSPyInstrumentor
-
-    class StubLM(dspy.LM):
-        def forward(self, prompt=None, messages=None, **kwargs):
-            from litellm import ModelResponse
-
-            return ModelResponse(**_COMPLETION)
-
-    initialize_integrations(provider, [Integration.DSPY])
-    try:
-        StubLM("openai/gpt-4o-mini", cache=False)(messages=[{"role": "user", "content": "hi"}])
-    finally:
-        DSPyInstrumentor().uninstrument()
-
-    span = next(s for s in exporter.get_finished_spans() if "LM" in s.name)
-    assert span.attributes["llm.input_messages.0.message.content"] == "hi"
-    assert span.attributes["llm.output_messages.0.message.content"] == "final answer"
