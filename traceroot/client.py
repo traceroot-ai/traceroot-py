@@ -95,7 +95,7 @@ class TracerootClient:
         """
         # Resolve config with env var fallbacks
         self.api_key = api_key or os.environ.get(TRACEROOT_API_KEY, "")
-        self.host_url = host_url or os.environ.get(TRACEROOT_HOST_URL, DEFAULT_HOST_URL)
+        self.host_url = host_url or os.environ.get(TRACEROOT_HOST_URL) or DEFAULT_HOST_URL
 
         if flush_interval is None:
             env_interval = os.environ.get(TRACEROOT_FLUSH_INTERVAL)
