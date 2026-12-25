@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from typing import Any, TypeVar
 
 from openinference.instrumentation import get_attributes_from_context
+from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 
@@ -250,10 +251,34 @@ def _wrap_sync_generator(
     span: trace.Span,
     capture_output: bool,
 ) -> Any:
-    """Yield items from a sync generator, keeping the span open until exhausted."""
+    """Yield items from a sync generator, keeping the span open until exhausted.
+
+    `span` is only made current while advancing `gen` -- i.e. while the
+    generator body actually runs -- so a span the body starts nests under it,
+    the way `start_as_current_span` already does for a plain function.
+    Control leaves this frame at `yield`, so the span is detached before the
+    item reaches the caller and re-attached on the next resume; whatever the
+    caller does between two items is unaffected. The context `span` is layered
+    onto is read fresh on each resume (not captured once before the loop), so
+    a context change the caller makes between two items -- different baggage,
+    a different current span -- still carries through to the next one.
+
+    `StopIteration` is only treated as exhaustion when `next(gen)` itself
+    raises it. A `StopIteration` the caller injects at the `yield` below via
+    `gen.throw()` is a different thing -- an error at the point the generator
+    is suspended, same as any other thrown exception -- and must still reach
+    the `except Exception` below rather than being read as a clean finish.
+    """
     collected: list[Any] = []
     try:
-        for item in gen:
+        while True:
+            token = otel_context.attach(trace.set_span_in_context(span))
+            try:
+                item = next(gen)
+            except StopIteration:
+                break
+            finally:
+                otel_context.detach(token)
             collected.append(item)
             yield item
         if capture_output and collected:
@@ -273,10 +298,23 @@ async def _wrap_async_generator(
     span: trace.Span,
     capture_output: bool,
 ) -> Any:
-    """Yield items from an async generator, keeping the span open until exhausted."""
+    """Yield items from an async generator, keeping the span open until exhausted.
+
+    See `_wrap_sync_generator`: `span` is current only while advancing `gen`,
+    the context it is layered onto is read fresh on each resume, and
+    `StopAsyncIteration` is only exhaustion when `__anext__()` itself raises
+    it -- one injected at the `yield` via `athrow()` is still an error.
+    """
     collected: list[Any] = []
     try:
-        async for item in gen:
+        while True:
+            token = otel_context.attach(trace.set_span_in_context(span))
+            try:
+                item = await gen.__anext__()
+            except StopAsyncIteration:
+                break
+            finally:
+                otel_context.detach(token)
             collected.append(item)
             yield item
         if capture_output and collected:
