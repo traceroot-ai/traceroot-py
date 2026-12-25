@@ -9,6 +9,7 @@ import enum
 import json
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from uuid import UUID
 
 import pytest
@@ -199,6 +200,19 @@ class TestStdlibTypes:
             HIGH = 2
 
         assert serialize_value(Priority.HIGH) == 2
+
+    @pytest.mark.parametrize(
+        "member_value",
+        [Decimal("0.2"), datetime(2026, 2, 5), {"b", "a"}, float("nan"), b"raw"],
+        ids=["decimal", "datetime", "set", "nan", "bytes"],
+    )
+    def test_enum_value_is_serialized_like_the_value(self, member_value):
+        class Tier(enum.Enum):
+            GOLD = member_value
+
+        result = serialize_value(Tier.GOLD)
+        assert result == serialize_value(member_value)
+        json.dumps(result, allow_nan=False)
 
     def test_exception(self):
         result = serialize_value(ValueError("bad input"))
