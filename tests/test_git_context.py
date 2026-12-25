@@ -108,6 +108,54 @@ def test_client_warns_when_git_unresolved(monkeypatch, caplog):
     )
 
 
+def _record_git_probes(monkeypatch):
+    calls = []
+
+    def probe(name):
+        def _probe(*_args, **_kwargs):
+            calls.append(name)
+            return {"git_repo": None, "git_ref": None}
+
+        return _probe
+
+    for name in ("auto_detect_git_context", "harvest_ci_git_context", "git_context_from_files"):
+        monkeypatch.setattr(client_mod, name, probe(name))
+    for v in ("TRACEROOT_GIT_REPO", "TRACEROOT_GIT_REF", "GITHUB_REPOSITORY", "GITHUB_SHA"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setattr(client_mod.TracerootClient, "_initialize", lambda self: None)
+    return calls
+
+
+def test_disabled_client_skips_git_probe_and_warning(monkeypatch, caplog):
+    calls = _record_git_probes(monkeypatch)
+    with caplog.at_level(logging.WARNING):
+        c = client_mod.TracerootClient(api_key="test", enabled=False)
+    assert not c.enabled
+    assert calls == []
+    assert not any("git context incomplete" in r.message for r in caplog.records)
+
+
+def test_client_without_api_key_skips_git_probe_and_warning(monkeypatch, caplog):
+    calls = _record_git_probes(monkeypatch)
+    monkeypatch.delenv("TRACEROOT_API_KEY", raising=False)
+    monkeypatch.delenv("TRACEROOT_ENABLED", raising=False)
+    with caplog.at_level(logging.WARNING):
+        c = client_mod.TracerootClient()
+    assert not c.enabled
+    assert calls == []
+    assert not any("git context incomplete" in r.message for r in caplog.records)
+    # The missing-key warning is the one that still applies.
+    assert any("no API key provided" in r.message for r in caplog.records)
+
+
+def test_disabled_client_keeps_explicit_git_context(monkeypatch):
+    _record_git_probes(monkeypatch)
+    c = client_mod.TracerootClient(
+        api_key="test", enabled=False, git_repo="acme/web", git_ref="abc123"
+    )
+    assert (c.git_repo, c.git_ref) == ("acme/web", "abc123")
+
+
 def test_client_treats_empty_git_env_as_unset(monkeypatch, caplog):
     # Empty TRACEROOT_GIT_* must behave like unset: fall through and warn,
     # never store "" as a resolved value.
