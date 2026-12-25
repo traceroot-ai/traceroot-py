@@ -7,10 +7,15 @@ import logging
 from unittest.mock import patch
 
 import pytest
+from openinference.instrumentation.pydantic_ai import OpenInferenceSpanProcessor
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExportResult
+from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
+from opentelemetry.sdk.trace.export import (
+    BatchSpanProcessor,
+    SimpleSpanProcessor,
+    SpanExportResult,
+)
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 import traceroot
@@ -60,6 +65,52 @@ def test_initialize_applies_redact_to_auto_created_client(
     attrs = traceroot_exported[0].attributes
     assert attrs["traceroot.redacted"] is True
     assert attrs["traceroot.span.input"] == "<redacted>"
+
+
+def test_redact_sees_attributes_added_by_later_integration_processors(
+    memory_exporter, traceroot_exported, monkeypatch
+):
+    host_provider = TracerProvider()
+    host_exporter = InMemorySpanExporter()
+    host_provider.add_span_processor(SimpleSpanProcessor(host_exporter))
+    monkeypatch.setattr(trace, "get_tracer_provider", lambda: host_provider)
+
+    traceroot.initialize(
+        api_key="test-key",
+        host_url="http://127.0.0.1:9",
+        redact=lambda attrs: {
+            key: value.replace("secret", "<redacted>") if isinstance(value, str) else value
+            for key, value in attrs.items()
+        },
+    )
+    host_provider.add_span_processor(OpenInferenceSpanProcessor())
+
+    class AddNormalizedPromptProcessor(SpanProcessor):
+        def on_end(self, span):
+            span._attributes = {
+                **span.attributes,
+                "input.value": '{"role": "user", "content": "secret prompt"}',
+            }
+
+    host_provider.add_span_processor(AddNormalizedPromptProcessor())
+
+    with host_provider.get_tracer("pydantic-ai").start_as_current_span("chat gpt-4o") as span:
+        span.set_attribute("gen_ai.operation.name", "chat")
+        span.set_attribute("gen_ai.request.model", "gpt-4o")
+        span.set_attribute(
+            "gen_ai.input.messages",
+            '[{"role": "user", "content": "secret prompt"}]',
+        )
+    traceroot.flush()
+
+    exported = traceroot_exported[0].attributes
+    assert exported["traceroot.redacted"] is True
+    assert exported["llm.model_name"] == "gpt-4o"
+    assert "secret prompt" not in exported["input.value"]
+    assert "<redacted> prompt" in exported["input.value"]
+
+    host_span = host_exporter.get_finished_spans()[0]
+    assert "secret prompt" in host_span.attributes["gen_ai.input.messages"]
 
 
 def test_joins_existing_global_provider(memory_exporter, traceroot_exported, caplog):

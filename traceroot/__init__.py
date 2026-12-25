@@ -75,14 +75,16 @@ def initialize(
             TRACEROOT_ENABLED env var, then True.
         integrations: Libraries to auto-instrument. Use Integration enum
             values (e.g. [Integration.OPENAI, Integration.LANGCHAIN]).
-        redact: Rewrites each finished span's attributes before export, so
+        redact: Rewrites span attributes in the Traceroot batch exporter, so
             personal data never reaches traceroot (other exporters still see
-            the original span). Also runs on event attributes and the status
-            message. traceroot's own bookkeeping keys are not passed in;
-            recorded input, output, metadata and prompt are. Eval results are
-            redacted too; datasets and scorer definitions are not. A raising
-            function fails closed: every value except numbers and booleans is
-            withheld, and recorded metadata is dropped.
+            the original span). It runs on the exporter thread and may see
+            attributes added by integration processors, including OpenInference
+            aliases for prompt content. It also runs on event attributes and
+            the status message. traceroot's own bookkeeping keys are not passed
+            in; recorded input, output, metadata and prompt are. Eval results
+            are redacted too; datasets and scorer definitions are not. A
+            raising function fails closed: every value except numbers and
+            booleans is withheld, and recorded metadata is dropped.
 
     Returns:
         The TracerootClient instance.
