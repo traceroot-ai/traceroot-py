@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -72,6 +73,15 @@ def test_direct_call_between_stream_chunks_is_not_mistaken_for_the_stream():
     assert data["requests"] == 2
     assert sorted(data["usage_scopes"]) == [AGENTCHAT_SCOPE, OPENAI_SCOPE]
     assert data["prompt_tokens"] == 2 * PROMPT_TOKENS
+
+
+def test_wrapping_that_failed_is_retried():
+    data = run_scenario("retry_after_failed_wrap", "autogen_agentchat", "openai")
+    # Only the method that failed is wrapped again.
+    assert data["wrapped"] == ["create", "create_stream", "create_stream"]
+    assert data["requests"] == 1
+    assert data["usage_scopes"] == [AGENTCHAT_SCOPE]
+    assert data["prompt_tokens"] == PROMPT_TOKENS
 
 
 # --- Runs in the fresh process --------------------------------------------------------------------
@@ -143,12 +153,21 @@ async def run_direct(base_url):
     )
 
 
-async def run_direct_between_chunks(base_url):
+def stream(base_url):
     from autogen_core.models import UserMessage
 
     client = model_client(base_url, stream_options={"include_usage": True})
+    return client.create_stream([UserMessage(content="hi", source="user")])
+
+
+async def run_stream(base_url):
+    async for _ in stream(base_url):
+        pass
+
+
+async def run_direct_between_chunks(base_url):
     called = False
-    async for _ in client.create_stream([UserMessage(content="hi", source="user")]):
+    async for _ in stream(base_url):
         if not called:
             called = True
             await run_direct(base_url)
@@ -158,7 +177,34 @@ SCENARIOS = {
     "team": run_team,
     "direct": run_direct,
     "direct_between_chunks": run_direct_between_chunks,
+    "retry_after_failed_wrap": run_stream,
 }
+
+
+@contextmanager
+def first_stream_wrap_fails(attempts):
+    from traceroot.instrumentation import autogen_agentchat
+
+    wrap = autogen_agentchat.wrap_function_wrapper
+
+    def flaky_wrap(module, name, wrapper):
+        method = name.rpartition(".")[2]
+        attempts.append(method)
+        if method == "create_stream" and attempts.count(method) == 1:
+            raise AttributeError(name)
+        return wrap(module, name, wrapper)
+
+    with patch.object(autogen_agentchat, "wrap_function_wrapper", flaky_wrap):
+        yield
+
+
+def reinstrument():
+    from opentelemetry import trace
+
+    from traceroot.instrumentation.autogen_agentchat import AutogenAgentChatInstrumentor
+
+    AutogenAgentChatInstrumentor().uninstrument()
+    AutogenAgentChatInstrumentor().instrument(tracer_provider=trace.get_tracer_provider())
 
 
 def run_mock(scenario, integrations):
@@ -167,7 +213,12 @@ def run_mock(scenario, integrations):
     import traceroot
 
     exporter = InMemorySpanExporter()
-    with patch("traceroot.transport.span_processor.OTLPSpanExporter", return_value=exporter):
+    retry = scenario == "retry_after_failed_wrap"
+    wrapped = []
+    with (
+        patch("traceroot.transport.span_processor.OTLPSpanExporter", return_value=exporter),
+        first_stream_wrap_fails(wrapped) if retry else nullcontext(),
+    ):
         traceroot.initialize(
             api_key="offline-placeholder",
             host_url="http://offline.invalid",
@@ -175,6 +226,8 @@ def run_mock(scenario, integrations):
             git_ref="offline",
             integrations=[traceroot.Integration(name) for name in integrations],
         )
+        if retry:
+            reinstrument()
     with ThreadingHTTPServer(("127.0.0.1", 0), FakeOpenAI) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         asyncio.run(SCENARIOS[scenario](f"http://127.0.0.1:{server.server_port}/v1"))
@@ -186,6 +239,7 @@ def run_mock(scenario, integrations):
         json.dumps(
             {
                 "requests": FakeOpenAI.requests,
+                "wrapped": wrapped,
                 "usage_scopes": [s.instrumentation_scope.name for s in usage],
                 "prompt_tokens": sum(s.attributes["llm.token_count.prompt"] for s in usage),
             }

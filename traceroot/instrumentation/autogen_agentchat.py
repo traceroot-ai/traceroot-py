@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncGenerator, Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from openinference.instrumentation.autogen_agentchat import AutogenAgentChatInstrumentor as _Inner
 from opentelemetry import trace as otel_trace
@@ -60,31 +60,33 @@ async def _create_stream(
 class AutogenAgentChatInstrumentor:
     """Wraps AutoGen's OpenAI client, then installs OpenInference's AgentChat instrumentor."""
 
-    _wrapped: bool = False
+    # Methods wrapped so far. They stay wrapped, so a retry only wraps the ones that failed.
+    _wrapped: ClassVar[set[str]] = set()
 
     def instrument(self, tracer_provider: TracerProvider | None = None, **kwargs: Any) -> None:
         # First, so that OpenInference's wrappers go around these and their span is current here.
-        self._wrap_openai_client()
+        if not _Inner().is_instrumented_by_opentelemetry:
+            self._wrap_openai_client()
         _Inner().instrument(tracer_provider=tracer_provider, **kwargs)
 
     def _wrap_openai_client(self) -> None:
-        if AutogenAgentChatInstrumentor._wrapped:
-            return
         module = "autogen_ext.models.openai._openai_client"
-        try:
-            wrap_function_wrapper(module, "BaseOpenAIChatCompletionClient.create", _create)
-            wrap_function_wrapper(
-                module, "BaseOpenAIChatCompletionClient.create_stream", _create_stream
-            )
-        except ImportError:  # autogen-ext or openai is not installed: no calls to mark
-            return
-        except Exception:
-            logger.warning(
-                "traceroot: could not wrap AutoGen's OpenAI client; with the OpenAI integration "
-                "also enabled, its calls may be counted twice.",
-                exc_info=True,
-            )
-        AutogenAgentChatInstrumentor._wrapped = True
+        for method, wrapper in (("create", _create), ("create_stream", _create_stream)):
+            if method in self._wrapped:
+                continue
+            try:
+                wrap_function_wrapper(module, f"BaseOpenAIChatCompletionClient.{method}", wrapper)
+            except ImportError:  # autogen-ext or openai is not installed: no calls to mark
+                return
+            except Exception:
+                logger.warning(
+                    "traceroot: could not wrap %s of AutoGen's OpenAI client; with the OpenAI "
+                    "integration also enabled, its calls may be counted twice.",
+                    method,
+                    exc_info=True,
+                )
+            else:
+                self._wrapped.add(method)
 
     def uninstrument(self, **_kwargs: object) -> None:
         _Inner().uninstrument()
