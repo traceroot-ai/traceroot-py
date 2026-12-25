@@ -14,6 +14,7 @@ emits (the instrumentor dispatches on ``type(message).__name__``).
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from types import SimpleNamespace
 
@@ -228,6 +229,29 @@ async def test_tool_spans_nest_under_their_llm_span():
 
 
 @pytest.mark.asyncio
+async def test_a_tool_result_between_the_blocks_of_one_call_does_not_split_it():
+    """The Agent SDK sends one message per content block. With two tools in one answer, the first
+    one's result can arrive before the second one's block."""
+    provider, exporter = _provider()
+    await _run(
+        provider,
+        [
+            AssistantMessage([ToolUseBlock(id="t1", name="Bash")], model="m", message_id="m1"),
+            UserMessage([ToolResultBlock(tool_use_id="t1", content="one")]),
+            AssistantMessage([ToolUseBlock(id="t2", name="Bash")], model="m", message_id="m1"),
+            UserMessage([ToolResultBlock(tool_use_id="t2", content="two")]),
+            AssistantMessage([TextBlock("done")], model="m", message_id="m2"),
+            ResultMessage("done", usage={"input_tokens": 5, "output_tokens": 2}),
+        ],
+    )
+    spans = exporter.get_finished_spans()
+    calls = [s for s in spans if s.name == "anthropic.messages.create"]
+    tools = [s for s in spans if s.name == "Bash"]
+    assert len(calls) == 2
+    assert {s.parent.span_id for s in tools} == {calls[0].context.span_id}
+    assert len(json.loads(calls[0].attributes["output.value"])) == 2
+
+
 async def test_turns_split_on_tool_result_when_message_id_absent():
     """message_id is an OPTIONAL SDK field. When it is missing, turns separated by a
     tool_result must still become DISTINCT LLM spans (the tool_result is the boundary),
@@ -561,10 +585,12 @@ async def test_nothing_is_added_when_nothing_is_missing():
     assert _main(exporter) == [(OPUS, MAIN)]
 
 
-async def test_a_result_ends_the_turn_when_message_id_is_absent():
+@pytest.mark.parametrize("message_id", [None, "reused"])
+async def test_a_result_ends_the_turn_when_message_id_does_not_tell(message_id):
     totals = {"claude_opus_5_5": MAIN, "claude_haiku_5_5": SUB}
     first = _result(MAIN, claude_opus_5_5=MAIN)
-    exporter = await _run_with([_answer(None), first, _answer(None, HAIKU), _result(SUB, **totals)])
+    answers = [_answer(message_id), _answer(message_id, HAIKU)]
+    exporter = await _run_with([answers[0], first, answers[1], _result(SUB, **totals)])
     assert _main(exporter) == [(OPUS, MAIN), (HAIKU, SUB)]
     assert _extra(exporter) == []
 
