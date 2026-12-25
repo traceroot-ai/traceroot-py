@@ -692,6 +692,7 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
                 registered.get("local_run_id"),
                 registered.get("run_id"),
                 registered.get("upload_state"),
+                case_count=case_count,
             )
 
     status = _run_status(result, cancelled=cancelled)
@@ -741,6 +742,7 @@ def _partial_result(
     local_run_id: str | None = None,
     run_id: str | None = None,
     upload_state: UploadState | None = None,
+    case_count: int | None = None,
 ) -> EvalRunResult:
     """Build an incomplete EvalRunResult from the cases that finished before cancel.
 
@@ -770,7 +772,7 @@ def _partial_result(
             dataset_id=dataset_id,
             revision=revision,
             dataset_version_id=version_id,
-            case_count=len(collected),
+            case_count=case_count if case_count is not None else len(collected),
         ),
     )
 

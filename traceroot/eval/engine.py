@@ -1035,6 +1035,10 @@ async def _run_async_inner(
     if evaluation_key is not None and getattr(active_transport, "evaluation_key", "unset") is None:
         active_transport.evaluation_key = evaluation_key
 
+    # A transport can be reused across runs with different selections.
+    if hasattr(active_transport, "case_count"):
+        active_transport.case_count = dataset_ref.case_count
+
     # Client-side run id: the idempotency key for run registration AND the id carried on
     # the result (the platform run_id is separate, assigned by the backend).
     local_run_id = new_run_id()
