@@ -552,9 +552,58 @@ def test_finish_reason_ignores_unusable_output_and_non_llm_spans(memory_exporter
     @observe(type="tool")
     def tool():
         traceroot.update_current_span(output={"choices": [{"finish_reason": "stop"}]})
+        return {"choices": [{"finish_reason": "stop"}]}
 
     generate()
     tool()
     spans = memory_exporter.get_finished_spans()
     assert len(spans) == 2
     assert all("llm.finish_reason" not in span.attributes for span in spans)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("as_object", [False, True])
+async def test_return_captured_llm_finish_reason(memory_exporter, is_async, as_object):
+    import json
+    from types import SimpleNamespace
+
+    from opentelemetry import trace
+
+    def make_response(reason: str):
+        choices = [{"finish_reason": reason}]
+        return (
+            SimpleNamespace(choices=[SimpleNamespace(**c) for c in choices])
+            if as_object
+            else {"choices": choices}
+        )
+
+    if is_async:
+
+        @observe(type="llm")
+        async def call_llm(explicit: str | None = None):
+            if explicit is not None:
+                trace.get_current_span().set_attribute("llm.finish_reason", explicit)
+            traceroot.update_current_span(usage={"output_tokens": 5})
+            return make_response("stop")
+
+        await call_llm()
+        await call_llm(explicit="length")
+    else:
+
+        @observe(type="llm")
+        def call_llm(explicit: str | None = None):
+            if explicit is not None:
+                trace.get_current_span().set_attribute("llm.finish_reason", explicit)
+            traceroot.update_current_span(usage={"output_tokens": 5})
+            return make_response("stop")
+
+        call_llm()
+        call_llm(explicit="length")
+
+    first, second = memory_exporter.get_finished_spans()
+    assert first.attributes["llm.finish_reason"] == "stop"
+    assert json.loads(first.attributes[SpanAttributes.SPAN_OUTPUT]) == {
+        "choices": [{"finish_reason": "stop"}]
+    }
+    assert json.loads(first.attributes[SpanAttributes.LLM_USAGE]) == {"output_tokens": 5}
+    assert second.attributes["llm.finish_reason"] == "length"
