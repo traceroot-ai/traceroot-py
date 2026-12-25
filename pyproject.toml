@@ -56,6 +56,11 @@ agent-framework = [
     "openinference-instrumentation-agent-framework>=0.1.0,<1.0",
     "agent-framework-core>=1.0.0,<2.0",
 ]
+# Microsoft AutoGen AgentChat (not ag2, which the base install covers).
+autogen-agentchat = [
+    "openinference-instrumentation-autogen-agentchat>=0.1.36,<1.0",
+    "autogen-agentchat>=0.5.1,<1.0",
+]
 
 [dependency-groups]
 dev = [
@@ -71,6 +76,10 @@ dev = [
     # ChatAnthropic and LangGraph for tests/test_langchain_anthropic_usage.py.
     "langchain-anthropic>=1.0",
     "langgraph>=1.0",
+    # AgentChat, its tracer and its OpenAI client for tests/test_autogen_agentchat_usage.py.
+    "openinference-instrumentation-autogen-agentchat>=0.1.36",
+    "autogen-agentchat>=0.7",
+    "autogen-ext[openai]>=0.7",
 ]
 
 [project.urls]

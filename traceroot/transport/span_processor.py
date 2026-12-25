@@ -172,18 +172,23 @@ def mark_local_eval_run():
 # prove they are one call, so the integration says so while the call runs, with mark_recorded_by.
 # Platform clients add a suffix to the scope, e.g. "com.anthropic.sdk.python.bedrock".
 _ANTHROPIC_SCOPE = "com.anthropic.sdk.python"
+# OpenAI's SDK starts no spans; these come from the OpenAI integration, which records the same call
+# again when a framework above the client (e.g. AutoGen AgentChat) already has.
+_OPENAI_SCOPE = "openinference.instrumentation.openai"
 _recording_span: ContextVar[Span | None] = ContextVar("traceroot_recording_span", default=None)
 
 
 @contextmanager
 def mark_recorded_by(span: Span | None) -> Iterator[None]:
-    """Keep Anthropic's native spans started in the block out of traceroot's export.
+    """Keep the provider's own spans started in the block out of traceroot's export.
+
+    That is Anthropic's native spans and the OpenAI integration's.
 
     ``span`` records the call.
 
     Keep the block to the code that makes the call: it must not span a ``yield`` to the application,
     whose own API calls are not the recorded one. ``None`` marks nothing. Other processors on the
-    provider still get the native span.
+    provider still get the provider's span.
     """
     token = _recording_span.set(span)
     try:
@@ -194,12 +199,13 @@ def mark_recorded_by(span: Span | None) -> Iterator[None]:
 
 def _is_duplicate_native_span(span: ReadableSpan) -> bool:
     recording = _recording_span.get()
-    # A call whose integration span is not recorded keeps its native span: it is the only record.
+    # A call whose integration span is not recorded keeps its provider span: it is the only record.
     if recording is None or not recording.is_recording():
         return False
     scope = span.instrumentation_scope
     return scope is not None and (
-        scope.name == _ANTHROPIC_SCOPE or scope.name.startswith(f"{_ANTHROPIC_SCOPE}.")
+        scope.name in (_ANTHROPIC_SCOPE, _OPENAI_SCOPE)
+        or scope.name.startswith(f"{_ANTHROPIC_SCOPE}.")
     )
 
 
@@ -342,7 +348,7 @@ class TracerootSpanProcessor(BatchSpanProcessor):
         # flight may still stamp attributes).
         self._shut_down = False
         # Recording spans started inside a local=True eval run (joined host provider, whose sampler
-        # is left alone): drop them at on_end so they never reach traceroot. Also holds the native
+        # is left alone): drop them at on_end so they never reach traceroot. Also holds the provider
         # spans of a model call an integration records (see mark_recorded_by).
         self._local_eval_span_ids: OrderedDict[int, None] = OrderedDict()
 
