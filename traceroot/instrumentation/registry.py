@@ -246,7 +246,7 @@ def initialize_integrations(
             if entry.hide_messages and not shared_provider:
                 config = _hide_messages_config()
                 instrumentor.instrument(tracer_provider=tracer_provider, config=config)
-                if config.hide_input_messages or config.hide_output_messages:
+                if config.hide_input_messages and config.hide_output_messages:
                     hidden.append(instrument.value)
             else:
                 instrumentor.instrument(tracer_provider=tracer_provider)

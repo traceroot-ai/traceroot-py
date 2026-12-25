@@ -125,14 +125,13 @@ def test_explicit_openinference_setting_wins(provider, exporter, monkeypatch, en
 
 
 @pytest.mark.parametrize(
-    ("value", "shared", "notices"),
-    [(None, False, 1), ("false", False, 0), (None, True, 0)],
-    ids=["hidden", "user-keeps-them", "host-provider"],
+    ("kept", "shared", "notices"),
+    [((), False, 1), (("INPUT", "OUTPUT"), False, 0), (("INPUT",), False, 0), ((), True, 0)],
+    ids=["hidden", "user-keeps-both", "user-keeps-one", "host-provider"],
 )
-def test_logs_once_how_to_keep_messages(provider, monkeypatch, caplog, value, shared, notices):
-    if value:
-        monkeypatch.setenv("OPENINFERENCE_HIDE_INPUT_MESSAGES", value)
-        monkeypatch.setenv("OPENINFERENCE_HIDE_OUTPUT_MESSAGES", value)
+def test_logs_once_how_to_keep_messages(provider, monkeypatch, caplog, kept, shared, notices):
+    for direction in kept:
+        monkeypatch.setenv(f"OPENINFERENCE_HIDE_{direction}_MESSAGES", "false")
     with caplog.at_level(logging.INFO, logger="traceroot.instrumentation.registry"):
         initialize_integrations(
             provider, [Integration.OPENAI, Integration.LANGCHAIN], shared_provider=shared
