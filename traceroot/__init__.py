@@ -142,10 +142,20 @@ def get_client() -> TracerootClient | None:
     return _client
 
 
-def flush() -> None:
-    """Flush all pending traces."""
+def flush(timeout: float | None = None) -> bool:
+    """Flush all pending traces.
+
+    Args:
+        timeout: Maximum time in seconds to wait for pending spans to export.
+            Defaults to ``min(client.timeout, 5.0)``.
+
+    Returns:
+        True if pending spans flushed within the timeout (or no client is
+        initialized), False if the flush timed out.
+    """
     if _client:
-        _client.flush()
+        return _client.flush(timeout=timeout)
+    return True
 
 
 def shutdown() -> None:

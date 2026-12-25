@@ -2,6 +2,7 @@
 
 import atexit
 import logging
+import math
 import os
 import sys
 
@@ -12,6 +13,7 @@ from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 from traceroot.constants import (
     DEFAULT_FLUSH_AT,
     DEFAULT_FLUSH_INTERVAL,
+    DEFAULT_FLUSH_TIMEOUT,
     DEFAULT_HOST_URL,
     DEFAULT_TIMEOUT,
 )
@@ -308,10 +310,24 @@ class TracerootClient:
         """Get the span processor for OTel integration."""
         return self._span_processor
 
-    def flush(self) -> None:
-        """Flush all pending traces."""
-        if self._span_processor:
-            self._span_processor.force_flush()
+    def flush(self, timeout: float | None = None) -> bool:
+        """Flush all pending traces.
+
+        Args:
+            timeout: Maximum time in seconds to wait for pending spans to export.
+                Defaults to ``min(self.timeout, DEFAULT_FLUSH_TIMEOUT)``.
+
+        Returns:
+            True if all pending spans flushed within the timeout (or if tracing
+            is disabled), False if the flush timed out.
+        """
+        if not self._span_processor:
+            return True
+        effective = timeout if timeout is not None else min(self.timeout, DEFAULT_FLUSH_TIMEOUT)
+        if isinstance(effective, bool) or not math.isfinite(effective) or effective <= 0:
+            raise ValueError(f"flush timeout must be a positive finite number, got {effective!r}")
+        timeout_millis = max(1, int(effective * 1000))
+        return self._span_processor.force_flush(timeout_millis)
 
     def shutdown(self) -> None:
         """Shutdown the client gracefully."""

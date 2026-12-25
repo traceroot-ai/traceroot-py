@@ -33,6 +33,9 @@ DEFAULT_FLUSH_AT = 100
 DEFAULT_FLUSH_INTERVAL = 5.0
 """Default interval in seconds between automatic flushes."""
 
+DEFAULT_FLUSH_TIMEOUT = 5.0
+"""Default timeout in seconds for flush() calls."""
+
 DEFAULT_TIMEOUT = 30.0
 """Default HTTP request timeout in seconds."""
 

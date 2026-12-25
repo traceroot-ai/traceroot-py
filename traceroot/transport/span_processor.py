@@ -512,6 +512,8 @@ class TracerootSpanProcessor(BatchSpanProcessor):
 
         self._flush_at = flush_at
         self._flush_interval = flush_interval
+        self._flush_lock = threading.Lock()
+        self._flush_attempt: tuple[threading.Event, list[bool]] | None = None
         self._git_repo = git_repo
         self._git_ref = git_ref
         self._redact = redact
@@ -671,7 +673,39 @@ class TracerootSpanProcessor(BatchSpanProcessor):
         # provider from flushing the processors registered after this one.
         if self._shut_down:
             return True
-        return super().force_flush(timeout_millis)
+
+        # OpenTelemetry's BatchSpanProcessor.force_flush ignores timeout_millis and blocks
+        # synchronously inside the HTTP exporter. Run it on a single daemon thread so callers
+        # (e.g. serverless handlers) are never held up past timeout_millis.
+        timeout_s = max(0.0, timeout_millis / 1000.0)
+        with self._flush_lock:
+            attempt = self._flush_attempt
+            if attempt is None or attempt[0].is_set():
+                done = threading.Event()
+                result_box = [False]
+                attempt = (done, result_box)
+                self._flush_attempt = attempt
+
+                def _run_flush(event: threading.Event, box: list[bool]) -> None:
+                    try:
+                        box[0] = super(TracerootSpanProcessor, self).force_flush(timeout_millis)
+                    except Exception as exc:
+                        logger.debug("TracerootSpanProcessor: force_flush failed: %s", exc)
+                    finally:
+                        event.set()
+
+                threading.Thread(
+                    target=_run_flush,
+                    args=(done, result_box),
+                    name="traceroot-flush",
+                    daemon=True,
+                ).start()
+
+        done, result_box = attempt
+        if not done.wait(timeout=timeout_s):
+            logger.warning("traceroot: flush timed out after %.2fs", timeout_s)
+            return False
+        return result_box[0]
 
     @property
     def flush_at(self) -> int:
