@@ -119,37 +119,6 @@ class TracerootClient:
         self._integrations = integrations
         self._redact = redact
 
-        # Resolve git context: explicit > env > CI vars > auto-detect.
-        # `or None` so an empty env var ("") is treated as unset — otherwise it
-        # would block fallback detection and suppress the missing-context warning.
-        self.git_repo = git_repo or os.environ.get(TRACEROOT_GIT_REPO) or None
-        self.git_ref = git_ref or os.environ.get(TRACEROOT_GIT_REF) or None
-
-        if self.git_repo is None or self.git_ref is None:
-            ci = harvest_ci_git_context()
-            self.git_repo = self.git_repo or ci["git_repo"]
-            self.git_ref = self.git_ref or ci["git_ref"]
-
-        if self.git_repo is None or self.git_ref is None:
-            from_files = git_context_from_files()
-            self.git_repo = self.git_repo or from_files["git_repo"]
-            self.git_ref = self.git_ref or from_files["git_ref"]
-
-        if self.git_repo is None or self.git_ref is None:
-            auto = auto_detect_git_context()
-            self.git_repo = self.git_repo or auto.get("git_repo")
-            self.git_ref = self.git_ref or auto.get("git_ref")
-
-        if self.git_repo is None or self.git_ref is None:
-            logger.warning(
-                "traceroot: git context incomplete (repo=%s, ref=%s). The AI "
-                "agent needs both to correlate traces to source. Set "
-                "TRACEROOT_GIT_REPO / TRACEROOT_GIT_REF — see "
-                "https://traceroot.ai/docs/tracing/git-context",
-                self.git_repo or "unset",
-                self.git_ref or "unset",
-            )
-
         self._enabled = enabled and bool(self.api_key)
         if enabled and not self.api_key:
             logger.warning(
@@ -157,6 +126,48 @@ class TracerootClient:
                 "Set the TRACEROOT_API_KEY environment variable or pass "
                 "api_key= to traceroot.initialize()."
             )
+
+        # Resolve git context: explicit > env > CI vars > auto-detect.
+        # Only TracerootSpanProcessor stamps it on exported spans, and a disabled
+        # client never creates one -- so a disabled client skips the whole thing,
+        # rather than shelling out to git (and warning about a value it will never
+        # use) for a value it will never use. eval/provenance.py resolves git on its
+        # own when the client has no value, so this doesn't lose run metadata.
+        # Explicit constructor values are always kept, so a disabled client that is
+        # still used for provenance doesn't lose them.
+        self.git_repo = git_repo or None
+        self.git_ref = git_ref or None
+        if self._enabled:
+            # `or None` so an empty env var ("") is treated as unset — otherwise it
+            # would block fallback detection and suppress the missing-context warning.
+            self.git_repo = git_repo or os.environ.get(TRACEROOT_GIT_REPO) or None
+            self.git_ref = git_ref or os.environ.get(TRACEROOT_GIT_REF) or None
+
+            if self.git_repo is None or self.git_ref is None:
+                ci = harvest_ci_git_context()
+                self.git_repo = self.git_repo or ci["git_repo"]
+                self.git_ref = self.git_ref or ci["git_ref"]
+
+            if self.git_repo is None or self.git_ref is None:
+                from_files = git_context_from_files()
+                self.git_repo = self.git_repo or from_files["git_repo"]
+                self.git_ref = self.git_ref or from_files["git_ref"]
+
+            if self.git_repo is None or self.git_ref is None:
+                auto = auto_detect_git_context()
+                self.git_repo = self.git_repo or auto.get("git_repo")
+                self.git_ref = self.git_ref or auto.get("git_ref")
+
+            if self.git_repo is None or self.git_ref is None:
+                logger.warning(
+                    "traceroot: git context incomplete (repo=%s, ref=%s). The AI "
+                    "agent needs both to correlate traces to source. Set "
+                    "TRACEROOT_GIT_REPO / TRACEROOT_GIT_REF — see "
+                    "https://traceroot.ai/docs/tracing/git-context",
+                    self.git_repo or "unset",
+                    self.git_ref or "unset",
+                )
+
         self._span_processor: TracerootSpanProcessor | None = None
         self._provider: TracerProvider | None = None
         self._initialized = False
