@@ -161,6 +161,7 @@ class TracerootClient:
         self._provider: TracerProvider | None = None
         self._initialized = False
         self._instrumented: list[Integration] = []
+        self._warned_agents_tracing_disabled = False
 
         if self._enabled:
             self._initialize()
@@ -227,6 +228,26 @@ class TracerootClient:
                 tracer_provider=self._provider,
                 integrations=self._integrations,
             )
+            self._warn_if_agents_tracing_disabled()
+
+    def _warn_if_agents_tracing_disabled(self) -> None:
+        """Warn once if OpenAI Agents SDK runs can't be traced.
+
+        Checked again on flush and shutdown, because an app can turn tracing off after
+        initialize().
+        """
+        if self._warned_agents_tracing_disabled or "openai_agents" not in self._instrumented:
+            return
+
+        from traceroot.instrumentation.registry import is_openai_agents_tracing_disabled
+
+        if is_openai_agents_tracing_disabled():
+            self._warned_agents_tracing_disabled = True
+            logger.warning(
+                "traceroot: tracing is turned off in the OpenAI Agents SDK, so agent runs are not "
+                "sent to traceroot. Remove agents.set_tracing_disabled(True) and unset "
+                "OPENAI_AGENTS_DISABLE_TRACING to see them."
+            )
 
     @property
     def enabled(self) -> bool:
@@ -240,12 +261,14 @@ class TracerootClient:
 
     def flush(self) -> None:
         """Flush all pending traces."""
+        self._warn_if_agents_tracing_disabled()
         if self._span_processor:
             self._span_processor.force_flush()
 
     def shutdown(self) -> None:
         """Shutdown the client gracefully."""
         if self._span_processor:
+            self._warn_if_agents_tracing_disabled()
             self._span_processor.shutdown()
             self._span_processor = None
 
