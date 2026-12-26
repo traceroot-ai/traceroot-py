@@ -134,7 +134,7 @@ _BUILTIN_REGISTRY: dict[Integration, InstrumentorEntry] = {
     ),
     Integration.MISTRAL: InstrumentorEntry(
         package="mistralai",
-        module_path="openinference.instrumentation.mistralai",
+        module_path="traceroot.instrumentation.mistral",
         class_name="MistralAIInstrumentor",
     ),
     Integration.PYDANTIC_AI: InstrumentorEntry(
