@@ -1,5 +1,7 @@
 """The traceroot.eval.runner module (discovery, events, artifacts, local-only)."""
 
+import dataclasses
+import itertools
 import json
 import os
 import subprocess
@@ -9,7 +11,9 @@ from pathlib import Path
 import pytest
 
 import traceroot
-from traceroot.eval.runner import Emitter, discover, run_suite
+from traceroot.eval import evaluate
+from traceroot.eval.runner import Emitter, discover, run_suite, write_artifacts
+from traceroot.utils import serialize_value
 
 # ---------------------------------------------------------------------------
 # Eval fixtures written to disk (real modules the runner imports)
@@ -54,6 +58,37 @@ ds.add(input="ok", id="ok", expected="ok")
 ds.add(input="boom", id="err", expected="boom")
 
 mixed_eval = Evaluation(name="mixed", dataset=ds, task=task, scorers=[good, bad])
+"""
+
+ODD_METADATA_EVAL = """
+from traceroot.eval import Dataset, Evaluation
+
+class Unprintable(Exception):
+    def __str__(self):
+        raise ValueError("no text")
+
+class Refuses:
+    def __init__(self, error):
+        self.error = error
+
+    def __getattribute__(self, name):
+        raise object.__getattribute__(self, "error")
+
+def nested(levels):
+    value = 1
+    for _ in range(levels):
+        value = {{"n": value}}
+    return value
+
+ds = Dataset("d")
+ds.add("a", id="a")
+odd_metadata_eval = Evaluation(
+    name="odd-metadata",
+    dataset=ds,
+    task=str,
+    scorers=[lambda ctx: 1.0],
+    metadata={{"suite": "nightly", {key}: {value}, "tags": {{"b", "a"}}}},
+)
 """
 
 INSTRUMENTED_EVAL = """
@@ -164,6 +199,65 @@ ERRORS_DATASET = """
 data = Dataset("close")
 for word in ("alpha", "beta", "boom"):
     data.add(input=word, id=word, expected=word.upper())
+"""
+
+# Scorers whose metrics are named in every way the run file must record faithfully.
+OWNERSHIP_EVAL = """
+from traceroot import Dataset, Evaluation, Score
+from traceroot.eval import scorer
+
+@scorer(version="1")
+def exact_match(input, output, expected=None):
+    return output == expected                       # emits its own name
+
+@scorer(version="1", threshold=0.5)
+def grade(input, output):
+    return Score(name="quality", value=0.9)        # a metric under another name
+
+@scorer(version="1", threshold=0.5)
+def multi(input, output):
+    return {"ok": True, "conf": 0.7}               # a metric map
+
+@scorer(version="1")
+def silent(input, output):
+    return None                                    # ran, emitted nothing
+
+@scorer(version="1", threshold=0.9)
+def strict(input, output):
+    return Score(name="lenient", value=0.5)        # named after ANOTHER declared scorer
+
+@scorer(version="1", threshold=0.1)
+def lenient(input, output):
+    return Score(name="lenient_extra", value=0.5)
+
+ds = Dataset("owners")
+for word in ("alpha", "beta"):
+    ds.add(input=word, id=word, expected=word.upper())
+
+owners = Evaluation(
+    name="owners",
+    dataset=ds,
+    task=lambda x: x.upper(),
+    scorers=[exact_match, grade, multi, silent, strict, lenient],
+    metadata={"model": "m-1", "prompt": "v3"},
+)
+"""
+
+# Every task raises, so no scorer runs on any case.
+NO_SCORER_RAN_EVAL = """
+from traceroot import Dataset, Evaluation
+from traceroot.eval import scorer
+
+def task(x):
+    raise ValueError("task down")
+
+@scorer(version="1")
+def exact_match(input, output, expected=None):
+    return output == expected
+
+ds = Dataset("none")
+ds.add(input="alpha", id="alpha", expected="ALPHA")
+none_ran = Evaluation(name="none-ran", dataset=ds, task=task, scorers=[exact_match])
 """
 
 
@@ -499,6 +593,10 @@ class TestAFinishedRunWhoseCloseFails:
         closed_doc, closed_cases = _saved_run(closed_events)
         assert closed_doc["upload"]["close_confirmed"] is True
         assert _run_content(run_doc) == _run_content(closed_doc)
+        # That includes the ownership and the SDK, recorded as for any run.
+        assert run_doc["emitted_metrics"] == {"exact": ["exact"]}
+        assert run_doc["sdk_language"] == "python"
+        assert run_doc["sdk_version"] == events[0]["sdk_version"]  # the hello event's
         assert run_doc["dataset"] == closed_doc["dataset"]
         assert [_case_content(c) for c in run_doc["cases"]] == [
             _case_content(c) for c in closed_doc["cases"]
@@ -647,6 +745,127 @@ class TestAFinishedRunWhoseCloseFails:
             "OSError: the run file was not written",
         ]
         assert lines[-1] == errors[-1]
+
+
+def _run_capturing_result(tmp_path, monkeypatch, name, body):
+    """Run one eval file through run_suite, keeping the EvalRunResult the engine returned.
+    Returns (run file, result)."""
+    from traceroot.eval.evaluation import Evaluation
+
+    returned = []
+    run = Evaluation.run
+    monkeypatch.setattr(
+        Evaluation, "run", lambda self, **kw: returned.append(run(self, **kw)) or returned[-1]
+    )
+    d = _write_eval(tmp_path, name, body)
+    events = _collect([d], {"out_dir": str(tmp_path / "runs")})
+    run_doc, _ = _saved_run(events)
+    return run_doc, returned[0]
+
+
+class TestRunFileOwnershipAndProvenance:
+    """The run file records which scorer emitted which metric, exactly as the engine saw it, the
+    SDK that wrote it, and the run's metadata, as a saved result does."""
+
+    def test_ownership_is_recorded_as_the_engine_saw_it(self, tmp_path, monkeypatch):
+        run_doc, _ = _run_capturing_result(tmp_path, monkeypatch, "owners.py", OWNERSHIP_EVAL)
+        assert run_doc["emitted_metrics"] == {
+            "exact_match": ["exact_match"],
+            "grade": ["quality"],
+            "multi": ["conf", "ok"],
+            "silent": [],
+            # Recorded as produced, not corrected by name: strict emitted "lenient".
+            "strict": ["lenient"],
+            "lenient": ["lenient_extra"],
+        }
+
+    def test_a_run_in_which_no_scorer_ran_records_null(self, tmp_path, monkeypatch):
+        run_doc, _ = _run_capturing_result(tmp_path, monkeypatch, "none_ran.py", NO_SCORER_RAN_EVAL)
+        assert "emitted_metrics" in run_doc
+        assert run_doc["emitted_metrics"] is None
+        assert [s["name"] for s in run_doc["scorer_specs"]] == ["exact_match"]
+
+    def test_policy_ownership_and_metadata_equal_what_the_result_saves(self, tmp_path, monkeypatch):
+        run_doc, result = _run_capturing_result(tmp_path, monkeypatch, "owners.py", OWNERSHIP_EVAL)
+        saved_path = tmp_path / "saved.json"
+        result.save(str(saved_path))
+        saved = json.loads(saved_path.read_text())
+        assert run_doc["scorer_specs"] == saved["scorer_specs"]
+        assert run_doc["emitted_metrics"] == saved["emitted_metrics"]
+        assert run_doc["metadata"] == saved["metadata"]
+        assert run_doc["metadata"]["model"] == "m-1"
+        assert run_doc["metadata"]["prompt"] == "v3"
+
+    @pytest.mark.parametrize(
+        ("value", "reason"),
+        [
+            ("Refuses(RuntimeError('refused'))", "RuntimeError: refused"),
+            ("Refuses(Unprintable())", "Unprintable"),
+            ("nested(600)", "RecursionError: maximum recursion depth exceeded"),
+            ("'\\ud800'", "UnicodeEncodeError: 'utf-8' codec can't encode"),
+            ("10**5000", "ValueError: Exceeds the limit (4300 digits)"),
+        ],
+        ids=["raises", "raises-unprintable", "deep-nesting", "lone-surrogate", "huge-int"],
+    )
+    def test_metadata_json_cannot_hold_costs_only_its_key(
+        self, tmp_path, monkeypatch, value, reason
+    ):
+        body = ODD_METADATA_EVAL.format(key='"odd"', value=value)
+        run_doc, _ = _run_capturing_result(tmp_path, monkeypatch, "odd.py", body)
+        metadata = run_doc["metadata"]
+        assert metadata["suite"] == "nightly"
+        assert metadata["tags"] == ["a", "b"]
+        assert metadata["odd"].keys() == {"unserializable", "reason"}
+        assert metadata["odd"]["unserializable"] is True
+        assert metadata["odd"]["reason"].startswith(reason)
+
+    def test_a_metadata_key_json_cannot_hold_costs_only_itself(self, tmp_path, monkeypatch):
+        body = ODD_METADATA_EVAL.format(key="'\\ud800'", value="1")
+        run_doc, _ = _run_capturing_result(tmp_path, monkeypatch, "odd.py", body)
+        metadata = run_doc["metadata"]
+        assert metadata["suite"] == "nightly"
+        assert metadata["tags"] == ["a", "b"]
+        odd = [v for k, v in metadata.items() if k.startswith("<unserializable key ")]
+        assert [v["unserializable"] for v in odd] == [True]
+
+    def test_metadata_is_saved_however_deep_it_is(self, tmp_path):
+        # A value that converts on its own sits deeper in the file. Around the limit, whichever
+        # way each one goes, the file is written.
+        def nested(levels):
+            value = 1
+            for _ in range(levels):
+                value = {"n": value}
+            return value
+
+        def converts(levels):
+            try:
+                serialize_value(nested(levels))
+            except RecursionError:
+                return False
+            return True
+
+        result = evaluate(
+            name="n", dataset=[{"input": 1}], task=str, scorers=[lambda ctx: 1.0], local=True
+        )
+        limit = next(levels for levels in itertools.count(0, 10) if not converts(levels))
+        kept = set()
+        for levels in range(limit - 30, limit + 1):
+            run_path = tmp_path / "run.json"
+            write_artifacts(
+                dataclasses.replace(result, metadata={"suite": "s", "deep": nested(levels)}),
+                run_path,
+                tmp_path / "run.cases.jsonl",
+                status="completed",
+                run_mode="full",
+                is_final=True,
+                sample_count=None,
+                sample_seed=None,
+                candidate_version=None,
+            )
+            metadata = json.loads(run_path.read_text())["metadata"]
+            assert metadata["suite"] == "s"
+            kept.add(metadata["deep"] == nested(levels))
+        assert kept == {True, False}  # both sides of the limit were tried
 
 
 class TestModuleInvocation:

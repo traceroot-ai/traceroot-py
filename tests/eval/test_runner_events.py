@@ -98,6 +98,18 @@ class TestEventEnrichment:
         assert "created_at" in done
         assert done["dataset"]["dataset_id"] == "ds_remote"
 
+    def test_run_file_names_the_sdk_the_hello_event_names(self, tmp_path):
+        d = _write(tmp_path, "simple_eval.py", SIMPLE_EVAL)
+        out = tmp_path / "runs"
+        events = _collect([d], {"out_dir": str(out)})
+        hello = events[0]
+        assert hello["type"] == "hello"
+        done = next(e for e in events if e["type"] == "evaluation_completed")
+        run_doc = json.loads(Path(done["artifact"]["run"]).read_text())
+        assert run_doc["sdk_language"] == "python"
+        assert run_doc["sdk_version"] == hello["sdk_version"]
+        assert isinstance(run_doc["sdk_version"], str) and run_doc["sdk_version"]
+
     def test_artifact_has_created_at(self, tmp_path):
         d = _write(tmp_path, "simple_eval.py", SIMPLE_EVAL)
         out = tmp_path / "runs"

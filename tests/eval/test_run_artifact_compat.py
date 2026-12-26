@@ -3,7 +3,15 @@ save() shape and the runner's run.json, so a loaded run reconstructs cases + sco
 
 import json
 
-from traceroot.eval import Dataset, EvalCase, EvalRunResult, evaluate
+from traceroot.eval import (
+    Dataset,
+    EvalCase,
+    EvalRunResult,
+    FakeTransport,
+    Score,
+    evaluate,
+    scorer,
+)
 from traceroot.eval.runner import write_artifacts
 
 
@@ -67,6 +75,72 @@ class TestRunArtifactReader:
         run_p = _write_runner_artifact(run, tmp_path)
 
         assert EvalRunResult.load(str(run_p)).scorer_specs == specs
+
+
+class TestRunnerFileRoundTrip:
+    """A runner run file loads back with the policy, ownership and metadata the run recorded, and
+    re-uploads with them: the scorer specs at registration, the run's metadata on create_run and
+    the ownership manifest on finish_run."""
+
+    def test_policy_ownership_and_metadata_survive_load_and_reupload(self, tmp_path, monkeypatch):
+        from traceroot.eval import platform as platform_mod
+
+        @scorer(version="2", threshold=0.5)
+        def grade(input, output):
+            return Score(name="quality", value=0.9)
+
+        @scorer(version="1")
+        def multi(input, output):
+            return {"ok": True, "conf": 0.7}
+
+        @scorer(version="1")
+        def silent(input, output):
+            return None
+
+        result = evaluate(
+            name="r",
+            dataset=_ds(1),
+            task=echo,
+            scorers=[grade, multi, silent],
+            metadata={"model": "m-1"},
+        )
+        assert result.emitted_metrics == {
+            "grade": ["quality"],
+            "multi": ["conf", "ok"],
+            "silent": [],
+        }
+        loaded = EvalRunResult.load(str(_write_runner_artifact(result, tmp_path)))
+        assert loaded.scorer_specs == result.scorer_specs
+        assert loaded.emitted_metrics == result.emitted_metrics
+        assert loaded.metadata == result.metadata
+        assert loaded.metadata["model"] == "m-1"
+
+        # The re-upload builds a PlatformTransport from the loaded run: record what it declares.
+        built = []
+
+        class _Platform(FakeTransport):
+            def __init__(self, dataset_id, **kwargs):
+                super().__init__()
+                self.kwargs = kwargs
+                built.append(self)
+
+        monkeypatch.setattr(platform_mod, "PlatformTransport", _Platform)
+        loaded.upload()
+        assert built[0].kwargs["scorer_specs"] == result.scorer_specs
+        assert built[0].last_run_metadata == result.metadata
+        assert built[0].last_emitted_metrics == result.emitted_metrics
+
+    def test_a_runner_file_without_the_fields_still_loads(self, tmp_path):
+        run = evaluate(name="r", dataset=_ds(1), task=echo, scorers=[acc])
+        older = json.loads(_write_runner_artifact(run, tmp_path).read_text())
+        for key in ("scorer_specs", "emitted_metrics", "metadata", "sdk_language", "sdk_version"):
+            older.pop(key, None)
+        loaded = EvalRunResult.from_dict(older)
+        assert loaded.local_run_id == run.local_run_id
+        assert loaded.scorer_specs is None
+        assert loaded.emitted_metrics is None
+        assert loaded.metadata is None
+        assert loaded.item_results[0].scores[0].value == 1.0
 
 
 class TestUploadBlock:

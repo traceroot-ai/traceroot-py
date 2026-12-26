@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from traceroot.eval import Dataset
+from traceroot.eval import Dataset, evaluate, pull_dataset
 
 
 class FakeBackend:
@@ -67,6 +67,10 @@ def _sync():
     return sync
 
 
+def _one(ctx) -> float:
+    return 1.0
+
+
 def _dataset() -> Dataset:
     d = Dataset("roundtrip")
     d.add(
@@ -75,6 +79,11 @@ def _dataset() -> Dataset:
         metadata={"10": "x", "2": "y", "raw": b"hi"},
     )
     d.add(input={"plain": "case"})
+    d.add(
+        input="o\u00f9 est \u65e5\u672c \U0001f600 ?",
+        expected=0.1 + 0.2,
+        metadata={"z": -0.0, "n": 2**60},
+    )
     return d
 
 
@@ -87,6 +96,29 @@ def test_push_then_pull_recomputes_the_same_revision(backend):
 
     pulled_revision = sync._published_revision(snapshot.dataset_id, "dsv_1")
     assert pulled_revision == snapshot.revision
+
+
+@pytest.mark.parametrize(
+    "select", [None, lambda case: isinstance(case.input, str)], ids=["every-case", "select"]
+)
+def test_a_run_records_one_revision_for_a_dataset_its_snapshot_and_a_pull(backend, select):
+    """A run records the content of the cases it ran, so the same cases record the same revision
+    however they were handed over: the dataset, its snapshot, or either of those pulled back."""
+    local = _dataset()
+    _sync().push_dataset(local.snapshot(), None)
+    pulled = pull_dataset(local.dataset_id, api_key="k", host_url="https://h")
+
+    def revision(data):
+        run = evaluate(
+            name="rt", dataset=data, task=lambda x: x, scorers=[_one], local=True, select=select
+        )
+        assert run.case_count == (1 if select else 3)
+        return run.dataset.revision
+
+    recorded = {revision(d) for d in (local, local.snapshot(), pulled, pulled.snapshot())}
+    assert len(recorded) == 1
+    if select is None:
+        assert recorded == {local.snapshot().revision}
 
 
 def test_second_push_of_unchanged_content_is_a_noop_and_never_prompts(backend):
