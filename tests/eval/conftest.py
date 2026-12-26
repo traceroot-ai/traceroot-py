@@ -4,9 +4,15 @@ Evaluation is cloud-only: a run always reports through a transport. Most tests e
 engine/scoring/dataset and don't care about the wire, so this defaults a bare ``evaluate()``
 (no explicit ``transport=``) to a non-network ``FakeTransport`` stand-in. Tests that need the
 real no-credentials -> raise path opt out with ``@pytest.mark.no_default_transport``.
+
+The usage tests share ``provider`` and ``tracer``: a private tracer provider feeding the usage
+collector, and a tracer on it.
 """
 
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
+
+from traceroot.eval import usage
 
 try:
     from traceroot.eval import engine as _engine_mod
@@ -33,3 +39,17 @@ def _cloud_default_transport(request, monkeypatch):
         lambda *a, **k: _transport_mod.FakeTransport(),
         raising=False,
     )
+
+
+@pytest.fixture
+def provider():
+    """A private provider feeding the usage collector (never the global one)."""
+    p = TracerProvider()
+    p.add_span_processor(usage.collector())
+    yield p
+    p.shutdown()
+
+
+@pytest.fixture
+def tracer(provider):
+    return provider.get_tracer("test")
