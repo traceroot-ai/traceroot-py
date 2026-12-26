@@ -372,6 +372,7 @@ class PlatformTransport:
         # (same split as a scorer's key). Defaults to the name at registration, so a caller who
         # never sets one is unaffected; set it to group runs across renames and across SDKs.
         self.evaluation_key = evaluation_key
+        self.case_count: int | None = None
         self.scorer_names = scorer_names or []
         # Rich scorer descriptors (name/version/value_type/direction/threshold). The engine
         # fills this from the actual scorer callables when the caller leaves it None; an
@@ -469,6 +470,8 @@ class PlatformTransport:
         }
         if self.dataset_version_id is not None:
             body["dataset_version_id"] = self.dataset_version_id
+        if self.case_count is not None:
+            body["case_count"] = self.case_count
         # Idempotency key: prefer the one the caller drives with, else our own, else a FRESH one —
         # always sent, so a registration retry (after a lost response) can never create a SECOND
         # run. evaluate()/upload() always supply a client_run_id; this covers a bare create_run().

@@ -442,6 +442,8 @@ class EvalRunResult:
                 # policy-less. None (an older/loaded run without specs) falls back to names.
                 scorer_specs=self.scorer_specs,
             )
+        if hasattr(active, "case_count"):
+            active.case_count = self.dataset.case_count if self.dataset is not None else None
         dataset_name = self.dataset.dataset_id if self.dataset else "<inline>"
         run = active.create_run(
             name=self.name,
