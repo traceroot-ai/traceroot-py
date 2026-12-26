@@ -29,7 +29,7 @@ import threading
 # Re-export using_attributes from OpenInference for convenience
 from openinference.instrumentation import using_attributes
 
-from traceroot.client import TracerootClient
+from traceroot.client import TracerootClient, _validate_flush_timeout
 from traceroot.constants import SDK_VERSION as __version__
 from traceroot.context import get_current_span_id, get_current_trace_id
 from traceroot.decorators import observe
@@ -153,6 +153,8 @@ def flush(timeout: float | None = None) -> bool:
         True if pending spans flushed within the timeout (or no client is
         initialized), False if the flush timed out.
     """
+    if timeout is not None:
+        _validate_flush_timeout(timeout)
     if _client:
         return _client.flush(timeout=timeout)
     return True

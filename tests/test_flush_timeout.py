@@ -185,7 +185,11 @@ def test_flush_rejects_invalid_timeout(memory_exporter, bad_timeout: float):
 
 def test_flush_returns_true_when_disabled_or_uninitialized(memory_exporter):
     assert traceroot.flush() is True
+    with pytest.raises(ValueError, match="positive finite"):
+        traceroot.flush(timeout=0)
 
     traceroot.initialize(api_key="tr-test-key", enabled=False)
     assert traceroot.flush(timeout=1.0) is True
+    with pytest.raises(ValueError, match="positive finite"):
+        traceroot.flush(timeout=0)
     reset_traceroot()

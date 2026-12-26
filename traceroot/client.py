@@ -321,11 +321,10 @@ class TracerootClient:
             True if all pending spans flushed within the timeout (or if tracing
             is disabled), False if the flush timed out.
         """
+        effective = timeout if timeout is not None else min(self.timeout, DEFAULT_FLUSH_TIMEOUT)
+        _validate_flush_timeout(effective)
         if not self._span_processor:
             return True
-        effective = timeout if timeout is not None else min(self.timeout, DEFAULT_FLUSH_TIMEOUT)
-        if isinstance(effective, bool) or not math.isfinite(effective) or effective <= 0:
-            raise ValueError(f"flush timeout must be a positive finite number, got {effective!r}")
         timeout_millis = max(1, int(effective * 1000))
         return self._span_processor.force_flush(timeout_millis)
 
@@ -339,6 +338,11 @@ class TracerootClient:
         self._capture_only = False
         self._initialized = False
         logger.debug("traceroot client shutdown")
+
+
+def _validate_flush_timeout(timeout: float) -> None:
+    if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"flush timeout must be a positive finite number, got {timeout!r}")
 
 
 def _usage_capture_armed() -> bool:
