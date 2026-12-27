@@ -129,6 +129,16 @@ def test_the_applications_own_call_is_kept(scenario):
     assert data["input_tokens"] == len(data["usage_scopes"]) * (INPUT_TOKENS + CACHED_TOKENS)
 
 
+@pytest.mark.parametrize(
+    "scenario", ["agent_in_eval", "stopped_early_in_eval", "cancelled_in_eval"]
+)
+def test_eval_usage_is_what_the_trace_has(scenario):
+    data = run_scenario(scenario)
+    assert data["eval_usage"]["llm_calls"] == 1
+    assert data["eval_usage"]["input_tokens"] == data["input_tokens"]
+    assert data["input_tokens"] == INPUT_TOKENS + CACHED_TOKENS
+
+
 def test_uninstrument_and_instrument_again():
     data = run_scenario("uninstrumented")
     assert sorted(data["usage_scopes"]) == [NATIVE_SCOPE, STRANDS_SCOPE]
@@ -665,7 +675,7 @@ async def _run(scenario):
                     with contextlib.suppress(ValueError):  # The mock never calls the output tool.
                         async for _ in model.structured_output(Answer, question):
                             pass
-                if scenario == "cancelled":
+                if scenario.startswith("cancelled"):
                     agent.cancel()
                 if scenario.startswith("stopped_early"):
                     break
@@ -712,5 +722,16 @@ async def _run(scenario):
     }
 
 
+def _run_in_eval(scenario):
+    from traceroot.eval import usage
+
+    case = usage.CaseUsage("case")
+    with usage.armed(), usage.scope(case, usage.TASK):
+        data = asyncio.run(_run(scenario))
+    return {**data, "eval_usage": case.take()["task"]}
+
+
 if __name__ == "__main__":
-    print(json.dumps(asyncio.run(_run(sys.argv[1]))))
+    name = sys.argv[1]
+    data = _run_in_eval(name) if name.endswith("_in_eval") else asyncio.run(_run(name))
+    print(json.dumps(data))

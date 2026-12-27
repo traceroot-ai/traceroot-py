@@ -467,6 +467,11 @@ def is_duplicate_native_span(span: ReadableSpan) -> bool:
     )
 
 
+def held_spans() -> HeldSpans | None:
+    """Where a duplicate native span waits. ``None`` leaves it out at once."""
+    return _recording.get()[2]
+
+
 # By instrumentation scope, for libraries that emit spans of their own.
 _converters: dict[str, Callable[[], SpanProcessor] | None] = {}
 
@@ -652,7 +657,7 @@ class TracerootSpanProcessor(BatchSpanProcessor):
         if self._shut_down:
             return
         is_duplicate = is_duplicate_native_span(span)
-        held = _recording.get()[2] if is_duplicate else None
+        held = held_spans() if is_duplicate else None
         if in_local_eval_run() or (is_duplicate and held is None):
             with self._paths_lock:
                 self._local_eval_span_ids[span.context.span_id] = None
