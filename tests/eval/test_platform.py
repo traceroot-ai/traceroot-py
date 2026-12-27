@@ -979,3 +979,33 @@ class TestReportingDefaults:
         assert paths[0] == "/api/v1/public/evaluation-runs"
         assert paths[-1].endswith("/complete")
         assert sum(1 for p in paths if p.endswith("/results")) == 2
+
+
+class TestRedirectAuthorization:
+    """_http_json must not forward the Bearer key to a different host on redirect."""
+
+    def _redirected(self, original_url, new_url):
+        import urllib.request
+
+        from traceroot.eval.platform import _RedirectHandler
+
+        req = urllib.request.Request(original_url, method="GET")
+        req.add_header("Authorization", "Bearer secret-key")
+        handler = _RedirectHandler()
+        return handler.redirect_request(req, None, 302, "Found", {}, new_url)
+
+    def test_cross_host_redirect_strips_authorization(self):
+        new_req = self._redirected(
+            "https://app.traceroot.ai/api/v1/public/datasets/ds_1",
+            "https://other.example/api/v1/public/datasets/ds_1",
+        )
+        assert new_req is not None
+        assert not new_req.has_header("Authorization")
+
+    def test_same_host_redirect_keeps_authorization(self):
+        new_req = self._redirected(
+            "https://app.traceroot.ai/api/v1/public/datasets/ds_1",
+            "https://app.traceroot.ai/api/v2/public/datasets/ds_1",
+        )
+        assert new_req is not None
+        assert new_req.get_header("Authorization") == "Bearer secret-key"
