@@ -1,6 +1,10 @@
 """OE-2: result/summary types + per-scorer aggregation."""
 
 import json
+import os
+import stat
+
+import pytest
 
 from traceroot.eval import EvalRunResult, Score
 from traceroot.eval.results import (
@@ -222,3 +226,17 @@ class TestScoreSummary:
     def test_fields(self):
         s = ScoreSummary(name="acc", mean=0.5, count=2)
         assert (s.name, s.mean, s.count) == ("acc", 0.5, 2)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file permissions")
+def test_save_writes_file_with_0600_permissions(tmp_path):
+    items = [_item("a", [Score("acc", 1.0)])]
+    r = EvalRunResult(
+        name="r",
+        item_results=items,
+        score_summary=aggregate_scores(items),
+        upload_state=UploadState(),
+    )
+    p = tmp_path / "run.json"
+    r.save(str(p))
+    assert stat.S_IMODE(p.stat().st_mode) == 0o600

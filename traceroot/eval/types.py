@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -337,6 +338,7 @@ class Dataset:
 
     def save(self, path: str) -> None:
         """Write to disk. ``.jsonl`` = header line + one line per case; else ``.json``."""
+        p = Path(path)
         if path.endswith(".jsonl"):
             header = {
                 "type": "dataset",
@@ -353,9 +355,15 @@ class Dataset:
                 lines.append(
                     json.dumps(normalize({"type": "case", **c.to_dict()}), ensure_ascii=False)
                 )
-            Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+            p.write_text("\n".join(lines) + "\n", encoding="utf-8")
         else:
-            Path(path).write_text(self.to_json(), encoding="utf-8")
+            p.write_text(self.to_json(), encoding="utf-8")
+        # Payload-bearing file: restrict to owner read/write, matching the
+        # runner artifact path (_atomic_write in runner.py).
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
 
     @classmethod
     def load(cls, path: str) -> Dataset:
