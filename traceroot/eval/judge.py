@@ -155,12 +155,14 @@ def _default_complete(
             raise RuntimeError(
                 "llm_judge needs the 'anthropic' package to call this model, or pass complete=..."
             ) from e
-        system = "\n".join(m["content"] for m in messages if m["role"] == "system") or None
+        system = "\n".join(m["content"] for m in messages if m["role"] == "system")
         turns = [
             {"role": m["role"], "content": m["content"]} for m in messages if m["role"] != "system"
         ]
+        # The API rejects an explicit null `system` with a 400, so leave it out when there is none.
+        optional = {"system": system} if system else {}
         resp = anthropic.Anthropic().messages.create(
-            model=model, max_tokens=512, system=system, messages=turns
+            model=model, max_tokens=512, messages=turns, **optional
         )
         text = "".join(getattr(b, "text", "") for b in resp.content)
         return text, _anthropic_usage(getattr(resp, "usage", None))
