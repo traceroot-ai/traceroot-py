@@ -64,7 +64,7 @@ def update_current_span(
         output: Output data (e.g., LLM response). On manual LLM spans,
             choices[0].finish_reason fills an unset llm.finish_reason attribute.
         metadata: Additional metadata as key-value pairs.
-        model: LLM model name (e.g., "gpt-4o", "claude-3-opus").
+        model: LLM model name (e.g., "gpt-4o", "claude-sonnet-5").
         model_parameters: Model parameters (e.g., temperature, max_tokens).
         usage: Token usage dict
             (e.g., {"input_tokens": 100, "output_tokens": 50}).
