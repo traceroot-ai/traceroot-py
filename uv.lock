@@ -690,6 +690,23 @@ wheels = [
 ]
 
 [[package]]
+name = "groq"
+version = "1.7.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "anyio" },
+    { name = "distro" },
+    { name = "httpx" },
+    { name = "pydantic" },
+    { name = "sniffio" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/0c/c1/20cb719bc21aa22df185c4aa60abc17680d7067d41fe0ca3fda98b75822b/groq-1.7.0.tar.gz", hash = "sha256:d582dbb3f071b92ca339baba83af9f57ba6f46a51c34b04565d7cb9badb2785b", size = 158918, upload-time = "2026-08-26T02:36:19.734Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3f/f6/c3d8ea3194d7d7d8292edd4dbb4b6832d29c2eab04887dda4a742e83902c/groq-1.7.0-py3-none-any.whl", hash = "sha256:cb1518f823423d4e52445859eb7d2918a927794cec12f8d5e50d9161e3690fc8", size = 143797, upload-time = "2026-08-26T02:36:18.497Z" },
+]
+
+[[package]]
 name = "h11"
 version = "0.16.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1330,7 +1347,7 @@ wheels = [
 
 [[package]]
 name = "openinference-instrumentation-groq"
-version = "0.1.16"
+version = "0.1.47"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "openinference-instrumentation" },
@@ -1341,9 +1358,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "wrapt" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/96/fd/1d75e76680633b69016ffccfef22bc417e03ee1dd9f6b06126380935efb4/openinference_instrumentation_groq-0.1.16.tar.gz", hash = "sha256:2b47155f03bd559f605f6d38efc3b39768f88fd4f9c91e625998b3b4d7d4d85b", size = 11748, upload-time = "2026-05-18T18:51:37.772Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a2/25/0399d2c67fdfc990cb18217753c9a778ddcdc774880138ddebd5289fa228/openinference_instrumentation_groq-0.1.47.tar.gz", hash = "sha256:444d486203703f50b89a8a4788110e72155e16466a66906c41f199a654a5442b", size = 16942, upload-time = "2026-12-17T04:46:17.203Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a8/ba/0433f5960be601edf2d4bc79f2ef745146f09cd9c1a7a780cf738f3868b1/openinference_instrumentation_groq-0.1.16-py3-none-any.whl", hash = "sha256:f3c23f8c875664e4aa078ff0034180baea5fc986af59f57255c5d23a6e913515", size = 15708, upload-time = "2026-05-18T18:51:33.272Z" },
+    { url = "https://files.pythonhosted.org/packages/19/71/9636f0d5afd0c726d842add39c6bbee677a69ce2cc89049ecbb6233fe800/openinference_instrumentation_groq-0.1.47-py3-none-any.whl", hash = "sha256:9f366f031487963690e29a360f7dddd6d074d3bb4ec9e68a7d54b1458af2116f", size = 21450, upload-time = "2026-12-17T04:46:15.281Z" },
 ]
 
 [[package]]
@@ -2375,6 +2392,7 @@ dev = [
     { name = "anthropic" },
     { name = "coverage" },
     { name = "google-adk" },
+    { name = "groq" },
     { name = "langchain-anthropic" },
     { name = "langgraph" },
     { name = "pytest" },
@@ -2399,7 +2417,7 @@ requires-dist = [
     { name = "openinference-instrumentation-dspy", marker = "extra == 'dspy'", specifier = ">=0.1.55,<1.0" },
     { name = "openinference-instrumentation-google-adk", specifier = ">=0.1.28,<1.0" },
     { name = "openinference-instrumentation-google-genai", specifier = ">=1.1.1,<2.0" },
-    { name = "openinference-instrumentation-groq", specifier = ">=0.1.13,<1.0" },
+    { name = "openinference-instrumentation-groq", specifier = ">=0.1.37,<1.0" },
     { name = "openinference-instrumentation-langchain", specifier = ">=0.1.50,<1.0" },
     { name = "openinference-instrumentation-llama-index", specifier = ">=4.0.0,<5.0" },
     { name = "openinference-instrumentation-mistralai", specifier = ">=2.0.1,<3.0" },
@@ -2420,6 +2438,7 @@ dev = [
     { name = "anthropic", specifier = ">=1.14.0,<3.0" },
     { name = "coverage", specifier = ">=7.0" },
     { name = "google-adk", specifier = ">=2.0" },
+    { name = "groq", specifier = ">=0.9.0" },
     { name = "langchain-anthropic", specifier = ">=1.0" },
     { name = "langgraph", specifier = ">=1.0" },
     { name = "pytest", specifier = ">=7.0" },
