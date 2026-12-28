@@ -71,6 +71,8 @@ dev = [
     # ChatAnthropic and LangGraph for tests/test_langchain_anthropic_usage.py.
     "langchain-anthropic>=1.0",
     "langgraph>=1.0",
+    # DataFrame and Series inputs for tests/test_serialize_pandas.py.
+    "pandas>=2.2",
 ]
 
 [project.urls]
