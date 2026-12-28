@@ -5,14 +5,39 @@ doesn't capture all the data you need (e.g., custom LLM providers).
 """
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from opentelemetry import trace
 
+from traceroot.constants import SpanKind
 from traceroot.span_attributes import SpanAttributes
 from traceroot.utils import set_span_attribute
 
 logger = logging.getLogger(__name__)
+
+
+def _response_field(value: Any, name: str) -> Any:
+    return value.get(name) if isinstance(value, Mapping) else getattr(value, name, None)
+
+
+def _record_finish_reason(span: trace.Span, output: Any) -> None:
+    """Fill a missing manual LLM finish reason without consuming streamed output."""
+    try:
+        attrs = getattr(span, "attributes", None)
+        if not attrs or attrs.get(SpanAttributes.SPAN_TYPE) != SpanKind.LLM:
+            return
+        if SpanAttributes.LLM_FINISH_REASON in attrs:
+            return
+        choices = _response_field(output, "choices")
+        if not isinstance(choices, (list, tuple)) or not choices:
+            return
+        reason = _response_field(choices[0], "finish_reason")
+        if isinstance(reason, str) and reason.strip():
+            span.set_attribute(SpanAttributes.LLM_FINISH_REASON, reason)
+    except Exception:
+        # Custom response properties may raise. Never log provider data.
+        logger.debug("Could not read the LLM finish reason.")
 
 
 def update_current_span(
@@ -36,7 +61,8 @@ def update_current_span(
     Args:
         name: Update the span name.
         input: Input data (e.g., messages sent to LLM).
-        output: Output data (e.g., LLM response).
+        output: Output data (e.g., LLM response). On manual LLM spans,
+            choices[0].finish_reason fills an unset llm.finish_reason attribute.
         metadata: Additional metadata as key-value pairs.
         model: LLM model name (e.g., "gpt-4o", "claude-3-opus").
         model_parameters: Model parameters (e.g., temperature, max_tokens).
@@ -78,7 +104,13 @@ def update_current_span(
 
     # Core span attributes
     set_span_attribute(span, SpanAttributes.SPAN_INPUT, input)
-    set_span_attribute(span, SpanAttributes.SPAN_OUTPUT, output)
+    if output is not None:
+        _record_finish_reason(span, output)
+        try:
+            set_span_attribute(span, SpanAttributes.SPAN_OUTPUT, output)
+        except Exception:
+            # Serialization can also read an unavailable response property.
+            logger.debug("Could not record span output.")
     set_span_attribute(span, SpanAttributes.SPAN_METADATA, metadata)
 
     # LLM-specific attributes
