@@ -5,6 +5,7 @@ import asyncio
 import pytest
 
 from traceroot.eval import Dataset, EvalCase, EvalRunResult, Score, evaluate, evaluate_async
+from traceroot.eval.transport import FakeTransport
 
 
 def _ds(n):
@@ -208,16 +209,20 @@ class TestDataCoercion:
         assert result.score_summary["exact"].mean == 1.0
 
     @pytest.mark.parametrize(
-        "data",
+        ("data", "duplicate_id"),
         [
-            [EvalCase(input=1, id="same"), EvalCase(input=2, id="same")],
-            [{"input": 1}, {"input": 2, "id": "case-0"}],
+            ([EvalCase(input=1, id="same"), EvalCase(input=2, id="same")], "same"),
+            ([{"input": 1}, {"input": 2, "id": "case-0"}], "case-0"),
         ],
     )
-    def test_duplicate_case_ids_fail_before_running_tasks(self, data):
+    def test_duplicate_case_ids_fail_before_reporting_or_running_tasks(self, data, duplicate_id):
         calls = []
-        with pytest.raises(ValueError, match="duplicate case id"):
-            evaluate(name="r", dataset=data, task=calls.append, scorers=[exact], local=True)
+        transport = FakeTransport()
+        with pytest.raises(ValueError, match=f"^duplicate case id: {duplicate_id!r}$"):
+            evaluate(
+                name="r", dataset=data, task=calls.append, scorers=[exact], report_to=transport
+            )
+        assert transport.calls == []
         assert calls == []
 
     def test_selection_can_exclude_a_conflicting_id(self):
