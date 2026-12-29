@@ -2398,7 +2398,7 @@ requires-dist = [
     { name = "openinference-instrumentation-claude-agent-sdk", specifier = ">=0.1.0,<2.0" },
     { name = "openinference-instrumentation-crewai", specifier = ">=1.1.1,<2.0" },
     { name = "openinference-instrumentation-dspy", marker = "extra == 'dspy'", specifier = ">=0.1.55,<1.0" },
-    { name = "openinference-instrumentation-google-adk", specifier = ">=1.1.9,<2.0" },
+    { name = "openinference-instrumentation-google-adk", specifier = ">=0.1.28,<2.0" },
     { name = "openinference-instrumentation-google-genai", specifier = ">=1.1.1,<2.0" },
     { name = "openinference-instrumentation-groq", specifier = ">=0.1.13,<1.0" },
     { name = "openinference-instrumentation-langchain", specifier = ">=0.1.50,<1.0" },

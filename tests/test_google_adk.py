@@ -1,4 +1,4 @@
-"""Tests for the Google ADK integration on the ADK 2.x Workflow runtime.
+"""Tests for the Google ADK integration's ADK 2.x workflow/node spans.
 
 End-to-end tests run a real ADK Workflow with a fake LLM in a fresh subprocess each, because the
 behavior depends on whether ``node_tracing`` is first imported before or after instrumentation.
@@ -9,16 +9,25 @@ import json
 import os
 import subprocess
 import sys
+from importlib.metadata import version
+from unittest.mock import patch
 
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
 
 from traceroot.constants import SDK_NAME
+from traceroot.instrumentation import google_adk
+from traceroot.instrumentation.google_adk import GoogleADKInstrumentor, _NodeSpanTracer
+
+OI_0X = version("openinference-instrumentation-google-adk").startswith("0.")
 
 requires_adk = pytest.mark.skipif(
     importlib.util.find_spec("google.adk") is None
     or importlib.util.find_spec("google.adk.telemetry.node_tracing") is None,
     reason="google-adk 2.x is not installed",
 )
+
+requires_oi_0x = pytest.mark.skipif(not OI_0X, reason="OpenInference 1.x traces node spans itself")
 
 _PRELUDE = """
 import asyncio, json, sys
@@ -211,7 +220,7 @@ def test_workflow_and_node_spans_are_chain_spans_nested_once(order):
     ):
         assert parents[child] == "invoke_workflow probe_wf", child
     assert parents["invoke_node b"] == "invoke_workflow inner_wf"
-    assert parents["execute_tool lookup"] == "agent_run [helper]"
+    assert parents["execute_tool lookup"] == ("call_llm" if OI_0X else "agent_run [helper]")
     assert parents["observed_lookup"] == "execute_tool lookup"
 
     assert len({s["trace_id"] for s in spans}) == 1
@@ -252,3 +261,68 @@ def test_agent_llm_and_tool_spans_carry_input_and_output():
     assert tool["kind"] == "TOOL"
     assert json.loads(tool["input"]) == {"q": "x"}
     assert "found x" in tool["output"]
+
+
+_UNINSTRUMENT = """
+from google.adk.telemetry import node_tracing, tracing
+from traceroot.instrumentation.google_adk import GoogleADKInstrumentor
+
+GoogleADKInstrumentor().uninstrument()
+assert node_tracing.tracer is tracing.tracer
+"""
+
+
+@requires_adk
+@requires_oi_0x
+def test_uninstrument_hands_node_spans_back_to_adk():
+    # Initialize first, so the binding we replaced was OpenInference's (now retired) proxy.
+    spans = _run_script(_PRELUDE + _INIT + _UNINSTRUMENT + _WORKFLOW)
+    node_spans = [s for s in spans if s["name"].startswith(("invoke_workflow", "invoke_node"))]
+
+    assert {s["name"] for s in node_spans} >= {"invoke_workflow probe_wf", "invoke_node a"}
+    assert {s["kind"] for s in node_spans} == {None}
+
+
+@requires_adk
+@requires_oi_0x
+def test_repeat_instrument_and_uninstrument_do_not_stack_wrappers():
+    from google.adk.telemetry import node_tracing, tracing
+
+    provider = TracerProvider()
+    try:
+        GoogleADKInstrumentor().instrument(tracer_provider=provider)
+        ours = node_tracing.tracer
+        assert isinstance(ours, _NodeSpanTracer)
+        GoogleADKInstrumentor().instrument(tracer_provider=provider)
+        assert node_tracing.tracer is ours
+    finally:
+        GoogleADKInstrumentor().uninstrument()
+    assert node_tracing.tracer is tracing.tracer
+
+
+def test_no_op_without_adk_node_tracing(monkeypatch):
+    """google-adk 1.x has no workflow runtime (no telemetry.node_tracing): nothing to patch."""
+    import openinference.instrumentation.google_adk as oi_adk
+
+    monkeypatch.setattr(google_adk, "version", lambda _: "0.1.28")
+    monkeypatch.setattr(oi_adk.GoogleADKInstrumentor, "instrument", lambda *a, **k: None)
+    monkeypatch.setitem(sys.modules, "google.adk.telemetry", None)
+    GoogleADKInstrumentor().instrument(tracer_provider=TracerProvider())
+
+
+@pytest.mark.parametrize(
+    ("oi_version", "failure", "hint"),
+    [
+        ("1.1.9", {"return_value": None}, "openinference-instrumentation-google-adk<1"),
+        ("0.1.28", {"side_effect": AttributeError}, "openinference-instrumentation-google-adk>=1"),
+    ],
+)
+def test_mismatched_openinference_says_which_one_to_install(oi_version, failure, hint):
+    """1.x logs and returns on google-adk < 2.10; 0.x raises AttributeError on 2.10 and later."""
+    with (
+        patch.object(google_adk, "version", return_value=oi_version),
+        patch.object(google_adk._OIInstrumentor, "instrument", **failure),
+        patch.object(google_adk._OIInstrumentor, "_is_instrumented_by_opentelemetry", False),
+        pytest.raises(RuntimeError, match=hint),
+    ):
+        GoogleADKInstrumentor().instrument(tracer_provider=TracerProvider())
