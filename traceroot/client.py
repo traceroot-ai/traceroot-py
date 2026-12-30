@@ -2,6 +2,7 @@
 
 import atexit
 import logging
+import math
 import os
 import sys
 
@@ -42,7 +43,11 @@ def _env_number(name: str, cast: type, default: float) -> float:
     if not raw:
         return default
     try:
-        return cast(raw)
+        value = cast(raw)
+        # float() accepts "nan" and "inf", which fail later when converted to int
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError
+        return value
     except ValueError:
         logger.warning("traceroot: ignoring %s=%r, using %s", name, raw, default)
         return default
