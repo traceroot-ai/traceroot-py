@@ -40,6 +40,9 @@ jobs:
           uv run coverage xml -o coverage.xml
           uv run coverage report
 
+      - name: Verify token counts with the optional DSPy integration
+        run: uv run --locked --extra dspy --with openai==3.76.1 pytest tests/test_dspy_usage.py
+
       - name: Upload coverage artifact
         uses: actions/upload-artifact@v4
         with:

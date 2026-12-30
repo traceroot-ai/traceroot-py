@@ -39,6 +39,11 @@ class _NodeSpanTracer:
 class GoogleADKInstrumentor:
     """OpenInference's GoogleADKInstrumentor, plus ADK 2.x workflow/node spans."""
 
+    @property
+    def openinference(self) -> _OIInstrumentor:
+        """The instrumentor that patches ADK, which knows whether it did."""
+        return _OIInstrumentor()
+
     def instrument(self, tracer_provider: TracerProvider | None = None, **_kwargs: object) -> None:
         _OIInstrumentor().instrument(tracer_provider=tracer_provider)
         try:
