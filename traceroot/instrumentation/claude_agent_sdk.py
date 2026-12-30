@@ -102,6 +102,15 @@ def extract_usage(usage: dict[str, Any] | None) -> dict[str, int]:
     return result
 
 
+_USAGE_ATTRS = (
+    OI_LLM_TOKEN_COUNT_PROMPT,
+    OI_LLM_TOKEN_COUNT_COMPLETION,
+    LLM_TOKEN_TOTAL,
+    LLM_TOKEN_CACHE_READ,
+    LLM_TOKEN_CACHE_CREATION,
+)
+
+
 def _set_usage_attrs(span: trace.Span, usage: dict[str, Any] | None) -> None:
     metrics = extract_usage(usage)
     if not metrics:
@@ -243,7 +252,9 @@ class _QueryState:
         self.recorded_usage: _Usage = Counter()
         self.main_usage: Counter[str] = Counter()
         self.main_model = ""
+        # The models of the main loop's current turn. It goes on until a message follows its result.
         self.main_models: set[str] = set()
+        self.main_turn_ended = False
         # Base model name -> the name to show
         self.model_names: dict[str, str] = {}
 
@@ -338,6 +349,9 @@ class _QueryState:
             self.llm_output_parts[key] = []
             if key is None:
                 self.main_usage = Counter()
+                if self.main_turn_ended:
+                    self.main_models.clear()
+                    self.main_turn_ended = False
 
         span = self.open_llm_spans[key]
 
@@ -519,6 +533,8 @@ class _QueryState:
             return
         model = _base_model_name(self.main_model)
         counts = {key: usage.get(key) or 0 for key in _USAGE_KEYS}
+        if not any(counts.values()):
+            return
         rest = self._unrecorded_usage()
         # A model that the totals don't have under this name keeps its usage.
         comparable = {_SYNTHETIC_MODEL, *(name for name, _ in self.totals or ())}
@@ -533,7 +549,11 @@ class _QueryState:
         # Several results can follow the same span, if background subagents were running. They add
         # up. But after a fallback, only the totals can show whose usage the earlier ones have.
         if rest is None and len(self.main_models) > 1:
+            self.recorded_usage.subtract({(model, key): n for key, n in self.main_usage.items()})
             self.main_usage.clear()
+            # _set_usage_attrs() leaves out counts of 0, so the earlier ones would stay.
+            for name in _USAGE_ATTRS:
+                span.set_attribute(name, 0)
         self.main_usage.update(counts)
         self.recorded_usage.update({(model, key): counts[key] for key in counts})
         _set_usage_attrs(span, {**usage, **self.main_usage})
@@ -587,6 +607,7 @@ class _QueryState:
             for model in model_usage if self.totals else ():
                 self.model_names.setdefault(_base_model_name(model), model.removesuffix("[1m]"))
             self._record_main_usage(getattr(message, "usage", None))
+            self.main_turn_ended = True
             # What the main loop answers next is a new turn, also if message_id is absent.
             self.pending_turn_boundary.add(None)
             result = getattr(message, "result", None)

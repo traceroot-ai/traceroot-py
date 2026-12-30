@@ -465,6 +465,10 @@ SUB = (200, 1200, 200_000, 20_000)
 BOTH = tuple(a + b for a, b in zip(MAIN, SUB))
 
 
+def _sum(*counts):
+    return tuple(map(sum, zip(*counts, strict=True)))
+
+
 def _usage(counts):
     keys = ("input_tokens", "output_tokens", "cache_read_input_tokens")
     return dict(zip((*keys, "cache_creation_input_tokens"), counts))
@@ -602,6 +606,35 @@ async def test_after_a_fallback_only_the_last_result_counts_without_totals():
     exporter = await _run_with(messages, Options(resume="session"))
     assert _main(exporter) == [(HAIKU, SUB)]
     assert _extra(exporter) == []
+
+
+@pytest.mark.parametrize("between", [MAIN, (0, 1, 0, 0), (0, 0, 0, 0)])
+async def test_after_a_fallback_a_result_without_totals_loses_nothing(between):
+    """The counts it replaces on the span come back with the next totals."""
+    messages = [
+        _answer("m1"),
+        _answer("m2", HAIKU),
+        _result(SUB, claude_haiku_5_5=SUB),
+        _result(between),
+        _result(MAIN, claude_haiku_5_5=_sum(SUB, between, MAIN)),
+    ]
+    exporter = await _run_with(messages)
+    recorded = _main(exporter) + _extra(exporter)
+    assert {model for model, _ in recorded} == {HAIKU}
+    assert _sum(*(counts for _, counts in recorded)) == _sum(SUB, between, MAIN)
+
+
+async def test_a_replaced_result_leaves_no_counts_on_the_span():
+    messages = [_answer("m1"), _answer("m2", HAIKU), _result(SUB), _result((0, 7, 0, 0))]
+    exporter = await _run_with(messages, Options(resume="session"))
+    assert _main(exporter) == [(HAIKU, (0, 7, 0, 0))]
+
+
+async def test_a_fallback_does_not_stop_the_results_of_later_turns_from_adding_up():
+    messages = [_answer("m1"), _answer("m2", HAIKU), _result(MAIN)]
+    messages += [_answer("m3", HAIKU), _result(SUB), _result(SUB)]
+    exporter = await _run_with(messages, Options(resume="session"))
+    assert _main(exporter) == [(HAIKU, MAIN), (HAIKU, _sum(SUB, SUB))]
 
 
 async def test_results_after_a_fallback_are_added_up_with_totals():
