@@ -243,9 +243,9 @@ class TestConfigErrors:
 
 
 class TestResultShape:
-    def test_uploaded_status_and_no_trace_id_without_provider(self):
-        # Cloud-only: the run reports (status uploaded). With no tracer provider registered
+    def test_local_only_status_and_no_trace_id_without_provider(self):
+        # The default test transport sends nothing (local_only). With no tracer provider registered
         # in this test, the no-op span has no valid context, so the item carries no trace id.
         result = evaluate(name="r", dataset=_ds(1), task=echo_task, scorers=[exact])
         assert result.item_results[0].trace_id is None
-        assert result.upload_state.status == "uploaded"
+        assert result.upload_state.status == "local_only"

@@ -84,7 +84,7 @@ class TestCompletionNeverMasksTheRealError:
 class TestDroppedResultsAreCounted:
     def test_dropped_result_posts_are_surfaced_on_the_upload_state(self):
         run = _run(name="r", data=_ds(3), task=echo, scorers=[ok], transport=_DroppingResults())
-        assert run.upload_state.status == "uploaded"
+        assert run.upload_state.status == "local_only"
         assert run.upload_state.failed_result_count == 3
         assert run.upload_state.partial is True
         assert run.upload_state.to_dict()["failed_result_count"] == 3
