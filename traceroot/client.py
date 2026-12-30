@@ -308,13 +308,25 @@ class TracerootClient:
         """Get the span processor for OTel integration."""
         return self._span_processor
 
+    def _warn_if_openai_agents_tracing_disabled(self) -> None:
+        # Apps commonly call set_tracing_disabled(True) after initialize(), so the
+        # initialize-time check alone misses it; re-check before flushing.
+        if Integration.OPENAI_AGENTS in (self._instrumented or []):
+            from traceroot.instrumentation.registry import (
+                warn_if_openai_agents_tracing_disabled,
+            )
+
+            warn_if_openai_agents_tracing_disabled()
+
     def flush(self) -> None:
         """Flush all pending traces."""
+        self._warn_if_openai_agents_tracing_disabled()
         if self._span_processor:
             self._span_processor.force_flush()
 
     def shutdown(self) -> None:
         """Shutdown the client gracefully."""
+        self._warn_if_openai_agents_tracing_disabled()
         if self._span_processor:
             self._span_processor.shutdown()
             self._span_processor = None

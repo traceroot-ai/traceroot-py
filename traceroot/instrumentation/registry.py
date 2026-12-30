@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import importlib.metadata
 import logging
+import os
 from collections.abc import Callable, Container, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -171,6 +172,51 @@ def _is_package_installed(package_name: str) -> bool:
         return False
 
 
+def _openai_agents_tracing_disabled() -> bool:
+    """Whether the OpenAI Agents SDK will create no traces at all.
+
+    ``set_tracing_disabled(True)`` and ``OPENAI_AGENTS_DISABLE_TRACING=1`` stop the SDK's
+    trace provider from creating traces, so the instrumentor has nothing to convert and
+    TraceRoot silently receives nothing. Newer SDK versions expose the effective state as
+    ``get_trace_provider().is_disabled()``; older ones only honour the env var at startup,
+    so fall back to reading it directly. Never raises: an unknown state means no warning.
+    """
+    try:
+        from agents.tracing import get_trace_provider
+
+        is_disabled = getattr(get_trace_provider(), "is_disabled", None)
+        if callable(is_disabled):
+            return bool(is_disabled())
+    except Exception:
+        pass
+    return os.environ.get("OPENAI_AGENTS_DISABLE_TRACING", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+_openai_agents_tracing_warning_shown = False
+
+
+def warn_if_openai_agents_tracing_disabled() -> None:
+    """Warn once if OpenAI Agents tracing is disabled, so missing traces aren't silent.
+
+    Checked at initialize time and again at flush/shutdown, because apps commonly call
+    ``set_tracing_disabled(True)`` after ``traceroot.initialize(...)``.
+    """
+    global _openai_agents_tracing_warning_shown
+    if _openai_agents_tracing_warning_shown or not _openai_agents_tracing_disabled():
+        return
+    _openai_agents_tracing_warning_shown = True
+    logger.warning(
+        "traceroot: OpenAI Agents SDK tracing is disabled "
+        "(set_tracing_disabled(True) or OPENAI_AGENTS_DISABLE_TRACING=1), so no agent "
+        "traces will be sent to TraceRoot. Call set_tracing_disabled(False) to enable "
+        "tracing; it is not required to disable it when using non-OpenAI models."
+    )
+
+
 # The tracer provider each library was instrumented with, by its instrumentor's class. Neither
 # OpenTelemetry nor the instrumentor keeps it.
 _provider_of: dict[type, Any] = {}
@@ -268,6 +314,8 @@ def initialize_integrations(
             instrumentor.instrument(tracer_provider=tracer_provider)
             logger.info("Instrumented %s via %s", instrument.value, entry.module_path)
             instrumented.append(instrument)
+            if instrument is Integration.OPENAI_AGENTS:
+                warn_if_openai_agents_tracing_disabled()
         except Exception:
             logger.warning("Failed to instrument %s", instrument.value, exc_info=True)
 

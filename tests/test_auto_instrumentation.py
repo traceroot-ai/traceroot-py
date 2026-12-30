@@ -822,3 +822,135 @@ def test_agent_framework_idempotent(mock_installed):
 
     assert provider.add_span_processor.call_count == 1
     assert mock_enable.call_count == 1
+
+
+# =============================================================================
+# OpenAI Agents SDK tracing disabled: warn instead of silently sending nothing
+# =============================================================================
+
+
+@pytest.fixture
+def reset_agents_tracing_warning(monkeypatch):
+    from traceroot.instrumentation import registry
+
+    monkeypatch.setattr(registry, "_openai_agents_tracing_warning_shown", False)
+    monkeypatch.delenv("OPENAI_AGENTS_DISABLE_TRACING", raising=False)
+    return registry
+
+
+def _mock_agents_tracing(disabled):
+    import sys
+    import types
+
+    provider = MagicMock()
+    provider.is_disabled.return_value = disabled
+    module = types.ModuleType("agents.tracing")
+    module.get_trace_provider = MagicMock(return_value=provider)
+    return patch.dict(sys.modules, {"agents.tracing": module})
+
+
+def test_warns_once_when_openai_agents_tracing_disabled(reset_agents_tracing_warning, caplog):
+    import logging
+
+    registry = reset_agents_tracing_warning
+    with (
+        _mock_agents_tracing(disabled=True),
+        caplog.at_level(logging.WARNING, logger="traceroot.instrumentation.registry"),
+    ):
+        registry.warn_if_openai_agents_tracing_disabled()
+        registry.warn_if_openai_agents_tracing_disabled()
+
+    assert caplog.text.count("OpenAI Agents SDK tracing is disabled") == 1
+    assert "set_tracing_disabled(False)" in caplog.text
+
+
+def test_no_warning_when_openai_agents_tracing_enabled(reset_agents_tracing_warning, caplog):
+    import logging
+
+    registry = reset_agents_tracing_warning
+    with (
+        _mock_agents_tracing(disabled=False),
+        caplog.at_level(logging.WARNING, logger="traceroot.instrumentation.registry"),
+    ):
+        registry.warn_if_openai_agents_tracing_disabled()
+
+    assert "tracing is disabled" not in caplog.text
+
+
+def test_warns_from_env_var_without_is_disabled(reset_agents_tracing_warning, caplog, monkeypatch):
+    """Older openai-agents versions have no is_disabled(); the env var still applies."""
+    import logging
+    import sys
+    import types
+
+    registry = reset_agents_tracing_warning
+    monkeypatch.setenv("OPENAI_AGENTS_DISABLE_TRACING", "1")
+    module = types.ModuleType("agents.tracing")
+    module.get_trace_provider = MagicMock(return_value=object())  # no is_disabled
+    with (
+        patch.dict(sys.modules, {"agents.tracing": module}),
+        caplog.at_level(logging.WARNING, logger="traceroot.instrumentation.registry"),
+    ):
+        registry.warn_if_openai_agents_tracing_disabled()
+
+    assert "OpenAI Agents SDK tracing is disabled" in caplog.text
+
+
+def test_no_warning_and_no_crash_when_detection_fails(reset_agents_tracing_warning, caplog):
+    import logging
+    import sys
+    import types
+
+    registry = reset_agents_tracing_warning
+    module = types.ModuleType("agents.tracing")
+    module.get_trace_provider = MagicMock(side_effect=RuntimeError("boom"))
+    with (
+        patch.dict(sys.modules, {"agents.tracing": module}),
+        caplog.at_level(logging.WARNING, logger="traceroot.instrumentation.registry"),
+    ):
+        registry.warn_if_openai_agents_tracing_disabled()
+
+    assert "tracing is disabled" not in caplog.text
+
+
+@patch("traceroot.instrumentation.registry._is_package_installed")
+def test_initialize_openai_agents_warns_when_tracing_disabled(
+    mock_installed, reset_agents_tracing_warning, caplog
+):
+    import logging
+
+    mock_installed.return_value = True
+    mock_module = MagicMock()
+    mock_module.OpenAIAgentsInstrumentor = MagicMock(return_value=MagicMock())
+
+    with (
+        _mock_agents_tracing(disabled=True),
+        patch("importlib.import_module", return_value=mock_module),
+        caplog.at_level(logging.WARNING, logger="traceroot.instrumentation.registry"),
+    ):
+        result = initialize_integrations(
+            tracer_provider=TracerProvider(),
+            integrations=[Integration.OPENAI_AGENTS],
+        )
+
+    assert result == [Integration.OPENAI_AGENTS]
+    assert "OpenAI Agents SDK tracing is disabled" in caplog.text
+
+
+def test_client_flush_warns_when_disabled_after_initialize(reset_agents_tracing_warning, caplog):
+    """The reported repro disables tracing after initialize(); flush must still warn, once."""
+    import logging
+
+    from traceroot.client import TracerootClient
+
+    client = TracerootClient(enabled=False)
+    client._instrumented = [Integration.OPENAI_AGENTS]
+
+    with (
+        _mock_agents_tracing(disabled=True),
+        caplog.at_level(logging.WARNING, logger="traceroot.instrumentation.registry"),
+    ):
+        client.flush()
+        client.shutdown()
+
+    assert caplog.text.count("OpenAI Agents SDK tracing is disabled") == 1
