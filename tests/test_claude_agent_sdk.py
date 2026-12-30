@@ -252,6 +252,25 @@ async def test_a_tool_result_between_the_blocks_of_one_call_does_not_split_it():
     assert len(json.loads(calls[0].attributes["output.value"])) == 2
 
 
+async def test_a_reply_without_message_id_is_not_added_to_a_call_that_went_on_after_its_tool():
+    provider, exporter = _provider()
+    await _run(
+        provider,
+        [
+            AssistantMessage([ToolUseBlock(id="t1", name="Bash")], model="m", message_id="m1"),
+            UserMessage([ToolResultBlock(tool_use_id="t1", content="one")]),
+            AssistantMessage([TextBlock("more")], model="m", message_id="m1"),
+            AssistantMessage([TextBlock("API error")], model="<synthetic>"),
+            ResultMessage("done", usage={"input_tokens": 5, "output_tokens": 2}),
+        ],
+    )
+    spans = exporter.get_finished_spans()
+    calls = [s for s in spans if s.name == "anthropic.messages.create"]
+    tool = next(s for s in spans if s.name == "Bash")
+    assert [s.attributes["llm.model_name"] for s in calls] == ["m", "<synthetic>"]
+    assert tool.parent.span_id == calls[0].context.span_id
+
+
 async def test_turns_split_on_tool_result_when_message_id_absent():
     """message_id is an OPTIONAL SDK field. When it is missing, turns separated by a
     tool_result must still become DISTINCT LLM spans (the tool_result is the boundary),
