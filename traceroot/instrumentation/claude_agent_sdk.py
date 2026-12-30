@@ -546,8 +546,9 @@ class _QueryState:
         if not any(counts.values()):
             return
         rest = self._unrecorded_usage()
-        # A model that the totals don't have under this name keeps its usage.
-        comparable = {_SYNTHETIC_MODEL, *(name for name, _ in self.totals or ())}
+        # A model that the results don't name like this keeps its usage.
+        named = [*(self.reported_usage or ()), *(self.totals or ())]
+        comparable = {_SYNTHETIC_MODEL, *(name for name, _ in named)}
         if (
             rest is not None
             and model in comparable

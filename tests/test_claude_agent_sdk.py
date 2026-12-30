@@ -1338,6 +1338,17 @@ async def test_a_model_that_only_the_usage_since_the_last_result_names_is_record
     assert _extra(exporter) == [("claude-sonnet-5-5", SUB), (HAIKU, SUB)]
 
 
+@pytest.mark.parametrize("totals", [{}, {"claude_opus_5_5": ALL, "claude_haiku_5_5": SUB}])
+async def test_a_turns_usage_is_split_by_the_usage_since_the_last_result(totals):
+    """Also if the result has no totals."""
+    last = ResultMessage("done", _usage(BOTH), model_usage=_model_usage(**totals) or None)
+    last = _since(last, claude_opus_5_5=MAIN, claude_haiku_5_5=SUB)
+    messages = [_answer("m1"), _answer("m2", HAIKU), last]
+    exporter = await _run_with(messages, Options(resume="session"))
+    assert _main(exporter) == []
+    assert _extra(exporter) == [(OPUS, MAIN), (HAIKU, SUB)]
+
+
 async def test_usage_before_a_clear_is_kept():
     """/clear sets the totals back to 0."""
     messages = [
