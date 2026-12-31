@@ -11,8 +11,8 @@ from traceroot.env import GITHUB_REPOSITORY, GITHUB_SHA
 
 logger = logging.getLogger(__name__)
 
-# Directory of this package — used to identify SDK-internal frames
-_PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Top-level package of this SDK — used to identify SDK-internal frames
+_PACKAGE = __name__.partition(".")[0]
 
 # Regex to parse owner/repo from GitHub remote URLs.
 # Handles: https://github.com/o/r.git, git@github.com:o/r.git,
@@ -22,7 +22,7 @@ _REPO_URL_RE = re.compile(r"(?:https?://|ssh://git@|git@)github\.com[:/](.+?)(?:
 # Regex to validate a 40-char hex SHA
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
-# Additional library paths to skip when walking the call stack
+# Additional libraries (top-level packages) to skip when walking the call stack
 _SKIP_LIBRARIES = [
     "opentelemetry",
     "openinference",
@@ -65,13 +65,15 @@ def capture_source_location() -> dict[str, str | int | None]:
                 break
 
             filename = frame.f_code.co_filename
+            # Matched by module, not path: user code's path may contain these packages' names
+            package = str(frame.f_globals.get("__name__")).partition(".")[0]
 
             # Skip SDK internal frames (this package)
-            if filename.startswith(_PACKAGE_DIR):
+            if package == _PACKAGE:
                 continue
 
             # Skip known library frames
-            if any(lib in filename for lib in _SKIP_LIBRARIES):
+            if package in _SKIP_LIBRARIES:
                 continue
 
             # Skip frames from frozen/built-in modules
