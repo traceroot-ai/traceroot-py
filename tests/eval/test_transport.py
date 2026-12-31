@@ -1,5 +1,7 @@
 """Transport seam - FakeTransport wiring + cloud-only default behavior."""
 
+import time
+
 import pytest
 
 from traceroot.eval import Dataset, EvalCase, evaluate
@@ -65,6 +67,23 @@ class TestFakeTransportWiring:
         evaluate(name="r", dataset=_ds(3), task=boom, scorers=[exact], transport=fake)
         registered = {c[1] for c in fake.calls if c[0] == "register_item"}
         assert registered == {"c0", "c1", "c2"}  # including the failing c1
+
+    def test_slow_registration_is_not_charged_to_the_case(self):
+        class SlowRegister(FakeTransport):
+            def register_item(self, run, case):
+                time.sleep(0.5)
+
+        result = evaluate(
+            name="r",
+            dataset=_ds(1),
+            task=echo,
+            scorers=[exact],
+            transport=SlowRegister(),
+            timeout=0.25,
+        )
+        [item] = result.item_results
+        assert item.error is None
+        assert item.duration_ms < 500
 
     def test_single_finish_run(self):
         fake = FakeTransport()

@@ -550,11 +550,8 @@ async def _run_case(
     # case input/output out of the process on the per-case spans.
     tracer = _eval_tracer(local=local)
     async with semaphore:
-        started = time.perf_counter()
         # The LLM calls the task and the scorers make, read from their spans (None: not captured).
         case_usage = _usage.CaseUsage(str(case.id), local=local) if capture_usage else None
-        # ONE deadline for the whole case (task + scorers), so a hung scorer cannot outlive it.
-        deadline = time.monotonic() + timeout if timeout is not None else None
         output: Any = None
         error: str | None = None
         scores: list[Score] = []
@@ -567,6 +564,11 @@ async def _run_case(
             await _off_loop(lambda: transport.register_item(run, case))
         except Exception:
             pass  # reporting is best-effort; a transport blip must not drop the case
+
+        # Both start after registration, so a slow transport isn't charged to the case.
+        started = time.perf_counter()
+        # ONE deadline for the whole case (task + scorers), so a hung scorer cannot outlive it.
+        deadline = time.monotonic() + timeout if timeout is not None else None
 
         # Root span opened INSIDE this per-case coroutine (its own asyncio Task via
         # gather), so concurrent cases never share a current-span and never tangle.
