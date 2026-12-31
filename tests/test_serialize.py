@@ -430,3 +430,123 @@ class TestEdgeCases:
 
         result = serialize_value(Empty())
         assert result == {}
+
+
+# ---- Span attribute size clamping ----
+# A captured argument or return value is arbitrary user data with no inherent size
+# limit; set_span_attribute must clamp it so one oversized value can't blow out the
+# attribute or the exported payload (which the backend would otherwise silently drop).
+
+
+class TestSpanAttributeClamping:
+    def test_oversized_string_argument_is_clamped(self, memory_exporter):
+        from tests.utils import reset_traceroot
+        from traceroot import observe
+        from traceroot.span_attributes import SpanAttributes
+        from traceroot.utils import MAX_SPAN_ATTRIBUTE_BYTES
+
+        reset_traceroot()
+
+        @observe(name="big-input")
+        def echo(text: str) -> str:
+            return text
+
+        huge = "x" * (MAX_SPAN_ATTRIBUTE_BYTES * 4)
+        echo(huge)
+
+        spans = memory_exporter.get_finished_spans()
+        attr = spans[0].attributes.get(SpanAttributes.SPAN_INPUT)
+        assert attr is not None
+        assert len(attr.encode()) <= MAX_SPAN_ATTRIBUTE_BYTES + 64
+        assert "truncated" in attr
+
+    def test_oversized_return_value_is_clamped(self, memory_exporter):
+        from tests.utils import reset_traceroot
+        from traceroot import observe
+        from traceroot.span_attributes import SpanAttributes
+        from traceroot.utils import MAX_SPAN_ATTRIBUTE_BYTES
+
+        reset_traceroot()
+
+        @observe(name="big-output")
+        def make_big_list():
+            return list(range(200_000))
+
+        make_big_list()
+
+        spans = memory_exporter.get_finished_spans()
+        attr = spans[0].attributes.get(SpanAttributes.SPAN_OUTPUT)
+        assert attr is not None
+        assert len(attr.encode()) <= MAX_SPAN_ATTRIBUTE_BYTES + 64
+
+    def test_small_values_are_unaffected(self, memory_exporter):
+        from tests.utils import reset_traceroot
+        from traceroot import observe
+        from traceroot.span_attributes import SpanAttributes
+
+        reset_traceroot()
+
+        @observe(name="small")
+        def small(text: str) -> str:
+            return text
+
+        small("hello world")
+
+        spans = memory_exporter.get_finished_spans()
+        attr = spans[0].attributes.get(SpanAttributes.SPAN_OUTPUT)
+        assert attr == "hello world"
+
+    def test_clamp_never_exceeds_the_limit(self):
+        from traceroot.utils import _clamp_span_attribute_text
+
+        text = "x" * 10_000
+        for limit in (1, 5, 10, 1000, 10_000):
+            result = _clamp_span_attribute_text(text, limit)
+            assert len(result.encode()) <= limit
+
+    def test_huge_list_of_strings_is_bounded(self, memory_exporter):
+        from tests.utils import reset_traceroot
+        from traceroot import observe
+        from traceroot.span_attributes import SpanAttributes
+        from traceroot.utils import MAX_SPAN_ATTRIBUTE_BYTES
+
+        reset_traceroot()
+
+        @observe(name="huge-list")
+        def huge_list():
+            return ["x"] * 1_000_000
+
+        huge_list()
+
+        spans = memory_exporter.get_finished_spans()
+        attr = spans[0].attributes.get(SpanAttributes.SPAN_OUTPUT)
+        assert attr is not None
+        size = sum(len(v.encode()) for v in attr) if isinstance(attr, list) else len(attr.encode())
+        assert size <= MAX_SPAN_ATTRIBUTE_BYTES + 64
+
+    def test_bounded_serialization_aborts_a_huge_flat_list_early(self):
+        """A million-item list must not fully materialize before the clamp runs."""
+        from traceroot.utils import serialize_value_bounded
+
+        result = serialize_value_bounded(["x"] * 1_000_000, limit=1024)
+        assert isinstance(result, dict)
+        assert result.get("truncated") is True
+
+    def test_bounded_serialization_aborts_deep_nesting_early(self):
+        from traceroot.utils import serialize_value_bounded
+
+        nested: dict = {}
+        cur = nested
+        for _ in range(100_000):
+            cur["n"] = {}
+            cur = cur["n"]
+
+        result = serialize_value_bounded(nested, limit=1024)
+        assert isinstance(result, dict)
+        assert result.get("truncated") is True
+
+    def test_bounded_serialization_matches_unbounded_for_small_values(self):
+        from traceroot.utils import serialize_value, serialize_value_bounded
+
+        value = {"a": 1, "b": [1, 2, 3]}
+        assert serialize_value_bounded(value, limit=1024) == serialize_value(value)
