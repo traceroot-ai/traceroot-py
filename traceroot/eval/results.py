@@ -394,7 +394,17 @@ class EvalRunResult:
         p = Path(path)
         tmp = p.with_name(p.name + ".tmp")
         tmp.write_text(text, encoding="utf-8")
+        # Payload-bearing artifact: restrict to owner read/write, matching the
+        # runner artifact path (_atomic_write in runner.py).
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, p)
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
 
     @classmethod
     def load(cls, path: str) -> EvalRunResult:

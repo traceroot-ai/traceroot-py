@@ -1,6 +1,9 @@
 """DS-1: local dataset persistence (JSON / JSONL), stable ids through round-trip."""
 
 import json
+import os
+
+import pytest
 
 from traceroot.eval import Dataset
 
@@ -72,3 +75,13 @@ class TestSaveLoad:
         ds.save(str(p))
         after = Dataset.load(str(p)).snapshot().revision
         assert before == after  # ids + content preserved -> same content revision
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file permissions")
+@pytest.mark.parametrize("name", ["d.json", "d.jsonl"])
+def test_save_writes_file_with_0600_permissions(tmp_path, name):
+    import stat
+
+    p = tmp_path / name
+    _ds().save(str(p))
+    assert stat.S_IMODE(p.stat().st_mode) == 0o600
