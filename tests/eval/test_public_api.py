@@ -65,4 +65,4 @@ def test_end_to_end_via_top_level():
 
     result = traceroot.evaluate(name="routing-v2", dataset=ds, task=task, scorers=[routing])
     assert result.score_summary["routing"].mean == 1.0
-    assert result.upload_state.status == "uploaded"
+    assert result.upload_state.status == "local_only"

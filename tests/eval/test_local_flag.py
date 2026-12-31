@@ -161,6 +161,8 @@ class TestLocalRunsFullyAndReportsNothing:
         # A non-uploaded run: no server run id and no dashboard to link to.
         assert result.run_id is None
         assert result.upload_state.dashboard_url is None
+        assert result.upload_state.status == "local_only"
+        assert "upload=local_only" in result.summary()
 
     async def test_evaluate_async_completes_without_credentials(
         self, no_credentials, no_exfiltration

@@ -71,8 +71,8 @@ class TestFakeTransportWiring:
         evaluate(name="r", dataset=_ds(3), task=echo, scorers=[exact], transport=fake)
         assert sum(1 for c in fake.calls if c[0] == "finish_run") == 1
 
-    def test_explicit_transport_reports_uploaded(self):
+    def test_explicit_transport_reports_local_only(self):
         fake = FakeTransport()
         result = evaluate(name="r", dataset=_ds(1), task=echo, scorers=[exact], transport=fake)
         assert any(c[0] == "create_run" for c in fake.calls)
-        assert result.upload_state.status == "uploaded"
+        assert result.upload_state.status == "local_only"

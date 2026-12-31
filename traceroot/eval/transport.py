@@ -120,7 +120,7 @@ class FakeTransport:
     ) -> UploadState:
         self.calls.append(("finish_run", status))
         self.last_emitted_metrics = emitted_metrics
-        return UploadState(status="uploaded", dashboard_url=None)
+        return UploadState(status="local_only", dashboard_url=None)
 
     def publish_dataset(self, dataset_name: str, item_count: int) -> PublishResult:
         self.calls.append(("publish_dataset", dataset_name))
