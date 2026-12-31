@@ -252,11 +252,13 @@ def set_span_attribute(span: trace.Span, key: str, value: Any) -> None:
     if not span.is_recording():
         return
 
-    if isinstance(value, (str, int, float, bool)):
+    # OTLP ints are 64-bit; the exporter drops an attribute holding a larger one.
+    exceeds_int64 = isinstance(value, int) and not -(2**63) <= value < 2**63
+    if isinstance(value, (str, int, float, bool)) and not exceeds_int64:
         span.set_attribute(key, value)
     elif isinstance(value, list) and all(isinstance(v, str) for v in value):
         # OTel supports list of strings natively
         span.set_attribute(key, value)
     else:
-        # Serialize complex types to JSON string
+        # Serialize everything else to a JSON string
         span.set_attribute(key, json.dumps(serialize_value(value)))
