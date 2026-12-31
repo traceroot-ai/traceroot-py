@@ -19,8 +19,8 @@ _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 # ssh://git@github.com/o/r.git
 _REPO_URL_RE = re.compile(r"(?:https?://|ssh://git@|git@)github\.com[:/](.+?)(?:\.git)?$")
 
-# Regex to validate a 40-char hex SHA
-_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+# Git object IDs are 40 (SHA-1) or 64 (SHA-256) lowercase hex characters.
+_SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 # Additional library paths to skip when walking the call stack
 _SKIP_LIBRARIES = [
@@ -107,15 +107,37 @@ def _relative_path(filepath: str) -> str:
 def git_context_from_files(cwd: str | None = None) -> dict[str, str | None]:
     """Read git context directly from ``.git`` files (no ``git`` subprocess).
 
-    Works in containers that ship a ``.git`` dir but no ``git`` binary.
-    Only inspects ``<cwd>/.git`` (does not walk parent directories).
+    Works without a ``git`` binary, including linked worktrees and submodules.
+    Starts at ``<cwd>/.git`` and follows Git metadata pointers without walking
+    parent directories.
     """
     base = cwd if cwd is not None else os.getcwd()
     git_dir = os.path.join(base, ".git")
     result: dict[str, str | None] = {"git_repo": None, "git_ref": None}
 
+    # A linked worktree or submodule has a gitfile pointing to its metadata.
+    if os.path.isfile(git_dir):
+        try:
+            with open(git_dir, encoding="utf-8") as f:
+                pointer = f.read().strip()
+            if not pointer.startswith("gitdir: ") or not pointer[8:].strip() or "\x00" in pointer:
+                return result
+            git_dir = os.path.normpath(os.path.join(base, pointer[8:]))
+        except (OSError, UnicodeError):
+            return result
+
+    # HEAD is worktree-specific; config and branch refs live in the common dir.
+    common_dir = git_dir
     try:
-        with open(os.path.join(git_dir, "config"), encoding="utf-8") as f:
+        with open(os.path.join(git_dir, "commondir"), encoding="utf-8") as f:
+            common = f.read().strip()
+        if common and "\x00" not in common:
+            common_dir = os.path.normpath(os.path.join(git_dir, common))
+    except (OSError, UnicodeError):
+        pass
+
+    try:
+        with open(os.path.join(common_dir, "config"), encoding="utf-8") as f:
             config = f.read()
         seen_origin = False
         for line in config.splitlines():
@@ -137,31 +159,36 @@ def git_context_from_files(cwd: str | None = None) -> dict[str, str | None]:
     try:
         with open(os.path.join(git_dir, "HEAD"), encoding="utf-8") as f:
             head = f.read().strip()
-        if _SHA_RE.match(head):
+        if _SHA_RE.fullmatch(head):
             result["git_ref"] = head
         else:
             rm = re.match(r"ref:\s+(\S+)", head)
             if rm:
                 ref_path = rm.group(1)  # e.g. refs/heads/main
+                if "\x00" in ref_path:
+                    return result
                 try:
-                    with open(os.path.join(git_dir, ref_path), encoding="utf-8") as f:
+                    with open(os.path.join(common_dir, ref_path), encoding="utf-8") as f:
                         loose = f.read().strip()
-                    if _SHA_RE.match(loose):
+                    if _SHA_RE.fullmatch(loose):
                         result["git_ref"] = loose
                 except OSError:
                     pass  # loose ref missing — the ref may be packed
                 if result["git_ref"] is None:
                     try:
                         # Packed refs (after `git gc` / fresh clone).
-                        with open(os.path.join(git_dir, "packed-refs"), encoding="utf-8") as f:
+                        with open(os.path.join(common_dir, "packed-refs"), encoding="utf-8") as f:
                             packed = f.read()
                         for line in packed.splitlines():
                             if not line or line[0] in "#^":
                                 continue
-                            # OIDs are exactly 40 (SHA-1) or 64 (SHA-256) hex.
-                            m = re.match(r"^([0-9a-f]{40}|[0-9a-f]{64})\s+(.+)$", line)
-                            if m and m.group(2) == ref_path:
-                                result["git_ref"] = m.group(1)
+                            fields = line.split(maxsplit=1)
+                            if (
+                                len(fields) == 2
+                                and fields[1] == ref_path
+                                and _SHA_RE.fullmatch(fields[0])
+                            ):
+                                result["git_ref"] = fields[0]
                                 break
                     except OSError:
                         pass
