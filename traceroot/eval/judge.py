@@ -13,15 +13,23 @@ from typing import Any
 
 
 def _as_text(value: Any) -> str:
+    """The text a judge prompt shows for a case field.
+
+    Structured values go through ``serialize_value`` first, so a dataclass, a pydantic
+    model, a date or a tuple key reads as JSON (as the TypeScript SDK's ``JSON.stringify``
+    shows it, and as the run page stores it) rather than as a Python repr.
+    """
     if value is None:
         return ""
     if isinstance(value, str):
         return value
     import json
 
+    from traceroot.utils import serialize_value
+
     try:
-        return json.dumps(value, ensure_ascii=False)
-    except TypeError:
+        return json.dumps(serialize_value(value), ensure_ascii=False)
+    except (TypeError, ValueError):
         return str(value)
 
 
