@@ -132,10 +132,12 @@ def _openai_usage(usage: Any) -> dict[str, int] | None:
         return None
     prompt = _as_int(getattr(usage, "prompt_tokens", None))
     completion = _as_int(getattr(usage, "completion_tokens", None))
+    details = getattr(usage, "prompt_tokens_details", None)
     counts = {
         "prompt": prompt,
         "completion": completion,
         "total": _as_int(getattr(usage, "total_tokens", None)) or prompt + completion,
+        "cache_read": _as_int(getattr(details, "cached_tokens", None)),
     }
     return {k: v for k, v in counts.items() if v > 0} or None
 
@@ -174,12 +176,13 @@ def _default_complete(
     return resp.choices[0].message.content or "", _openai_usage(getattr(resp, "usage", None))
 
 
-def _set_token_attributes(usage: dict[str, int]) -> None:
-    """Record the judge call's token counts on the CURRENT span.
+def _set_token_attributes(usage: dict[str, int], model: str) -> None:
+    """Record the judge call's token counts and model on the CURRENT span.
 
     Uses the OpenInference attribute names the SDK's auto-instrumentation already emits, because
     the backend derives cost from exactly those keys on ingest. The SDK never computes cost --
-    it only reports the counts the provider returned."""
+    it only reports the counts the provider returned. Ingest reads the counts only from a span that
+    names its model in ``traceroot.llm.model``; the ``metadata`` copy is not enough."""
     from opentelemetry import trace as otel_trace
 
     from traceroot.instrumentation.claude_agent_sdk import (
@@ -189,6 +192,7 @@ def _set_token_attributes(usage: dict[str, int]) -> None:
         OI_LLM_TOKEN_COUNT_COMPLETION,
         OI_LLM_TOKEN_COUNT_PROMPT,
     )
+    from traceroot.span_attributes import SpanAttributes
 
     span = otel_trace.get_current_span()
     attributes = {
@@ -201,6 +205,7 @@ def _set_token_attributes(usage: dict[str, int]) -> None:
     for key, value in attributes.items():
         if value:  # absent/zero counts are left off rather than reported as a real zero
             span.set_attribute(key, int(value))
+    span.set_attribute(SpanAttributes.LLM_MODEL, model)
 
 
 # A general {{VAR}} placeholder (any identifier), used to render a dynamic judge's builder variables.
@@ -324,7 +329,7 @@ def _build_judge(
         # must carry the tokens the backend prices from -- otherwise the call shows up costless.
         text, usage = _invoke(rendered_messages)
         if usage:
-            _set_token_attributes(usage)
+            _set_token_attributes(usage, model)
         return text
 
     def run(ctx: Any) -> Any:
