@@ -3,7 +3,9 @@
 import enum
 import json
 import math
+import os
 import re
+import sys
 from collections.abc import Sequence
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime
@@ -64,6 +66,13 @@ def _serialize(value: Any, _seen: set[int]) -> Any:
         return str(value)
     if isinstance(value, bytes):
         return _serialize_bytes(value)
+    if isinstance(value, os.PathLike) and not _is_mock(value):
+        # pathlib paths keep their parts in private slots, so the object path below would
+        # record an empty dict instead of the path. os.fspath gives the path as str or bytes.
+        try:
+            return _serialize(os.fspath(value), _seen)
+        except Exception:
+            pass  # a custom __fspath__ that raises falls back to the object path below
     if isinstance(value, enum.Enum):
         return value.value
     if isinstance(value, (Exception, KeyboardInterrupt)):
@@ -214,6 +223,13 @@ def _serialize_object(value: Any, _seen: set[int]) -> Any:
     if not text or _DEFAULT_REPR_RE.search(text):
         return f"<{type(value).__module__}.{type(value).__qualname__}>"
     return text
+
+
+def _is_mock(value: Any) -> bool:
+    """True for unittest.mock objects. MagicMock generates an __fspath__ that embeds id(self) and
+    records the call on the mock, so it must not be treated as a path."""
+    mock_module = sys.modules.get("unittest.mock")
+    return mock_module is not None and isinstance(value, mock_module.NonCallableMock)
 
 
 _DEFAULT_REPR_RE = re.compile(r" object at 0x[0-9A-Fa-f]+|at 0x[0-9A-Fa-f]+")

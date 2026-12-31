@@ -9,6 +9,8 @@ import enum
 import json
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
@@ -203,6 +205,49 @@ class TestStdlibTypes:
     def test_exception(self):
         result = serialize_value(ValueError("bad input"))
         assert result == "ValueError: bad input"
+
+    def test_path(self):
+        assert serialize_value(Path("/tmp/report.csv")) == str(Path("/tmp/report.csv"))
+
+    def test_pure_paths(self):
+        assert serialize_value(PurePosixPath("data/input.json")) == "data/input.json"
+        assert serialize_value(PureWindowsPath(r"C:\data\input.json")) == r"C:\data\input.json"
+
+    def test_path_inside_collection(self):
+        result = serialize_value({"files": [PurePosixPath("a.txt"), PurePosixPath("b/c.txt")]})
+        assert result == {"files": ["a.txt", "b/c.txt"]}
+
+    def test_custom_pathlike(self):
+        class Upload:
+            def __fspath__(self):
+                return "uploads/photo.png"
+
+        assert serialize_value(Upload()) == "uploads/photo.png"
+
+    def test_bytes_pathlike(self):
+        class RawPath:
+            def __fspath__(self):
+                return b"raw/file.bin"
+
+        assert serialize_value(RawPath()) == "raw/file.bin"
+
+    def test_pathlike_whose_fspath_raises_does_not_crash(self):
+        class Broken:
+            def __init__(self):
+                self.name = "broken"
+
+            def __fspath__(self):
+                raise RuntimeError("no path")
+
+        assert serialize_value(Broken()) == {"name": "broken"}
+
+    def test_magicmock_is_not_recorded_as_a_path(self):
+        # MagicMock's generated __fspath__ embeds id(self), so treating it as a path would make
+        # the output differ between otherwise identical mocks, and calling it records a call.
+        first, second = MagicMock(), MagicMock()
+        assert serialize_value(first) == serialize_value(second)
+        assert str(id(first)) not in json.dumps(serialize_value(first))
+        assert first.mock_calls == []
 
 
 # ---- Custom objects ----
