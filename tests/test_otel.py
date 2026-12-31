@@ -294,6 +294,26 @@ def test_metadata_and_tags(memory_exporter):
     assert metadata["env"] == "test"
 
 
+def test_metadata_with_enum_value(memory_exporter):
+    """An enum whose value is not plain JSON neither stops the function nor drops the metadata."""
+    import enum
+    import json
+    from decimal import Decimal
+
+    class Tier(enum.Enum):
+        GOLD = Decimal("0.2")
+
+    @observe(name="span-with-enum-metadata", metadata={"tier": Tier.GOLD})
+    def func_with_enum_metadata():
+        return "done"
+
+    assert func_with_enum_metadata() == "done"
+
+    span = memory_exporter.get_finished_spans()[0]
+    metadata_raw = get_span_attribute(span, SpanAttributes.SPAN_METADATA)
+    assert json.loads(metadata_raw) == {"tier": "0.2"}
+
+
 def test_update_current_span_metadata(memory_exporter):
     """Test update_current_span sets metadata on the active span."""
     import json

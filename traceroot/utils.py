@@ -65,7 +65,7 @@ def _serialize(value: Any, _seen: set[int]) -> Any:
     if isinstance(value, bytes):
         return _serialize_bytes(value)
     if isinstance(value, enum.Enum):
-        return value.value
+        return _serialize(value.value, _seen)
     if isinstance(value, (Exception, KeyboardInterrupt)):
         return f"{type(value).__name__}: {value}"
 
