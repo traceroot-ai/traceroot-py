@@ -35,6 +35,39 @@ def _export_to_memory(monkeypatch):
     )
 
 
+def test_sub_second_timeout_is_passed_through_as_a_float(monkeypatch):
+    """timeout=int(timeout) truncated 0.5 to 0, and OTLPSpanExporter refuses a
+    timeout <= 0 -- every export then fails and every span is silently dropped."""
+    captured = {}
+    monkeypatch.setattr(
+        "traceroot.transport.span_processor.OTLPSpanExporter",
+        lambda **kwargs: captured.update(kwargs) or InMemorySpanExporter(),
+    )
+    # TracerootSpanProcessor extends BatchSpanProcessor directly, which starts a
+    # background worker thread on construction; shut it down or it outlives the test.
+    processor = TracerootSpanProcessor(
+        api_key="test-key", host_url="http://localhost:9999", timeout=0.5
+    )
+    try:
+        assert captured["timeout"] == 0.5
+    finally:
+        processor.shutdown()
+
+
+def test_timeout_from_env_var_is_passed_through_as_a_float(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(
+        "traceroot.transport.span_processor.OTLPSpanExporter",
+        lambda **kwargs: captured.update(kwargs) or InMemorySpanExporter(),
+    )
+    monkeypatch.setenv("TRACEROOT_TIMEOUT", "0.5")
+    processor = TracerootSpanProcessor(api_key="test-key", host_url="http://localhost:9999")
+    try:
+        assert captured["timeout"] == 0.5
+    finally:
+        processor.shutdown()
+
+
 @pytest.fixture
 def proc_setup():
     """Local TracerProvider with TracerootSpanProcessor + InMemorySpanExporter.
