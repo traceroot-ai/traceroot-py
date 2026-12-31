@@ -1,6 +1,9 @@
 """Tests for CI/platform git-context harvesting."""
 
 import logging
+import sys
+
+import pytest
 
 import traceroot.client as client_mod
 from traceroot.git_context import git_context_from_files, harvest_ci_git_context
@@ -78,6 +81,16 @@ def test_files_prefers_url_over_pushurl(tmp_path):
 def test_files_missing_git_dir(tmp_path):
     r = git_context_from_files(str(tmp_path))
     assert r == {"git_repo": None, "git_ref": None}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot remove the process cwd")
+def test_files_deleted_cwd(tmp_path, monkeypatch):
+    # The process's working directory can be removed under it (e.g. an old release directory).
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    assert git_context_from_files() == {"git_repo": None, "git_ref": None}
 
 
 def test_client_warns_when_git_unresolved(monkeypatch, caplog):
