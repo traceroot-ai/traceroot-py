@@ -605,6 +605,7 @@ def test_redact_cannot_drop_span_kind_or_error_type(proc_setup, redact):
 _BOOKKEEPING_KEYS = {
     SpanAttributes.SPAN_TYPE,
     SpanAttributes.SPAN_TAGS,
+    SpanAttributes.SPAN_CANCELLED,
     SpanAttributes.LLM_MODEL,
     SpanAttributes.LLM_USAGE,
     SpanAttributes.LLM_COST_TOTAL,

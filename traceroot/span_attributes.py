@@ -16,6 +16,8 @@ class SpanAttributes:
     SPAN_OUTPUT = "traceroot.span.output"
     SPAN_METADATA = "traceroot.span.metadata"
     SPAN_TAGS = "traceroot.span.tags"
+    # True when an async call was cancelled before it returned (see @observe)
+    SPAN_CANCELLED = "traceroot.span.cancelled"
 
     # =========================================================================
     # LLM-specific Attributes
