@@ -794,6 +794,23 @@ class TestCollector:
             native.start_span("chat", beside, attributes={"gen_ai.operation.name": "chat"}).end()
         assert case.take()["task"] == _bucket(llm_calls=1, **_covered(1, input_tokens=5))
 
+    @pytest.mark.parametrize(("recorded_tokens", "counted"), [(7, 7), (0, 7), (9, 9)])
+    def test_a_held_span_counts_if_the_integration_has_no_tokens(
+        self, provider, tracer, recorded_tokens, counted
+    ):
+        from traceroot.transport.span_processor import HeldSpans
+
+        case = usage.CaseUsage("c")
+        held = HeldSpans()
+        native = provider.get_tracer("com.anthropic.sdk.python")
+        with usage.scope(case, usage.TASK), _llm(tracer) as recorded:
+            with mark_recorded_by(recorded, held=held):
+                call = {"gen_ai.operation.name": "chat", "gen_ai.usage.input_tokens": 7}
+                native.start_span("chat", attributes=call).end()
+            recorded.set_attribute(PROMPT, recorded_tokens)
+            held.settle(recorded_tokens)
+        assert case.take()["task"] == _bucket(llm_calls=1, **_covered(1, input_tokens=counted))
+
     def test_judge_span_typed_llm_counts(self, tracer):
         case = usage.CaseUsage("c")
         with (

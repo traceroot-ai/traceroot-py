@@ -23,6 +23,7 @@ import threading
 import weakref
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
+from functools import partial
 from typing import Any
 
 from opentelemetry import context as otel_context
@@ -32,7 +33,9 @@ from wrapt import wrap_function_wrapper
 
 from traceroot.span_attributes import SpanAttributes
 from traceroot.transport.span_processor import (
+    HeldSpans,
     allow_local_capture,
+    held_spans,
     is_duplicate_native_span,
     sdk_logs,
     traceroot_processors,
@@ -482,26 +485,38 @@ class UsageCollector(SpanProcessor):
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._cases: dict[int, CaseUsage] = {}
+        self._cases: dict[int, tuple[CaseUsage, HeldSpans | None]] = {}
 
     def on_start(self, span: Any, parent_context: Any = None) -> None:
         current = _SCOPE.get() or otel_context.get_value(_SCOPE_KEY, parent_context)
-        # A client's own span for a call an integration records is left out of TraceRoot too.
-        if current is None or is_duplicate_native_span(span):
+        if current is None:
+            return
+        # A client's own span for a call an integration records is left out of TraceRoot too, unless
+        # it is held and then exported.
+        is_duplicate = is_duplicate_native_span(span)
+        held = held_spans() if is_duplicate else None
+        if is_duplicate and held is None:
             return
         case, role = current
         span_id = span.context.span_id
         parent = getattr(span, "parent", None)
         parent_id = parent.span_id if parent is not None and parent.is_valid else None
         if case.started(span_id, parent_id, role):
+            if held is not None:
+                held.start()
             with self._lock:
-                self._cases[span_id] = case
+                self._cases[span_id] = (case, held)
 
     def on_end(self, span: Any) -> None:
         with self._lock:
-            case = self._cases.pop(span.context.span_id, None)
-        if case is not None:
-            case.ended(span.context.span_id, span.attributes or {})
+            case, held = self._cases.pop(span.context.span_id, (None, None))
+        if case is None:
+            return
+        ended = partial(case.ended, span.context.span_id, span.attributes or {})
+        if held is not None:
+            held.add(span, ended)
+        else:
+            ended()
 
     def forget(self, span_ids: Iterable[int]) -> None:
         """Drop the spans a taken case no longer waits for."""
