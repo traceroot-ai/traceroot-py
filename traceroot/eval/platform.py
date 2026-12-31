@@ -28,7 +28,7 @@ import urllib.request
 import warnings
 import weakref
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from traceroot.eval.ids import new_run_id, stable_dataset_id
 from traceroot.eval.results import EvalItemResult, UploadState
@@ -267,6 +267,26 @@ def _redact_metadata(metadata: dict) -> Any:
 _HTTP_TIMEOUT_S = 30.0
 
 
+class _RedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that does not forward credentials to a different host.
+
+    The default handler copies every header (including ``Authorization``) onto
+    the redirected request regardless of destination. Strip ``Authorization``
+    when the redirect target host differs from the original host, matching
+    browser and ``fetch`` behavior; keep it for same-host redirects.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        original_host = (urlparse(req.full_url).hostname or "").lower()
+        new_host = (urlparse(newurl).hostname or "").lower()
+        if new_host != original_host and new_req.has_header("Authorization"):
+            new_req.remove_header("Authorization")
+        return new_req
+
+
 def _http_json(
     method: str,
     url: str,
@@ -281,8 +301,9 @@ def _http_json(
     req.add_header("Authorization", f"Bearer {api_key}")
     if data is not None:
         req.add_header("Content-Type", "application/json")
+    opener = urllib.request.build_opener(_RedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode()
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
