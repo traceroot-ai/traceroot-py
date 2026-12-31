@@ -69,8 +69,9 @@ def initialize(
             TRACEROOT_FLUSH_INTERVAL env var, then 5.0.
         batch_size: Max batch size before flush. Defaults to
             TRACEROOT_FLUSH_AT env var, then 100.
-        timeout: HTTP request timeout in seconds. Defaults to
-            TRACEROOT_TIMEOUT env var, then 30.0.
+        timeout: HTTP request timeout in seconds. Fractional values are
+            supported; must be finite. Defaults to TRACEROOT_TIMEOUT env var,
+            then 30.0.
         enabled: Whether tracing is enabled. Defaults to
             TRACEROOT_ENABLED env var, then True.
         integrations: Libraries to auto-instrument. Use Integration enum
