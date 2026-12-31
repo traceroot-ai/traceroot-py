@@ -4,6 +4,7 @@ import enum
 import json
 import math
 import re
+import sys
 from collections.abc import Sequence
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime
@@ -16,6 +17,11 @@ try:
     from pydantic import BaseModel as PydanticBaseModel
 except ImportError:
     PydanticBaseModel = None  # type: ignore[assignment,misc]
+
+
+# A DataFrame or Series is recorded as a preview, so a large one does not make a huge span.
+_PANDAS_MAX_ROWS = 10
+_PANDAS_MAX_COLUMNS = 50
 
 
 def serialize_value(value: Any) -> Any:
@@ -68,6 +74,9 @@ def _serialize(value: Any, _seen: set[int]) -> Any:
         return value.value
     if isinstance(value, (Exception, KeyboardInterrupt)):
         return f"{type(value).__name__}: {value}"
+
+    if _is_pandas_data(value):
+        return _serialize_pandas(value, _seen)
 
     # Structured objects (dataclass, pydantic, etc.)
     return _serialize_object(value, _seen)
@@ -168,6 +177,75 @@ def _serialize_bytes(value: bytes) -> str:
         return value.decode("utf-8")
     except UnicodeDecodeError:
         return "<non-utf8 bytes>"
+
+
+def _is_pandas_data(value: Any) -> bool:
+    """True for a DataFrame or Series. Never imports pandas, which is not a dependency."""
+    pandas = sys.modules.get("pandas")
+    # The attributes are missing while another thread is still importing pandas.
+    types = (getattr(pandas, "DataFrame", None), getattr(pandas, "Series", None))
+    return any(isinstance(t, type) and isinstance(value, t) for t in types)
+
+
+def _serialize_pandas(value: Any, _seen: set[int]) -> Any:
+    """Serialize the shape and the first rows of a DataFrame or Series.
+
+    ``shape`` is the full size, so a reader can tell when the preview is cut.
+    ``index`` is left out when it is only the default row numbers.
+    """
+    type_name = type(value).__name__
+    obj_id = id(value)
+    if obj_id in _seen:
+        return f"<circular ref: {type_name}>"
+    _seen.add(obj_id)
+    try:
+        result: dict[str, Any] = {"type": type_name, "shape": list(value.shape)}
+        head = value.iloc[:_PANDAS_MAX_ROWS]
+        if value.ndim == 1:
+            result["name"] = _serialize(value.name, _seen)
+            result["values"] = _serialize_pandas_cells(head, _seen)
+        else:
+            head = head.iloc[:, :_PANDAS_MAX_COLUMNS]
+            result["columns"] = _serialize_pandas_cells(head.columns, _seen)
+            # Read column by column: a row-wise read turns ints into floats in a mixed
+            # frame. Read by position: column names can repeat.
+            columns = [
+                _serialize_pandas_cells(head.iloc[:, i], _seen) for i in range(head.shape[1])
+            ]
+            result["rows"] = [[column[i] for column in columns] for i in range(head.shape[0])]
+        index = value.index
+        is_default = isinstance(index, sys.modules["pandas"].RangeIndex) and (
+            index.start == 0 and index.step == 1
+        )
+        if not is_default:
+            result["index"] = _serialize_pandas_cells(head.index, _seen)
+        return result
+    except Exception:
+        # A subclass or an extension type can raise. Tracing must not break the caller.
+        return f"<{type(value).__module__}.{type(value).__qualname__}>"
+    finally:
+        _seen.discard(obj_id)
+
+
+def _serialize_pandas_cells(cells: Any, _seen: set[int]) -> list[Any]:
+    """Serialize the values of a column, a Series or an index."""
+    return [_serialize_pandas_cell(cell, _seen) for cell in cells.tolist()]
+
+
+def _serialize_pandas_cell(cell: Any, _seen: set[int]) -> Any:
+    pandas = sys.modules["pandas"]
+    if cell is pandas.NA or cell is pandas.NaT:
+        return None
+    if isinstance(cell, (pandas.Timedelta, pandas.Period, pandas.Interval)):
+        return str(cell)
+    # An object or sparse column hands back NumPy scalars. Read them as Python numbers.
+    if isinstance(cell, sys.modules["numpy"].generic):
+        cell = cell.item()
+    try:
+        return _serialize(cell, _seen)
+    except Exception:
+        # One value that cannot be read must not lose the rest of the preview.
+        return f"<{type(cell).__module__}.{type(cell).__qualname__}>"
 
 
 def _serialize_object(value: Any, _seen: set[int]) -> Any:
