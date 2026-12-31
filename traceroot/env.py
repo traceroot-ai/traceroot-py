@@ -42,7 +42,8 @@ TRACEROOT_TIMEOUT = "TRACEROOT_TIMEOUT"
 """
 .. envvar:: TRACEROOT_TIMEOUT
 
-HTTP request timeout in seconds for API calls.
+HTTP request timeout in seconds for trace exports. Must be positive and finite.
+Fractional seconds, such as ``0.5``, are supported.
 
 **Default:** ``30``
 """
