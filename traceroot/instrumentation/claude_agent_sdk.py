@@ -267,9 +267,9 @@ class _QueryState:
         self.open_llm_ctx: dict[str | None, otel_context.Context] = {}
         # Per-context id of the in-progress turn, to detect turn boundaries.
         self.current_message_ids: dict[str | None, str | None] = {}
-        # Contexts whose next AssistantMessage must begin a fresh turn because a
-        # tool_result just closed the prior one. This makes message_id (an
-        # optional SDK field) an optimization, not the sole boundary signal.
+        # Contexts where a tool_result or a result came since the turn began. The next
+        # AssistantMessage without a message_id (an optional SDK field) begins a fresh
+        # one, also if more blocks of this turn come first.
         self.pending_turn_boundary: set[str | None] = set()
         # Accumulated assistant output blocks for the in-progress turn per context.
         self.llm_output_parts: dict[str | None, list[Any]] = {}
@@ -312,16 +312,16 @@ class _QueryState:
         key = getattr(message, "parent_tool_use_id", None)
         message_id = getattr(message, "message_id", None)
 
-        forced = key in self.pending_turn_boundary
-        self.pending_turn_boundary.discard(key)
-
-        is_new_turn = (
-            key not in self.open_llm_spans
-            or forced
-            or (message_id is not None and self.current_message_ids.get(key) != message_id)
+        # A tool_result can also arrive between two blocks of one answer, so it only counts as the
+        # end of a turn if there is no message_id to tell.
+        is_new_turn = key not in self.open_llm_spans or (
+            self.current_message_ids.get(key) != message_id
+            if message_id is not None
+            else key in self.pending_turn_boundary
         )
 
         if is_new_turn:
+            self.pending_turn_boundary.discard(key)
             start_ns = int(time.time() * 1e9)
             # Tile: close this context's previous open span at the new turn's start.
             prev = self.open_llm_spans.pop(key, None)
@@ -608,8 +608,9 @@ class _QueryState:
                 self.model_names.setdefault(_base_model_name(model), model.removesuffix("[1m]"))
             self._record_main_usage(getattr(message, "usage", None))
             self.main_turn_ended = True
-            # What the main loop answers next is a new turn, also if message_id is absent.
+            # What the main loop answers next is a new turn, also if message_id is absent or reused.
             self.pending_turn_boundary.add(None)
+            self.current_message_ids.pop(None, None)
             result = getattr(message, "result", None)
             if isinstance(result, str):
                 self.query_span.set_attribute(OI_OUTPUT_VALUE, result)
