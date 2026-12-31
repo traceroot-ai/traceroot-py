@@ -957,6 +957,15 @@ async def _run_async_inner(
     if not cases:
         raise ValueError("evaluate() requires at least one case to run")
 
+    # Results are upserted by case id. Check the final selection, including
+    # positional ids assigned to anonymous inline cases, before any task runs.
+    seen_ids: set[str] = set()
+    for case in cases:
+        assert case.id is not None  # assigned by _normalize_data
+        if case.id in seen_ids:
+            raise ValueError(f"duplicate case id: {case.id!r}")
+        seen_ids.add(case.id)
+
     snapshot = _to_snapshot(data, cases)
 
     # A run is not identified by which SDK produced it, so no SDK-language identity is reported.

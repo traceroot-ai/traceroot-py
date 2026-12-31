@@ -5,6 +5,7 @@ import asyncio
 import pytest
 
 from traceroot.eval import Dataset, EvalCase, EvalRunResult, Score, evaluate, evaluate_async
+from traceroot.eval.transport import FakeTransport
 
 
 def _ds(n):
@@ -206,6 +207,35 @@ class TestDataCoercion:
         data = [{"input": 1, "expected": 1}, {"input": 2, "expected": 2}]
         result = evaluate(name="r", dataset=data, task=echo_task, scorers=[exact])
         assert result.score_summary["exact"].mean == 1.0
+
+    @pytest.mark.parametrize(
+        ("data", "duplicate_id"),
+        [
+            ([EvalCase(input=1, id="same"), EvalCase(input=2, id="same")], "same"),
+            ([{"input": 1}, {"input": 2, "id": "case-0"}], "case-0"),
+        ],
+    )
+    def test_duplicate_case_ids_fail_before_reporting_or_running_tasks(self, data, duplicate_id):
+        calls = []
+        transport = FakeTransport()
+        with pytest.raises(ValueError, match=f"^duplicate case id: {duplicate_id!r}$"):
+            evaluate(
+                name="r", dataset=data, task=calls.append, scorers=[exact], report_to=transport
+            )
+        assert transport.calls == []
+        assert calls == []
+
+    def test_selection_can_exclude_a_conflicting_id(self):
+        data = [{"input": 1, "id": "same"}, {"input": 2, "id": "same"}]
+        result = evaluate(
+            name="r",
+            dataset=data,
+            select=lambda case: case.input == 2,
+            task=echo_task,
+            scorers=[exact],
+            local=True,
+        )
+        assert [item.output for item in result.item_results] == [2]
 
     def test_dict_missing_input_raises(self):
         with pytest.raises((ValueError, TypeError)):
