@@ -60,6 +60,24 @@ def _write(tmp_path, name, body):
     return d
 
 
+@pytest.mark.parametrize(
+    ("first", "sample", "case_count", "message"),
+    [
+        (-1, None, 1, "first"),
+        (-1, None, 0, "first"),
+        (None, -1, 1, "sample"),
+        (None, -1, 0, "sample"),
+    ],
+)
+def test_subset_rejects_negative_counts(first, sample, case_count, message):
+    dataset = Dataset("d")
+    for i in range(case_count):
+        dataset.add(input=i, id=f"c{i}")
+
+    with pytest.raises(ValueError, match=f"{message} must be non-negative"):
+        _subset(dataset, first, sample, seed=0)
+
+
 class TestSeededSamplingReproducible:
     def test_same_seed_selects_same_content_with_stable_ids(self):
         # Re-authoring the same dataset yields STABLE, identical case ids (convergence),
