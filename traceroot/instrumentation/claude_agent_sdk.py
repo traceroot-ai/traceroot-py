@@ -8,15 +8,20 @@ Uses a message-driven approach rather than hooks:
 - AssistantMessage tool_use blocks → tool span start
 - UserMessage tool_result blocks → tool span end
 - SystemMessage TaskStarted/TaskNotification → task spans
-- ResultMessage → cost/turns metadata
+- ResultMessage → usage of the main loop, cost/turns metadata
+- end of the query → spans for the usage that ResultMessage has per model beyond that
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
+import importlib
 import json
 import logging
+import re
 import time
+from collections import Counter
 from collections.abc import AsyncIterator
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -30,6 +35,11 @@ logger = logging.getLogger(__name__)
 TRACER_NAME = "traceroot.claude-agent-sdk"
 QUERY_SPAN_NAME = "ClaudeAgent.query"
 LLM_SPAN_NAME = "anthropic.messages.create"
+UNATTRIBUTED_USAGE_SPAN_NAME = "ClaudeAgent.unattributed_usage"
+UNATTRIBUTED_USAGE_OUTPUT = (
+    "Usage the Agent SDK reported for the whole query, but not for any single model call. "
+    "This isn't a model response."
+)
 
 # OpenInference attribute keys
 OI_SPAN_KIND = "openinference.span.kind"
@@ -52,6 +62,23 @@ CLAUDE_AGENT_MODEL = "claude_agent_sdk.model"
 CLAUDE_AGENT_NUM_TURNS = "claude_agent_sdk.num_turns"
 CLAUDE_AGENT_TOTAL_COST = "claude_agent_sdk.total_cost_usd"
 CLAUDE_AGENT_TOOL_USE_ID = "claude_agent_sdk.tool_use_id"
+CLAUDE_AGENT_UNATTRIBUTED_USAGE = "claude_agent_sdk.unattributed_usage"
+
+# Keys of ResultMessage.usage -> the same counts in ResultMessage.model_usage
+_USAGE_KEYS = {
+    "input_tokens": "inputTokens",
+    "output_tokens": "outputTokens",
+    "cache_read_input_tokens": "cacheReadInputTokens",
+    "cache_creation_input_tokens": "cacheCreationInputTokens",
+}
+# Usage per model since the last result. Claude Code sends it with every result since Agent SDK
+# 0.2.173, but ResultMessage has no field for it. wrap_parse_message() adds it under this name.
+_SINCE_LAST_RESULT = "model_usage_since_last_result"
+# The model on messages the Agent SDK writes itself, e.g. after an API error.
+_SYNTHETIC_MODEL = "<synthetic>"
+
+# Token counts by (base model name, key of ResultMessage.usage)
+_Usage = Counter[tuple[str, str]]
 
 
 def extract_usage(usage: dict[str, Any] | None) -> dict[str, int]:
@@ -80,6 +107,15 @@ def extract_usage(usage: dict[str, Any] | None) -> dict[str, int]:
     return result
 
 
+_USAGE_ATTRS = (
+    OI_LLM_TOKEN_COUNT_PROMPT,
+    OI_LLM_TOKEN_COUNT_COMPLETION,
+    LLM_TOKEN_TOTAL,
+    LLM_TOKEN_CACHE_READ,
+    LLM_TOKEN_CACHE_CREATION,
+)
+
+
 def _set_usage_attrs(span: trace.Span, usage: dict[str, Any] | None) -> None:
     metrics = extract_usage(usage)
     if not metrics:
@@ -94,6 +130,37 @@ def _set_usage_attrs(span: trace.Span, usage: dict[str, Any] | None) -> None:
         span.set_attribute(LLM_TOKEN_CACHE_READ, metrics["prompt_cached_tokens"])
     if "prompt_cache_creation_tokens" in metrics:
         span.set_attribute(LLM_TOKEN_CACHE_CREATION, metrics["prompt_cache_creation_tokens"])
+
+
+def _base_model_name(model: str) -> str:
+    """The name without what only one side has: model_usage is keyed by the model that was
+    asked for, and messages name the one that answered. Either can have a provider prefix, a
+    date, a version or [1m] (the long context window). A gateway's own names stay whole."""
+    model = model.removesuffix("[1m]")
+    return re.sub(r"^.*?(claude-.*?)([-@]\d{8})?(-v\d+(:\d+)?)?$", r"\1", model)
+
+
+def _usage_by_model(model_usage: Any) -> _Usage | None:
+    """Counts of a ResultMessage.model_usage. None if it's missing or any count isn't one."""
+    usage: _Usage = Counter()
+    try:
+        for model, counts in model_usage.items():
+            for key, name in _USAGE_KEYS.items():
+                if not counts[name] >= 0:
+                    return None
+                usage[_base_model_name(model), key] += counts[name]
+    except (AttributeError, KeyError, TypeError):
+        return None
+    return +usage
+
+
+def _usage_at_start(options: Any, transport: Any) -> _Usage | None:
+    """What the totals of a new query or client start from. None (unknown) if anything could
+    resume an earlier session: the totals can include its usage, and no message says so."""
+    settings = ("resume", "continue_conversation", "extra_args", "cli_path")
+    if transport is not None or any(getattr(options, name, None) for name in settings):
+        return None
+    return Counter()
 
 
 def _set_model(span: trace.Span, model: str | None) -> None:
@@ -175,11 +242,28 @@ class _QueryState:
         query_span: trace.Span,
         query_ctx: otel_context.Context,
         prompt: str | None,
+        start_totals: _Usage | None,
     ):
         self.tracer = tracer
         self.query_span = query_span
         self.query_ctx = query_ctx
         self.prompt = prompt
+
+        # The session's usage when the query started and on its last ResultMessage.
+        # None if unknown.
+        self.start_totals = start_totals
+        self.totals: _Usage | None = None
+        # What all results together say was used since the one before. None if one of them does not.
+        self.reported_usage: _Usage | None = Counter()
+        # What the query's LLM spans have, and what the main loop's open one has.
+        self.recorded_usage: _Usage = Counter()
+        self.main_usage: Counter[str] = Counter()
+        self.main_model = ""
+        # The models of the main loop's current turn. It goes on until a message follows its result.
+        self.main_models: set[str] = set()
+        self.main_turn_ended = False
+        # Base model name -> the name to show
+        self.model_names: dict[str, str] = {}
 
         # LLM span state. One open LLM span per agent context, keyed by the
         # spawning tool's id (the root/top-level turn uses the None key). Each
@@ -190,9 +274,9 @@ class _QueryState:
         self.open_llm_ctx: dict[str | None, otel_context.Context] = {}
         # Per-context id of the in-progress turn, to detect turn boundaries.
         self.current_message_ids: dict[str | None, str | None] = {}
-        # Contexts whose next AssistantMessage must begin a fresh turn because a
-        # tool_result just closed the prior one. This makes message_id (an
-        # optional SDK field) an optimization, not the sole boundary signal.
+        # Contexts where a tool_result or a result came since the turn began. The next
+        # AssistantMessage without a message_id (an optional SDK field) begins a fresh
+        # one, also if more blocks of this turn come first.
         self.pending_turn_boundary: set[str | None] = set()
         # Accumulated assistant output blocks for the in-progress turn per context.
         self.llm_output_parts: dict[str | None, list[Any]] = {}
@@ -235,16 +319,16 @@ class _QueryState:
         key = getattr(message, "parent_tool_use_id", None)
         message_id = getattr(message, "message_id", None)
 
-        forced = key in self.pending_turn_boundary
-        self.pending_turn_boundary.discard(key)
-
-        is_new_turn = (
-            key not in self.open_llm_spans
-            or forced
-            or (message_id is not None and self.current_message_ids.get(key) != message_id)
+        # A tool_result can also arrive between two blocks of one answer, so it only counts as the
+        # end of a turn if there is no message_id to tell.
+        is_new_turn = key not in self.open_llm_spans or (
+            self.current_message_ids.get(key) != message_id
+            if message_id is not None
+            else key in self.pending_turn_boundary
         )
 
         if is_new_turn:
+            self.pending_turn_boundary.discard(key)
             start_ns = int(time.time() * 1e9)
             # Tile: close this context's previous open span at the new turn's start.
             prev = self.open_llm_spans.pop(key, None)
@@ -260,7 +344,7 @@ class _QueryState:
             )
             span.set_status(StatusCode.OK)
             # No per-turn usage: streamed counts are unreliable. The ResultMessage
-            # total is attached to the orchestrator span in process_message().
+            # total is attached to the orchestrator span in _record_main_usage().
             if key is None and self.prompt:
                 val = _try_json([{"role": "user", "content": self.prompt}])
                 if val:
@@ -270,12 +354,21 @@ class _QueryState:
             self.open_llm_ctx[key] = trace.set_span_in_context(span, parent_ctx)
             self.current_message_ids[key] = message_id
             self.llm_output_parts[key] = []
+            if key is None:
+                self.main_usage = Counter()
+                if self.main_turn_ended:
+                    self.main_models.clear()
+                    self.main_turn_ended = False
 
         span = self.open_llm_spans[key]
 
         model = getattr(message, "model", None)
         if model:
             _set_model(span, model)
+            self.model_names.setdefault(_base_model_name(model), model)
+            if key is None:
+                self.main_model = model
+                self.main_models.add(_base_model_name(model))
 
         content = getattr(message, "content", None)
         if content is not None:
@@ -426,6 +519,77 @@ class _QueryState:
             task.ended = True
             self.task_order = [k for k in self.task_order if k != key]
 
+    # -- Usage --
+
+    def _unrecorded_usage(self) -> _Usage | None:
+        """What the session used since the query started and no LLM span has.
+        None if that can't be told."""
+        if self.reported_usage is not None:
+            rest = self.reported_usage.copy()
+        elif self.start_totals is not None and self.totals is not None:
+            rest = self.totals.copy()
+            rest.subtract(self.start_totals)
+        else:
+            return None
+        rest.subtract(self.recorded_usage)
+        # Below 0 if /clear reset the totals, or if they name a model differently.
+        return rest if all(count >= 0 for count in rest.values()) else None
+
+    def _record_main_usage(self, usage: Any) -> None:
+        """Attach a ResultMessage.usage to the orchestrator (None) span. It covers the main
+        loop's calls since the last result, not subagents."""
+        span = self.open_llm_spans.get(None)
+        if span is None or not usage:
+            return
+        model = _base_model_name(self.main_model)
+        counts = {key: usage.get(key) or 0 for key in _USAGE_KEYS}
+        if not any(counts.values()):
+            return
+        rest = self._unrecorded_usage()
+        # A model that the results don't name like this keeps its usage.
+        named = [*(self.reported_usage or ()), *(self.totals or ())]
+        comparable = {_SYNTHETIC_MODEL, *(name for name, _ in named)}
+        if (
+            rest is not None
+            and model in comparable
+            and any(counts[key] > rest[model, key] for key in counts)
+        ):
+            # Part of it belongs to another model, e.g. after a fallback or an API error. The
+            # spans for unattributed usage get all of it.
+            return
+        # Several results can follow the same span, if background subagents were running. They add
+        # up. But after a fallback, only the totals can show whose usage the earlier ones have.
+        if rest is None and len(self.main_models) > 1:
+            self.recorded_usage.subtract({(model, key): n for key, n in self.main_usage.items()})
+            self.main_usage.clear()
+            # _set_usage_attrs() leaves out counts of 0, so the earlier ones would stay.
+            for name in _USAGE_ATTRS:
+                span.set_attribute(name, 0)
+        self.main_usage.update(counts)
+        self.recorded_usage.update({(model, key): counts[key] for key in counts})
+        _set_usage_attrs(span, {**usage, **self.main_usage})
+
+    def _add_unattributed_usage(self) -> None:
+        """Record what no LLM span has, such as the usage of subagents, on one span per model."""
+        rest = +(self._unrecorded_usage() or Counter())
+        now = time.time_ns()
+        for model in dict.fromkeys(model for model, _ in rest):
+            span = self.tracer.start_span(
+                UNATTRIBUTED_USAGE_SPAN_NAME,
+                attributes={
+                    OI_SPAN_KIND: "LLM",
+                    CLAUDE_AGENT_UNATTRIBUTED_USAGE: True,
+                    # Shown in the trace view, where the span would look like an empty model call.
+                    OI_OUTPUT_VALUE: UNATTRIBUTED_USAGE_OUTPUT,
+                },
+                context=self.query_ctx,
+                start_time=now,
+            )
+            _set_model(span, self.model_names.get(model, model))
+            _set_usage_attrs(span, {key: rest[model, key] for key in _USAGE_KEYS})
+            span.set_status(StatusCode.OK)
+            span.end(end_time=now)
+
     # -- Message processing --
 
     def process_message(self, message: Any) -> None:
@@ -448,12 +612,19 @@ class _QueryState:
                 self.pending_turn_boundary.add(getattr(message, "parent_tool_use_id", None))
 
         elif msg_type == "result":
-            # Attach the ResultMessage usage to the orchestrator (None) span only;
-            # subagent turns stay empty (sparse).
-            result_usage = getattr(message, "usage", None)
-            orchestrator_span = self.open_llm_spans.get(None)
-            if orchestrator_span is not None and result_usage:
-                _set_usage_attrs(orchestrator_span, result_usage)
+            # Only the orchestrator span gets usage; subagent turns stay empty (sparse).
+            model_usage = getattr(message, "model_usage", None)
+            self.totals = _usage_by_model(model_usage)
+            reported = _usage_by_model(getattr(message, _SINCE_LAST_RESULT, None))
+            if self.reported_usage is not None:
+                self.reported_usage = None if reported is None else self.reported_usage + reported
+            for model in model_usage if self.totals else ():
+                self.model_names.setdefault(_base_model_name(model), model.removesuffix("[1m]"))
+            self._record_main_usage(getattr(message, "usage", None))
+            self.main_turn_ended = True
+            # What the main loop answers next is a new turn, also if message_id is absent or reused.
+            self.pending_turn_boundary.add(None)
+            self.current_message_ids.pop(None, None)
             result = getattr(message, "result", None)
             if isinstance(result, str):
                 self.query_span.set_attribute(OI_OUTPUT_VALUE, result)
@@ -489,6 +660,24 @@ class _QueryState:
                 task.ended = True
         self.tasks.clear()
         self.task_order.clear()
+        self._add_unattributed_usage()
+
+
+def _end_query(state: _QueryState, error: Exception | None = None) -> None:
+    """End a query's spans. Teardown must never raise into the user's code path."""
+    try:
+        try:
+            if error is not None:
+                state.query_span.set_status(StatusCode.ERROR, str(error))
+                state.query_span.record_exception(error)
+                state.end_all(StatusCode.ERROR, str(error))
+            else:
+                state.query_span.set_status(StatusCode.OK)
+                state.end_all(StatusCode.OK)
+        finally:
+            state.query_span.end()
+    except Exception:
+        logger.warning("traceroot: failed to end claude_agent_sdk query", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -524,7 +713,11 @@ def wrap_query(original: Any, tracer_provider: Any = None) -> Any:
 
         query_ctx = trace.set_span_in_context(query_span, parent_ctx)
         state = _QueryState(
-            tracer, query_span, query_ctx, prompt if isinstance(prompt, str) else None
+            tracer,
+            query_span,
+            query_ctx,
+            prompt if isinstance(prompt, str) else None,
+            _usage_at_start(options, transport),
         )
 
         error: Exception | None = None
@@ -548,14 +741,7 @@ def wrap_query(original: Any, tracer_provider: Any = None) -> Any:
             error = exc
             raise
         finally:
-            if error is not None:
-                state.end_all(StatusCode.ERROR, str(error))
-                query_span.set_status(StatusCode.ERROR, str(error))
-                query_span.record_exception(error)
-            else:
-                state.end_all(StatusCode.OK)
-                query_span.set_status(StatusCode.OK)
-            query_span.end()
+            _end_query(state, error)
 
     return wrapped_query
 
@@ -574,20 +760,18 @@ def wrap_query(original: Any, tracer_provider: Any = None) -> Any:
 
 # client instance -> active turn state (one in-flight turn per client)
 _CLIENT_STATES: WeakKeyDictionary[Any, _QueryState] = WeakKeyDictionary()
+# client instance -> the session's usage so far, where its next turn starts. None if unknown.
+_CLIENT_TOTALS: WeakKeyDictionary[Any, _Usage | None] = WeakKeyDictionary()
 
 
 def _end_client_turn(client: Any, error: Exception | None = None) -> None:
     state = _CLIENT_STATES.pop(client, None)
     if state is None:
         return
-    if error is not None:
-        state.end_all(StatusCode.ERROR, str(error))
-        state.query_span.set_status(StatusCode.ERROR, str(error))
-        state.query_span.record_exception(error)
-    else:
-        state.end_all(StatusCode.OK)
-        state.query_span.set_status(StatusCode.OK)
-    state.query_span.end()
+    # Unknown after a turn without a result, and if its totals are empty: /clear resets them, but
+    # they can also be missing, and then the next ones have earlier turns again.
+    _CLIENT_TOTALS[client] = state.totals or None
+    _end_query(state, error)
 
 
 def _safe_end_client_turn(client: Any, error: Exception | None = None) -> None:
@@ -596,6 +780,24 @@ def _safe_end_client_turn(client: Any, error: Exception | None = None) -> None:
         _end_client_turn(client, error)
     except Exception:
         logger.warning("traceroot: failed to end claude_agent_sdk client turn", exc_info=True)
+
+
+def wrap_connect(orig_connect: Any) -> Any:
+    """Wrap ClaudeSDKClient.connect() to note what the session's totals start from."""
+
+    async def wrapped_connect(self: Any, prompt: Any = None) -> None:
+        # Read now, because the app can change its options later. A prompt given here is a turn
+        # that isn't traced.
+        transport = getattr(self, "_custom_transport", None)
+        start = _usage_at_start(getattr(self, "options", None), transport)
+        await orig_connect(self, prompt)
+        # Set only now: if connect() fails, the session of an earlier connect() can go on.
+        try:
+            _CLIENT_TOTALS[self] = start if prompt is None else None
+        except Exception:
+            logger.warning("traceroot: failed to track claude_agent_sdk client", exc_info=True)
+
+    return wrapped_connect
 
 
 def wrap_client(client_cls: Any, tracer_provider: Any = None) -> tuple[Any, Any, Any]:
@@ -630,7 +832,11 @@ def wrap_client(client_cls: Any, tracer_provider: Any = None) -> tuple[Any, Any,
                 query_span.set_attribute(CLAUDE_AGENT_MODEL, model)
             query_ctx = trace.set_span_in_context(query_span, parent_ctx)
             _CLIENT_STATES[self] = _QueryState(
-                tracer, query_span, query_ctx, prompt if isinstance(prompt, str) else None
+                tracer,
+                query_span,
+                query_ctx,
+                prompt if isinstance(prompt, str) else None,
+                _CLIENT_TOTALS.get(self),
             )
         except Exception:
             logger.warning("traceroot: failed to start claude_agent_sdk client turn", exc_info=True)
@@ -646,6 +852,7 @@ def wrap_client(client_cls: Any, tracer_provider: Any = None) -> tuple[Any, Any,
         if state is None:
             # No active turn (e.g. receive_response without a preceding query) —
             # pass through untraced rather than guess at a span.
+            _CLIENT_TOTALS[self] = None
             async for message in orig_receive(self):
                 yield message
             return
@@ -655,7 +862,9 @@ def wrap_client(client_cls: Any, tracer_provider: Any = None) -> tuple[Any, Any,
         try:
             async for message in orig_receive(self):
                 try:
-                    state.process_message(message)
+                    # A turn that has ended records nothing more: the next one gets this usage.
+                    if _CLIENT_STATES.get(self) is state:
+                        state.process_message(message)
                 except Exception:
                     logger.warning(
                         "traceroot: failed to process claude_agent_sdk message",
@@ -674,7 +883,9 @@ def wrap_client(client_cls: Any, tracer_provider: Any = None) -> tuple[Any, Any,
             raise
         finally:
             otel_context.detach(token)
-            _safe_end_client_turn(self, error)
+            # A stream the app left is closed late, maybe after the next query() on this client.
+            if _CLIENT_STATES.get(self) is state:
+                _safe_end_client_turn(self, error)
 
     async def wrapped_disconnect(self: Any) -> None:
         # Covers explicit disconnect() and `async with` exit (__aexit__ calls
@@ -683,6 +894,39 @@ def wrap_client(client_cls: Any, tracer_provider: Any = None) -> tuple[Any, Any,
         return await orig_disconnect(self)
 
     return wrapped_query, wrapped_receive_response, wrapped_disconnect
+
+
+# ---------------------------------------------------------------------------
+# Usage since the last result
+# ---------------------------------------------------------------------------
+
+
+def wrap_parse_message(original: Any) -> Any:
+    """Wrap the Agent SDK's parse_message() to keep what it leaves out of a ResultMessage."""
+
+    @functools.wraps(original)
+    def wrapped_parse_message(data: Any, *args: Any, **kwargs: Any) -> Any:
+        message = original(data, *args, **kwargs)
+        try:
+            own = hasattr(message, _SINCE_LAST_RESULT)
+            if data.get("type") == "result" and _SINCE_LAST_RESULT in data and not own:
+                setattr(message, _SINCE_LAST_RESULT, data[_SINCE_LAST_RESULT])
+        except Exception:
+            logger.debug("traceroot: failed to keep claude_agent_sdk usage", exc_info=True)
+        return message
+
+    return wrapped_parse_message
+
+
+def _wrap_parser() -> None:
+    """Both modules have their own reference to parse_message(). It isn't public: if it moves, the
+    session's totals are used, as with older Agent SDKs."""
+    for name in ("message_parser", "client"):
+        try:
+            module = importlib.import_module(f"claude_agent_sdk._internal.{name}")
+            module.parse_message = wrap_parse_message(module.parse_message)
+        except Exception:
+            logger.debug("traceroot: no claude_agent_sdk parser in %s", name, exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -699,6 +943,7 @@ def instrument_claude_agent_sdk(tracer_provider: Any = None) -> None:
         return
     import claude_agent_sdk
 
+    _wrap_parser()
     claude_agent_sdk.query = wrap_query(claude_agent_sdk.query, tracer_provider)
 
     # Persistent streaming client: wrap the send / receive / teardown methods so
@@ -708,6 +953,7 @@ def instrument_claude_agent_sdk(tracer_provider: Any = None) -> None:
         wrapped_query, wrapped_receive_response, wrapped_disconnect = wrap_client(
             client_cls, tracer_provider
         )
+        client_cls.connect = wrap_connect(client_cls.connect)
         client_cls.query = wrapped_query
         client_cls.receive_response = wrapped_receive_response
         client_cls.disconnect = wrapped_disconnect
