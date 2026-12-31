@@ -2,6 +2,7 @@
 
 import atexit
 import logging
+import math
 import os
 import sys
 
@@ -34,6 +35,22 @@ from traceroot.instrumentation.registry import Integration
 from traceroot.transport.span_processor import LocalEvalSampler, Redact, TracerootSpanProcessor
 
 logger = logging.getLogger(__name__)
+
+
+def _env_number(name: str, cast: type, default: float) -> float:
+    """Read a numeric env var. A bad value logs a warning and gives the default."""
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        value = cast(raw)
+        # float() accepts "nan" and "inf", which fail later when converted to int
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError
+        return value
+    except ValueError:
+        logger.warning("traceroot: ignoring %s=%r, using %s", name, raw, default)
+        return default
 
 
 class TracerootClient:
@@ -100,18 +117,15 @@ class TracerootClient:
         self.host_url = host_url or os.environ.get(TRACEROOT_HOST_URL, DEFAULT_HOST_URL)
 
         if flush_interval is None:
-            env_interval = os.environ.get(TRACEROOT_FLUSH_INTERVAL)
-            flush_interval = float(env_interval) if env_interval else DEFAULT_FLUSH_INTERVAL
+            flush_interval = _env_number(TRACEROOT_FLUSH_INTERVAL, float, DEFAULT_FLUSH_INTERVAL)
         self.flush_interval = flush_interval
 
         if batch_size is None:
-            env_batch = os.environ.get(TRACEROOT_FLUSH_AT)
-            batch_size = int(env_batch) if env_batch else DEFAULT_FLUSH_AT
+            batch_size = _env_number(TRACEROOT_FLUSH_AT, int, DEFAULT_FLUSH_AT)
         self.batch_size = batch_size
 
         if timeout is None:
-            env_timeout = os.environ.get(TRACEROOT_TIMEOUT)
-            timeout = float(env_timeout) if env_timeout else DEFAULT_TIMEOUT
+            timeout = _env_number(TRACEROOT_TIMEOUT, float, DEFAULT_TIMEOUT)
         self.timeout = timeout
 
         if enabled is None:
