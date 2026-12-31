@@ -17,7 +17,7 @@ _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Regex to parse owner/repo from GitHub remote URLs.
 # Handles: https://github.com/o/r.git, git@github.com:o/r.git,
 # ssh://git@github.com/o/r.git
-_REPO_URL_RE = re.compile(r"(?:https?://|ssh://git@|git@)github\.com[:/](.+?)(?:\.git)?$")
+_REPO_URL_RE = re.compile(r"(?:https?://(?:[^/@]+@)?|ssh://git@|git@)github\.com[:/](.+?)(?:\.git)?/*$")
 
 # Regex to validate a 40-char hex SHA
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
