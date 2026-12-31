@@ -129,3 +129,11 @@ def test_client_treats_empty_git_env_as_unset(monkeypatch, caplog):
         c = client_mod.TracerootClient(api_key="test", git_repo=None, git_ref=None)
     assert c.git_repo is None and c.git_ref is None
     assert any("git context incomplete" in r.message for r in caplog.records)
+
+
+def test_relative_path_ignores_sibling_folder_with_same_prefix(monkeypatch):
+    from traceroot import git_context
+
+    monkeypatch.setattr(git_context, "_git_root_cache", "/tmp/app")
+    monkeypatch.setattr(git_context.os, "getcwd", lambda: "/tmp/app")
+    assert git_context._relative_path("/tmp/app-tools/x.py") == "/tmp/app-tools/x.py"
