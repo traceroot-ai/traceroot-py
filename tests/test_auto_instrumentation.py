@@ -1,6 +1,6 @@
 """Tests for auto-instrumentation registry and initialization."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
@@ -83,7 +83,7 @@ def test_langchain_instruments_with_only_langchain_core_installed(mock_installed
         )
 
     assert result == [Integration.LANGCHAIN]
-    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider, config=ANY)
 
 
 def test_dspy_accepts_legacy_distribution_name():
@@ -150,7 +150,7 @@ def test_integrations_with_enum_values(mock_installed):
         )
 
     assert result == [Integration.OPENAI]
-    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider, config=ANY)
 
 
 @patch("traceroot.instrumentation.registry._is_package_installed")
@@ -260,7 +260,7 @@ def test_llamaindex_integration_uses_llamaindex_instrumentor(mock_installed):
 
     assert result == [Integration.LLAMA_INDEX]
     mock_cls.assert_called_once()
-    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider, config=ANY)
 
 
 @patch("traceroot.instrumentation.registry._is_package_installed")
@@ -387,7 +387,7 @@ def test_agno_integration_uses_agno_instrumentor(mock_installed):
         )
 
     assert result == [Integration.AGNO]
-    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider, config=ANY)
 
 
 @patch("traceroot.instrumentation.registry._is_package_installed")
@@ -684,7 +684,9 @@ def test_pydantic_ai_can_be_requested_with_other_integrations(mock_installed):
 
     assert Integration.OPENAI in result
     assert Integration.PYDANTIC_AI in result
-    mock_openai_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+    mock_openai_instrumentor.instrument.assert_called_once_with(
+        tracer_provider=provider, config=ANY
+    )
     provider.add_span_processor.assert_called_once_with(mock_oi_processor)
     mock_agent_cls.instrument_all.assert_called_once_with()
 
@@ -715,7 +717,7 @@ def test_bedrock_integration_uses_bedrock_instrumentor(mock_installed):
         )
 
     assert result == [Integration.BEDROCK]
-    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider, config=ANY)
 
 
 @patch("traceroot.instrumentation.registry._is_package_installed")

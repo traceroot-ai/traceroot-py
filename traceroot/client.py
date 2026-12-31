@@ -36,6 +36,10 @@ from traceroot.transport.span_processor import LocalEvalSampler, Redact, Tracero
 logger = logging.getLogger(__name__)
 
 
+class _OwnTracerProvider(TracerProvider):
+    """A provider traceroot created. It outlives its client, so the type marks it as not the host's."""
+
+
 class TracerootClient:
     """Main client for sending traces to traceroot.
 
@@ -201,7 +205,7 @@ class TracerootClient:
                 "traceroot span processor to it instead of creating a new one."
             )
         else:
-            self._provider = TracerProvider()
+            self._provider = _OwnTracerProvider()
             if not isinstance(existing, trace.ProxyTracerProvider):
                 logger.warning(
                     "traceroot: the global TracerProvider (%s) is not an OpenTelemetry SDK "
@@ -233,6 +237,7 @@ class TracerootClient:
             self._instrumented = initialize_integrations(
                 tracer_provider=self._provider,
                 integrations=self._integrations,
+                shared_provider=not isinstance(self._provider, _OwnTracerProvider),
             )
 
         # An evaluation runner counting each case's LLM usage reads the same spans; adding its

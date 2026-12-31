@@ -92,3 +92,30 @@ def test_one_dspy_request_records_usage_once(chat_endpoint, with_openai):
     assert any(span.name == "LM.__call__" for span in spans)
     for field, expected in [("prompt", 11), ("completion", 3), ("total", 14)]:
         assert sum(span.attributes.get(f"llm.token_count.{field}", 0) for span in spans) == expected
+
+
+def test_short_dspy_call_keeps_messages(chat_endpoint):
+    dspy = pytest.importorskip("dspy")
+    from openinference.instrumentation.dspy import DSPyInstrumentor
+
+    provider = TracerProvider(shutdown_on_exit=False)
+    memory_exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(memory_exporter))
+    url, _ = chat_endpoint
+    try:
+        initialize_integrations(provider, [Integration.DSPY])
+        lm = dspy.LM(
+            "openai/gpt-4o-mini",
+            model_type="chat",
+            api_base=url,
+            api_key="test",
+            cache=False,
+            num_retries=0,
+        )
+        lm("hi")
+    finally:
+        DSPyInstrumentor().uninstrument()
+
+    (span,) = [s for s in memory_exporter.get_finished_spans() if s.name == "LM.__call__"]
+    assert span.attributes["llm.input_messages.0.message.content"] == "hi"
+    assert "Paris" in span.attributes["llm.output_messages.0.message.content"]
