@@ -1,8 +1,11 @@
-"""Google ADK instrumentation: OpenInference's, plus the ADK 2.x workflow/node spans it drops.
+"""Google ADK instrumentation: OpenInference's, plus the ADK 2.x workflow/node spans 0.x drops.
 
-ADK 2.x opens ``invoke_workflow`` / ``invoke_node`` spans -- and nothing else -- via
+OpenInference 1.x supports google-adk >= 2.10 and 0.x supports the versions before it. 1.x traces
+workflow and node spans itself; the rest of this module is for 0.x.
+
+ADK 2.0 to 2.9 opens ``invoke_workflow`` / ``invoke_node`` spans -- and nothing else -- via
 ``node_tracing.tracer``, bound at import time from ``telemetry.tracing.tracer``. OpenInference
-(<= 0.1.28 at least) swaps the latter for a proxy that swallows those names, so if ``node_tracing``
+0.x swaps the latter for a proxy that swallows those names, so if ``node_tracing``
 is imported after instrumentation the spans are dropped; if before, they lack
 ``openinference.span.kind`` and session context. Rebinding ``node_tracing.tracer`` to an
 OpenInference tracer emits them once, as CHAIN spans, whatever the import order; uninstrument()
@@ -11,6 +14,7 @@ rebinds it to ADK's own tracer.
 
 from __future__ import annotations
 
+from importlib.metadata import version
 from typing import TYPE_CHECKING, Any
 
 from openinference.instrumentation import OITracer, TraceConfig
@@ -22,6 +26,8 @@ from traceroot.constants import SDK_VERSION
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace import TracerProvider
+
+_OI_PACKAGE = "openinference-instrumentation-google-adk"
 
 
 class _NodeSpanTracer:
@@ -45,7 +51,21 @@ class GoogleADKInstrumentor:
         return _OIInstrumentor()
 
     def instrument(self, tracer_provider: TracerProvider | None = None, **_kwargs: object) -> None:
-        _OIInstrumentor().instrument(tracer_provider=tracer_provider)
+        if not version(_OI_PACKAGE).startswith("0."):
+            _OIInstrumentor().instrument(tracer_provider=tracer_provider)
+            if not _OIInstrumentor().is_instrumented_by_opentelemetry:
+                raise RuntimeError(
+                    f"google-adk {version('google-adk')} needs an older {_OI_PACKAGE}. "
+                    f"Install it with: pip install '{_OI_PACKAGE}<1'"
+                )
+            return
+        try:
+            _OIInstrumentor().instrument(tracer_provider=tracer_provider)
+        except AttributeError as err:
+            raise RuntimeError(
+                f"google-adk {version('google-adk')} needs a newer {_OI_PACKAGE}. "
+                f"Install it with: pip install '{_OI_PACKAGE}>=1.1.9'"
+            ) from err
         try:
             from google.adk.telemetry import node_tracing
         except ImportError:  # google-adk 1.x: no workflow runtime
