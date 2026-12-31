@@ -706,6 +706,7 @@ def _run_one(evaluation: Evaluation, options: dict[str, Any], emitter: Emitter) 
                 registered.get("local_run_id"),
                 registered.get("run_id"),
                 registered.get("upload_state"),
+                case_count=case_count,
                 # A finished case has usage only if the run captured it; capture_active can say
                 # otherwise by now, once the task has made a provider of its own. With no case
                 # finished, ask it, with the engine's own setting: a reported run keeps the
@@ -762,6 +763,7 @@ def _partial_result(
     local_run_id: str | None = None,
     run_id: str | None = None,
     upload_state: UploadState | None = None,
+    case_count: int | None = None,
     usage_captured: bool = False,
 ) -> EvalRunResult:
     """Build an incomplete EvalRunResult from the cases that finished before cancel.
@@ -793,7 +795,7 @@ def _partial_result(
             dataset_id=dataset_id,
             revision=revision,
             dataset_version_id=version_id,
-            case_count=len(collected),
+            case_count=case_count if case_count is not None else len(collected),
         ),
         usage=eval_usage.sum_usage(it.usage for it in collected) if usage_captured else None,
     )
