@@ -261,6 +261,27 @@ def test_error_sets_span_status(memory_exporter):
 
     assert span.name == "failing"
     assert span.status.status_code == StatusCode.ERROR
+    assert span.status.description == "Bad value: 42"
+    assert [e.name for e in span.events] == ["exception"]
+
+
+@pytest.mark.asyncio
+async def test_async_error_records_exception_once(memory_exporter):
+    """Test an async function's exception is recorded once, with the SDK's status text."""
+    from opentelemetry.trace import StatusCode
+
+    @observe(name="failing-async")
+    async def failing(x):
+        raise ValueError(f"Bad value: {x}")
+
+    with pytest.raises(ValueError, match="Bad value: 7"):
+        await failing(7)
+
+    span = memory_exporter.get_finished_spans()[0]
+
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.description == "Bad value: 7"
+    assert [e.name for e in span.events] == ["exception"]
 
 
 def test_metadata_and_tags(memory_exporter):
