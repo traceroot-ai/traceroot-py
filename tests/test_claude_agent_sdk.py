@@ -878,7 +878,10 @@ def _make_fake_client_cls(receive=None, query=None):
 
 
 def _wrap_fake_client(provider, receive=None, query=None):
-    cls = _make_fake_client_cls(receive=receive, query=query)
+    return _wrap_client_cls(_make_fake_client_cls(receive=receive, query=query), provider)
+
+
+def _wrap_client_cls(cls, provider):
     wq, wr, wd = wrap_client(cls, provider)
     cls.query, cls.receive_response, cls.disconnect = wq, wr, wd
     cls.connect = wrap_connect(cls.connect)
@@ -1022,7 +1025,10 @@ async def test_instrumented_clients_have_their_own_totals(monkeypatch):
 
 async def test_client_that_was_connected_before_instrumentation_adds_nothing_at_first():
     provider, exporter = _provider()
-    client = _wrap_fake_client(provider)()
+    cls = _make_fake_client_cls()
+    client = cls()
+    await client.connect()
+    _wrap_client_cls(cls, provider)
     await _turn(client, *_first_turn())
     assert (_main(exporter), _extra(exporter)) == ([(OPUS, MAIN)], [])
 
