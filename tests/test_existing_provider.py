@@ -62,6 +62,75 @@ def test_initialize_applies_redact_to_auto_created_client(
     assert attrs["traceroot.span.input"] == "<redacted>"
 
 
+def test_redact_sees_attributes_an_integration_processor_adds_after_end(
+    memory_exporter, traceroot_exported, monkeypatch
+):
+    """PydanticAIInstrumentor's OpenInferenceSpanProcessor rewrites GenAI attributes
+    into OpenInference ones in on_end. initialize() registers it before traceroot's
+    own processor (see client.py for why -- it closes a race between the batch
+    worker thread and a same-provider integration processor's on_end), but redact
+    must see the rewrite regardless of registration order, since a host can also
+    add a processor to its own provider after initialize() has already returned.
+    """
+    import sys
+    from unittest.mock import MagicMock
+
+    from traceroot.instrumentation._instrumentors import PydanticAIInstrumentor
+    from traceroot.instrumentation.registry import Integration
+
+    host_provider = trace.get_tracer_provider()
+    monkeypatch.setitem(sys.modules, "pydantic_ai", MagicMock())
+    PydanticAIInstrumentor._instrumented = False
+    # instrument() adds OpenInferenceSpanProcessor straight to host_provider, which
+    # memory_exporter reuses across every test in the process (OTel only allows
+    # setting the global TracerProvider once). Resetting _instrumented above makes
+    # a later test's instrument() call run again, but it does not detach a
+    # processor already added here -- so without undoing that too, every test
+    # after this one would silently run with pydantic-ai rewriting enabled.
+    # Snapshot and restore the processor tuple so this test leaves no trace.
+    processors_before = host_provider._active_span_processor._span_processors
+    try:
+        with patch("traceroot.instrumentation.registry._is_package_installed", return_value=True):
+            traceroot.initialize(
+                api_key="test-key",
+                host_url="http://127.0.0.1:9",
+                integrations=[Integration.PYDANTIC_AI],
+                redact=lambda attrs: attrs,
+            )
+
+        # OpenInferenceSpanProcessor must run (on_end) before this client's own
+        # TracerootSpanProcessor: the latter only enqueues for its own background
+        # worker, which races the rest of this synchronous on_end chain if it
+        # isn't last. Matched by identity, not isinstance -- prior tests in this
+        # shared, never-detached provider (see the snapshot/restore above) can
+        # leave their own stale instances of either type behind, which an
+        # isinstance-only match could pick up instead of the ones this test
+        # itself just installed.
+        from openinference.instrumentation.pydantic_ai import OpenInferenceSpanProcessor
+
+        this_processor = traceroot.get_client()._span_processor
+        processors = host_provider._active_span_processor._span_processors
+        oi_index = next(
+            i
+            for i, p in enumerate(processors)
+            if isinstance(p, OpenInferenceSpanProcessor) and p not in processors_before
+        )
+        tr_index = processors.index(this_processor)
+        assert oi_index < tr_index
+
+        with host_provider.get_tracer("pydantic-ai").start_as_current_span("chat gpt-4o") as span:
+            span.set_attribute("gen_ai.operation.name", "chat")
+            span.set_attribute("gen_ai.request.model", "gpt-4o")
+        traceroot.flush()
+    finally:
+        PydanticAIInstrumentor._instrumented = False
+        host_provider._active_span_processor._span_processors = processors_before
+
+    attrs = traceroot_exported[0].attributes
+    assert attrs["traceroot.redacted"] is True
+    assert attrs.get("llm.model_name") == "gpt-4o"
+
+
 def test_joins_existing_global_provider(memory_exporter, traceroot_exported, caplog):
     host_provider = trace.get_tracer_provider()
 
