@@ -53,7 +53,7 @@ def initialize(
     batch_size: int | None = None,
     timeout: float | None = None,
     enabled: bool | None = None,
-    integrations: list[Integration] | None = None,
+    integrations: list[Integration | str] | None = None,
     git_repo: str | None = None,
     git_ref: str | None = None,
     redact: Redact | None = None,
@@ -74,7 +74,12 @@ def initialize(
         enabled: Whether tracing is enabled. Defaults to
             TRACEROOT_ENABLED env var, then True.
         integrations: Libraries to auto-instrument. Use Integration enum
-            values (e.g. [Integration.OPENAI, Integration.LANGCHAIN]).
+            values (e.g. [Integration.OPENAI, Integration.LANGCHAIN]) or their
+            string values: "openai", "anthropic", "langchain", "google_genai",
+            "crewai", "openai_agents", "claude_agent_sdk", "llama_index",
+            "autogen", "agno", "groq", "dspy", "google_adk", "mistral",
+            "pydantic_ai", "bedrock", "agent_framework". An unknown name
+            raises ValueError.
         redact: Rewrites each finished span's attributes before export, so
             personal data never reaches traceroot (other exporters still see
             the original span). Also runs on event attributes and the status

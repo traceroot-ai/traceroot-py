@@ -175,6 +175,60 @@ def test_integrations_multiple_enums(mock_installed):
 
 
 @patch("traceroot.instrumentation.registry._is_package_installed")
+def test_integration_named_by_its_string_value(mock_installed):
+    mock_installed.return_value = True
+    mock_instrumentor = MagicMock()
+    mock_module = MagicMock()
+    mock_module.OpenAIInstrumentor = MagicMock(return_value=mock_instrumentor)
+
+    provider = TracerProvider()
+
+    with patch("importlib.import_module", return_value=mock_module):
+        result = initialize_integrations(tracer_provider=provider, integrations=["openai"])
+
+    assert result == [Integration.OPENAI]
+    mock_instrumentor.instrument.assert_called_once_with(tracer_provider=provider)
+
+
+@patch("traceroot.instrumentation.registry._is_package_installed")
+def test_missing_integration_named_by_its_string_value_is_skipped(mock_installed, caplog):
+    import logging
+
+    mock_installed.return_value = False
+
+    with caplog.at_level(logging.WARNING, logger="traceroot.instrumentation.registry"):
+        result = initialize_integrations(tracer_provider=TracerProvider(), integrations=["groq"])
+
+    assert result == []
+    assert "skipping groq integration" in caplog.text
+
+
+def test_unknown_integration_name_raises():
+    with pytest.raises(ValueError, match="'OpenAI' is not a valid Integration"):
+        initialize_integrations(tracer_provider=TracerProvider(), integrations=["OpenAI"])
+
+
+@patch("traceroot.instrumentation.registry._is_package_installed")
+def test_claude_agent_sdk_named_by_its_string_value_uses_in_house_wrapper(mock_installed):
+    mock_installed.return_value = True
+    provider = TracerProvider()
+
+    with (
+        patch(
+            "traceroot.instrumentation.claude_agent_sdk.instrument_claude_agent_sdk"
+        ) as mock_wrap,
+        patch("importlib.import_module") as mock_import,
+    ):
+        result = initialize_integrations(
+            tracer_provider=provider, integrations=["claude_agent_sdk"]
+        )
+
+    assert result == [Integration.CLAUDE_AGENT_SDK]
+    mock_wrap.assert_called_once_with(provider)
+    mock_import.assert_not_called()
+
+
+@patch("traceroot.instrumentation.registry._is_package_installed")
 def test_crewai_integration_uses_crewai_instrumentor(mock_installed):
     mock_installed.return_value = True
     mock_instrumentor = MagicMock()
