@@ -4,7 +4,7 @@ import enum
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime
 from typing import Any
@@ -16,6 +16,76 @@ try:
     from pydantic import BaseModel as PydanticBaseModel
 except ImportError:
     PydanticBaseModel = None  # type: ignore[assignment,misc]
+
+
+# Attribute / dict-key names whose values are credentials. Matched case-insensitively against
+# the normalized name (dashes -> underscores), e.g. api_key, OPENAI_API_KEY, x-api-key,
+# webhook_secret, access_token, Authorization, client_secret, password.
+_SECRET_KEY_RE = re.compile(
+    r"(^|_)(api_?key|secret|password|passwd|authorization|auth_header|cookie|private_?key|"
+    r"credentials?)($|_)|(^|_)token$",
+    re.IGNORECASE,
+)
+_REDACTED = "[REDACTED]"
+
+# SDK / transport clients: walking them dumps kilobytes of internals per span and, once their
+# attributes serialize, their credentials. Record them by type instead. Only client-like classes
+# (by class name anywhere in the MRO) are hidden, so plain objects from these packages, such as
+# httpx.Response or requests.Response, are still serialized with their status and body.
+_OPAQUE_CLIENT_PACKAGES = (
+    "openai",
+    "anthropic",
+    "httpx",
+    "requests",
+    "aiohttp",
+    "urllib3",
+    "mistralai",
+    "groq",
+    "google.genai",
+    "botocore",
+    "boto3",
+)
+_CLIENT_CLASS_SUFFIXES = ("Client", "Session", "PoolManager", "ConnectionPool", "SDK")
+
+
+def _is_secret_key(key: Any) -> bool:
+    if not isinstance(key, str):
+        return False
+    # camelCase -> snake_case first, so accessToken / clientSecret match like access_token
+    normalized = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).replace("-", "_")
+    return bool(_SECRET_KEY_RE.search(normalized))
+
+
+def _from_client_package(cls: type) -> bool:
+    module = getattr(cls, "__module__", None) or ""
+    return any(module == pkg or module.startswith(pkg + ".") for pkg in _OPAQUE_CLIENT_PACKAGES)
+
+
+def _is_opaque_client(value: Any) -> bool:
+    # Checked across the MRO so an app's own subclass (class MyLLM(OpenAI)) is hidden too.
+    # e.g. openai.OpenAI -> SyncAPIClient, httpx.AsyncClient, requests.Session, boto3 BaseClient
+    return any(
+        _from_client_package(base) and base.__name__.endswith(_CLIENT_CLASS_SUFFIXES)
+        for base in type(value).__mro__
+    )
+
+
+def _declared_slots(value: Any) -> tuple[str, ...]:
+    """A type's ``__slots__`` as a tuple of names, or () when it is missing or malformed.
+
+    ``__slots__`` may be a single string, any iterable, or even ``None`` (``typing._GenericAlias``
+    reachable from an OpenAI client does this), which used to raise TypeError and drop the whole
+    span input.
+    """
+    slots = getattr(value, "__slots__", ())
+    if isinstance(slots, str):
+        return (slots,)
+    try:
+        return tuple(
+            s for s in slots if isinstance(s, str) and s not in ("__dict__", "__weakref__")
+        )
+    except TypeError:
+        return ()
 
 
 def serialize_value(value: Any) -> Any:
@@ -91,6 +161,9 @@ def _serialize_dict(value: dict, _seen: set[int]) -> Any:
             serialized_key = _serialize(key, _seen)
             if not _kept_dict_key(serialized_key):
                 serialized_key = _canonical_json(serialized_key)
+            if _is_secret_key(serialized_key) and item is not None:
+                serialized[serialized_key] = _REDACTED
+                continue
             serialized[serialized_key] = _serialize(item, _seen)
         return serialized
     finally:
@@ -191,13 +264,33 @@ def _serialize_object(value: Any, _seen: set[int]) -> Any:
         except Exception:
             pass
 
+    # SDK / HTTP clients: record the type, never their internals or credentials
+    if _is_opaque_client(value):
+        return f"<{type(value).__module__}.{type(value).__qualname__}>"
+
+    # Mapping-like objects that are not dicts (httpx.Headers, requests' CaseInsensitiveDict, ...):
+    # serialize their items so credential keys such as Authorization go through redaction,
+    # instead of walking internals where the raw values sit in plain tuples.
+    if isinstance(value, Mapping):
+        obj_id = id(value)
+        if obj_id in _seen:
+            return f"<circular ref: {type(value).__name__}>"
+        _seen.add(obj_id)
+        try:
+            return _serialize(dict(value.items()), _seen)
+        except Exception:
+            pass
+        finally:
+            _seen.discard(obj_id)
+
     # Sequence-like (after str/bytes are already handled above)
     if isinstance(value, Sequence):
         return [_serialize(v, _seen) for v in value]
 
     # Objects with __slots__
-    if hasattr(value, "__slots__"):
-        attrs = {slot: getattr(value, slot, None) for slot in value.__slots__}
+    slots = _declared_slots(value)
+    if slots:
+        attrs = {slot: getattr(value, slot, None) for slot in slots}
         return _serialize(attrs, _seen)
 
     # Objects with __dict__ (most custom classes)
@@ -237,7 +330,10 @@ def _serialize_dict_object(value: Any, _seen: set[int]) -> Any:
         # Class-level attributes (e.g. created via type())
         attrs = {k: getattr(value, k) for k in dir(value) if not k.startswith("_")}
 
-    result = {k: _serialize(v, _seen) for k, v in attrs.items()}
+    result = {
+        k: _REDACTED if _is_secret_key(k) and v is not None else _serialize(v, _seen)
+        for k, v in attrs.items()
+    }
     _seen.discard(obj_id)
     return result
 
