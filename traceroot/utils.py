@@ -29,8 +29,9 @@ _SECRET_KEY_RE = re.compile(
 _REDACTED = "[REDACTED]"
 
 # SDK / transport clients: walking them dumps kilobytes of internals per span and, once their
-# attributes serialize, their credentials. Record them by type instead. Response objects from
-# these SDKs are pydantic models / dataclasses and are handled before this check.
+# attributes serialize, their credentials. Record them by type instead. Only client-like classes
+# (by class name anywhere in the MRO) are hidden, so plain objects from these packages, such as
+# httpx.Response or requests.Response, are still serialized with their status and body.
 _OPAQUE_CLIENT_PACKAGES = (
     "openai",
     "anthropic",
@@ -44,15 +45,24 @@ _OPAQUE_CLIENT_PACKAGES = (
     "botocore",
     "boto3",
 )
+_CLIENT_CLASS_SUFFIXES = ("Client", "Session", "PoolManager", "ConnectionPool", "SDK")
 
 
 def _is_secret_key(key: Any) -> bool:
-    return isinstance(key, str) and bool(_SECRET_KEY_RE.search(key.replace("-", "_")))
+    if not isinstance(key, str):
+        return False
+    # camelCase -> snake_case first, so accessToken / clientSecret match like access_token
+    normalized = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).replace("-", "_")
+    return bool(_SECRET_KEY_RE.search(normalized))
 
 
 def _is_opaque_client(value: Any) -> bool:
-    module = type(value).__module__ or ""
-    return any(module == pkg or module.startswith(pkg + ".") for pkg in _OPAQUE_CLIENT_PACKAGES)
+    cls = type(value)
+    module = cls.__module__ or ""
+    if not any(module == pkg or module.startswith(pkg + ".") for pkg in _OPAQUE_CLIENT_PACKAGES):
+        return False
+    # e.g. openai.OpenAI -> SyncAPIClient, httpx.AsyncClient, requests.Session, boto3 BaseClient
+    return any(base.__name__.endswith(_CLIENT_CLASS_SUFFIXES) for base in cls.__mro__)
 
 
 def _declared_slots(value: Any) -> tuple[str, ...]:

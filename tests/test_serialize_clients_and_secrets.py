@@ -3,7 +3,8 @@
 import json
 import typing
 
-import openai
+import anthropic
+import httpx
 
 from traceroot import observe
 from traceroot.span_attributes import SpanAttributes
@@ -15,8 +16,8 @@ def _input(exporter, name):
     return span.attributes.get(SpanAttributes.SPAN_INPUT)
 
 
-def test_openai_client_argument_keeps_the_rest_of_the_input(memory_exporter):
-    client = openai.OpenAI(api_key="sk-proj-test-key-123")
+def test_sdk_client_argument_keeps_the_rest_of_the_input(memory_exporter):
+    client = anthropic.Anthropic(api_key="sk-ant-test-key-123")
 
     @observe(name="ask", type="llm")
     def ask(client, prompt):
@@ -27,12 +28,12 @@ def test_openai_client_argument_keeps_the_rest_of_the_input(memory_exporter):
     assert captured is not None, "input was dropped because the client failed to serialize"
     data = json.loads(captured)
     assert data["prompt"] == "What is traceroot?"
-    assert data["client"] == "<openai.OpenAI>"
-    assert "sk-proj-test-key-123" not in captured
+    assert data["client"] == "<anthropic.Anthropic>"
+    assert "sk-ant-test-key-123" not in captured
 
 
 def test_none_slots_does_not_crash():
-    # typing.Generic[T] (reachable from an OpenAI client's stream class) reports __slots__ = None
+    # typing.Generic[T] (reachable from an SDK client's stream class) reports __slots__ = None
     T = typing.TypeVar("T")
 
     class Odd:
@@ -56,15 +57,25 @@ def test_credential_fields_are_redacted_in_objects_and_dicts():
             "settings": Settings(),
             "headers": {"Authorization": "Bearer xyz", "X-API-Key": "k1", "accept": "json"},
             "access_token": "t0k",
+            "accessToken": "camel1",
+            "clientSecret": "camel2",
             "token_count": 42,
             "password": None,
         }
     )
     text = json.dumps(out)
-    for secret in ("sk-live-abc", "whsec_abc", "Bearer xyz", "k1", "t0k"):
+    for secret in ("sk-live-abc", "whsec_abc", "Bearer xyz", "k1", "t0k", "camel1", "camel2"):
         assert secret not in text
     assert out["settings"]["model"] == "gpt-5"
     assert out["settings"]["max_tokens"] == 100
     assert out["headers"]["accept"] == "json"
     assert out["token_count"] == 42  # 'token_count' is a count, not a credential
     assert out["password"] is None
+
+
+def test_http_response_objects_are_still_serialized():
+    # Only client-like classes are hidden; a response keeps its data
+    out = serialize_value({"resp": httpx.Response(404, text="not found")})
+    assert isinstance(out["resp"], dict)
+    assert out["resp"]["status_code"] == 404
+    assert serialize_value(httpx.Client()) == "<httpx.Client>"
