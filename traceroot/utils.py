@@ -272,10 +272,16 @@ def _serialize_object(value: Any, _seen: set[int]) -> Any:
     # serialize their items so credential keys such as Authorization go through redaction,
     # instead of walking internals where the raw values sit in plain tuples.
     if isinstance(value, Mapping):
+        obj_id = id(value)
+        if obj_id in _seen:
+            return f"<circular ref: {type(value).__name__}>"
+        _seen.add(obj_id)
         try:
             return _serialize(dict(value.items()), _seen)
         except Exception:
             pass
+        finally:
+            _seen.discard(obj_id)
 
     # Sequence-like (after str/bytes are already handled above)
     if isinstance(value, Sequence):

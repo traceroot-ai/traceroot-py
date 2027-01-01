@@ -103,3 +103,20 @@ def test_subclass_of_sdk_client_is_hidden():
     assert out["q"] == "hi"
     assert out["llm"].endswith("MyLLM>")
     assert "sk-ant-subclass-key" not in json.dumps(out)
+
+
+def test_self_referential_mapping_does_not_recurse_forever():
+    from collections.abc import Mapping
+
+    class Loop(Mapping):
+        def __getitem__(self, key):
+            return self
+
+        def __iter__(self):
+            return iter(["me"])
+
+        def __len__(self):
+            return 1
+
+    out = serialize_value({"loop": Loop()})
+    assert out["loop"]["me"] == "<circular ref: Loop>"
