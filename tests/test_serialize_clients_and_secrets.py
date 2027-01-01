@@ -79,3 +79,27 @@ def test_http_response_objects_are_still_serialized():
     assert isinstance(out["resp"], dict)
     assert out["resp"]["status_code"] == 404
     assert serialize_value(httpx.Client()) == "<httpx.Client>"
+
+
+def test_response_headers_are_redacted():
+    # A response carries its request; header values must not reach the trace
+    request = httpx.Request(
+        "POST",
+        "https://api.example.com/v1",
+        headers={"Authorization": "Bearer hdr-secret", "X-Api-Key": "hdr-key", "Accept": "json"},
+    )
+    out = serialize_value({"resp": httpx.Response(401, text="nope", request=request)})
+    text = json.dumps(out)
+    assert "hdr-secret" not in text
+    assert "hdr-key" not in text
+    assert out["resp"]["status_code"] == 401
+
+
+def test_subclass_of_sdk_client_is_hidden():
+    class MyLLM(anthropic.Anthropic):
+        pass
+
+    out = serialize_value({"llm": MyLLM(api_key="sk-ant-subclass-key"), "q": "hi"})
+    assert out["q"] == "hi"
+    assert out["llm"].endswith("MyLLM>")
+    assert "sk-ant-subclass-key" not in json.dumps(out)

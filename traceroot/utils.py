@@ -4,7 +4,7 @@ import enum
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime
 from typing import Any
@@ -56,13 +56,18 @@ def _is_secret_key(key: Any) -> bool:
     return bool(_SECRET_KEY_RE.search(normalized))
 
 
+def _from_client_package(cls: type) -> bool:
+    module = getattr(cls, "__module__", None) or ""
+    return any(module == pkg or module.startswith(pkg + ".") for pkg in _OPAQUE_CLIENT_PACKAGES)
+
+
 def _is_opaque_client(value: Any) -> bool:
-    cls = type(value)
-    module = cls.__module__ or ""
-    if not any(module == pkg or module.startswith(pkg + ".") for pkg in _OPAQUE_CLIENT_PACKAGES):
-        return False
+    # Checked across the MRO so an app's own subclass (class MyLLM(OpenAI)) is hidden too.
     # e.g. openai.OpenAI -> SyncAPIClient, httpx.AsyncClient, requests.Session, boto3 BaseClient
-    return any(base.__name__.endswith(_CLIENT_CLASS_SUFFIXES) for base in cls.__mro__)
+    return any(
+        _from_client_package(base) and base.__name__.endswith(_CLIENT_CLASS_SUFFIXES)
+        for base in type(value).__mro__
+    )
 
 
 def _declared_slots(value: Any) -> tuple[str, ...]:
@@ -262,6 +267,15 @@ def _serialize_object(value: Any, _seen: set[int]) -> Any:
     # SDK / HTTP clients: record the type, never their internals or credentials
     if _is_opaque_client(value):
         return f"<{type(value).__module__}.{type(value).__qualname__}>"
+
+    # Mapping-like objects that are not dicts (httpx.Headers, requests' CaseInsensitiveDict, ...):
+    # serialize their items so credential keys such as Authorization go through redaction,
+    # instead of walking internals where the raw values sit in plain tuples.
+    if isinstance(value, Mapping):
+        try:
+            return _serialize(dict(value.items()), _seen)
+        except Exception:
+            pass
 
     # Sequence-like (after str/bytes are already handled above)
     if isinstance(value, Sequence):

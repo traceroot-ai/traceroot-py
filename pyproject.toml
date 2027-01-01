@@ -66,6 +66,8 @@ dev = [
     "respx>=0.20",
     "ruff>=0.15.0",
     "anthropic>=1.14.0,<3.0",
+    # Imported directly by tests/test_serialize_clients_and_secrets.py.
+    "httpx>=0.27",
     # ADK 2.x Workflow runtime for tests/test_google_adk.py.
     "google-adk>=2.0",
     # ChatAnthropic and LangGraph for tests/test_langchain_anthropic_usage.py.
