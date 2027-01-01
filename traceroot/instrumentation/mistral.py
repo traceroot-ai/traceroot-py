@@ -63,6 +63,11 @@ class MistralAIInstrumentor:
 
     _hooked: bool = False
 
+    @property
+    def openinference(self) -> _Inner:
+        """The instrumentor that patches Mistral, which knows whether it did."""
+        return _Inner()
+
     def instrument(self, tracer_provider: TracerProvider | None = None, **kwargs: Any) -> None:
         _Inner().instrument(tracer_provider=tracer_provider, **kwargs)
         if MistralAIInstrumentor._hooked:
