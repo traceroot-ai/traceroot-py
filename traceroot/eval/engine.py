@@ -361,6 +361,24 @@ async def _close_outcome(closing: asyncio.Future, deadline: float) -> Any:
     return closing.result()
 
 
+async def _cancel_and_settle(fut: asyncio.Future) -> None:
+    """Cancel a still-pending future, wait briefly for cleanup, then observe or abandon it."""
+    if fut.done():
+        _observe(fut)
+        return
+    fut.cancel()  # an uncancellable sync call keeps its bounded pool slot until it returns
+    # Cancelling only REQUESTS cancellation; wait briefly so normal cleanup finishes and
+    # errors raised during cancellation are retrieved rather than logged at GC.
+    try:
+        await asyncio.wait({fut}, timeout=_CANCEL_GRACE_S)
+    finally:
+        if fut.done():
+            _observe(fut)
+        else:
+            fut.add_done_callback(_observe)
+            _abandon(fut)  # never let it hold the run's loop open
+
+
 async def _bounded(coro: Any, deadline: float | None, timeout: float | None) -> Any:
     """Await ``coro`` within the case's SHARED deadline (one budget for task + scorers, so a
     hung judge cannot outlive ``timeout=``). ``deadline`` is an absolute ``time.monotonic()``
@@ -369,20 +387,14 @@ async def _bounded(coro: Any, deadline: float | None, timeout: float | None) -> 
     if deadline is None:
         return await coro
     fut = asyncio.ensure_future(coro)
-    done, _pending = await asyncio.wait({fut}, timeout=max(0.0, deadline - time.monotonic()))
+    try:
+        done, _pending = await asyncio.wait({fut}, timeout=max(0.0, deadline - time.monotonic()))
+    except asyncio.CancelledError:
+        # asyncio.wait does not cancel its targets when the waiter is cancelled.
+        await _cancel_and_settle(fut)
+        raise
     if not done:
-        fut.cancel()  # an uncancellable sync call keeps its bounded pool slot until it returns
-        # Cancelling only REQUESTS cancellation; the task settles on a later tick. Raising here
-        # without waiting for that leaves a live task nobody observes -- "Task exception was never
-        # retrieved" on every timed-out case, and worse noise when the coroutine turns its own
-        # cancellation into a different error. Wait for it to settle (it does so immediately in
-        # the ordinary case) and read its outcome.
-        settled, unsettled = await asyncio.wait({fut}, timeout=_CANCEL_GRACE_S)
-        for f in settled:
-            _observe(f)
-        for f in unsettled:  # ignoring its cancellation: observe it whenever it does finish
-            f.add_done_callback(_observe)
-            _abandon(f)  # ... and never let it hold the run's loop open past this timeout
+        await _cancel_and_settle(fut)
         raise _CaseTimeoutError(f"case exceeded {timeout}s")
     return fut.result()
 
