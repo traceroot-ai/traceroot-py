@@ -1,0 +1,70 @@
+"""@observe input capture with SDK clients and credential-bearing objects."""
+
+import json
+import typing
+
+import openai
+
+from traceroot import observe
+from traceroot.span_attributes import SpanAttributes
+from traceroot.utils import serialize_value
+
+
+def _input(exporter, name):
+    span = {s.name: s for s in exporter.get_finished_spans()}[name]
+    return span.attributes.get(SpanAttributes.SPAN_INPUT)
+
+
+def test_openai_client_argument_keeps_the_rest_of_the_input(memory_exporter):
+    client = openai.OpenAI(api_key="sk-proj-test-key-123")
+
+    @observe(name="ask", type="llm")
+    def ask(client, prompt):
+        return "ok"
+
+    ask(client, "What is traceroot?")
+    captured = _input(memory_exporter, "ask")
+    assert captured is not None, "input was dropped because the client failed to serialize"
+    data = json.loads(captured)
+    assert data["prompt"] == "What is traceroot?"
+    assert data["client"] == "<openai.OpenAI>"
+    assert "sk-proj-test-key-123" not in captured
+
+
+def test_none_slots_does_not_crash():
+    # typing.Generic[T] (reachable from an OpenAI client's stream class) reports __slots__ = None
+    T = typing.TypeVar("T")
+
+    class Odd:
+        pass
+
+    Odd.__slots__ = None
+
+    assert isinstance(serialize_value({"t": typing.Generic[T], "o": Odd()}), dict)
+
+
+def test_credential_fields_are_redacted_in_objects_and_dicts():
+    class Settings:
+        def __init__(self):
+            self.model = "gpt-5"
+            self.api_key = "sk-live-abc"
+            self.webhook_secret = "whsec_abc"
+            self.max_tokens = 100
+
+    out = serialize_value(
+        {
+            "settings": Settings(),
+            "headers": {"Authorization": "Bearer xyz", "X-API-Key": "k1", "accept": "json"},
+            "access_token": "t0k",
+            "token_count": 42,
+            "password": None,
+        }
+    )
+    text = json.dumps(out)
+    for secret in ("sk-live-abc", "whsec_abc", "Bearer xyz", "k1", "t0k"):
+        assert secret not in text
+    assert out["settings"]["model"] == "gpt-5"
+    assert out["settings"]["max_tokens"] == 100
+    assert out["headers"]["accept"] == "json"
+    assert out["token_count"] == 42  # 'token_count' is a count, not a credential
+    assert out["password"] is None
