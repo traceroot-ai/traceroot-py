@@ -14,12 +14,13 @@ Two defects the async engine can hide, because both still produce correct RESULT
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
 import time
 
 import pytest
 
-from traceroot.eval import Dataset, EvalCase, engine
+from traceroot.eval import Dataset, EvalCase, engine, evaluate_async
 from traceroot.eval.engine import _bounded, _CaseTimeoutError, _run
 from traceroot.eval.transport import FakeTransport
 
@@ -169,3 +170,167 @@ class TestTimedOutCasesLeaveNothingDangling:
         assert elapsed < work / 2, f"the run waited for the uncancellable case ({elapsed:.2f}s)"
         item = run.item_results[0]
         assert item.error is not None and "TimeoutError" in item.error
+
+
+class TestCancelledCasesLeaveNothingDangling:
+    @pytest.mark.asyncio
+    async def test_cancelling_bounded_cancels_child_and_awaits_cleanup(self):
+        started = asyncio.Event()
+        cleaned = asyncio.Event()
+
+        async def with_cleanup() -> None:
+            started.set()
+            try:
+                await asyncio.sleep(30)
+            finally:
+                await asyncio.sleep(0.02)
+                cleaned.set()
+
+        outer = asyncio.create_task(_bounded(with_cleanup(), time.monotonic() + 30, 30))
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+
+        outer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await outer
+
+        # Cleanup already finished before _bounded propagated CancelledError.
+        assert cleaned.is_set()
+
+    @pytest.mark.asyncio
+    async def test_cancelling_bounded_observes_cleanup_error_from_child(self):
+        loop = asyncio.get_running_loop()
+        loop_errors: list[dict] = []
+        previous_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+        started = asyncio.Event()
+        rogue_raised = asyncio.Event()
+
+        async def rogue() -> None:
+            started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                rogue_raised.set()
+                raise ValueError("cleanup blew up") from None
+
+        try:
+            outer = asyncio.create_task(_bounded(rogue(), time.monotonic() + 30, 30))
+            await asyncio.wait_for(started.wait(), timeout=5.0)
+
+            outer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await outer
+
+            assert rogue_raised.is_set()
+            # Drop the last reference so any unretrieved exception is reported now.
+            del outer
+            gc.collect()
+            assert loop_errors == []
+        finally:
+            loop.set_exception_handler(previous_handler)
+
+    @pytest.mark.asyncio
+    async def test_cancelling_bounded_abandons_stubborn_child_after_grace(self, monkeypatch):
+        monkeypatch.setattr(engine, "_CANCEL_GRACE_S", 0.05)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        child_ref: list[asyncio.Task] = []
+
+        async def stubborn() -> None:
+            task = asyncio.current_task()
+            assert task is not None
+            child_ref.append(task)
+            started.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass
+
+        try:
+            outer = asyncio.create_task(_bounded(stubborn(), time.monotonic() + 30, 30))
+            await asyncio.wait_for(started.wait(), timeout=5.0)
+
+            outer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await outer
+
+            child = child_ref[0]
+            assert not child.done()
+            assert child not in asyncio.all_tasks()
+        finally:
+            release.set()
+            await asyncio.sleep(0)
+        assert child_ref[0].done()
+
+    @pytest.mark.asyncio
+    async def test_cancelling_during_timeout_grace_propagates_cancelled_error(self, monkeypatch):
+        monkeypatch.setattr(engine, "_CANCEL_GRACE_S", 5.0)
+        in_grace = asyncio.Event()
+        release = asyncio.Event()
+        child_ref: list[asyncio.Task] = []
+
+        async def stubborn() -> None:
+            task = asyncio.current_task()
+            assert task is not None
+            child_ref.append(task)
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    in_grace.set()
+
+        try:
+            outer = asyncio.create_task(_bounded(stubborn(), time.monotonic() + 0.01, 0.01))
+            await asyncio.wait_for(in_grace.wait(), timeout=5.0)
+
+            outer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await outer
+
+            child = child_ref[0]
+            assert not child.done()
+            assert child not in asyncio.all_tasks()
+        finally:
+            release.set()
+            await asyncio.sleep(0)
+        assert child_ref[0].done()
+
+    @pytest.mark.asyncio
+    async def test_cancelling_evaluate_async_with_timeout_stops_all_in_flight_cases(self):
+        cases = 3
+        started_count = 0
+        all_started = asyncio.Event()
+        cancelled_cases: set[int] = set()
+
+        async def slow_task(x):
+            nonlocal started_count
+            started_count += 1
+            if started_count == cases:
+                all_started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled_cases.add(x)
+                raise
+            return x
+
+        run_task = asyncio.create_task(
+            evaluate_async(
+                name="cancel-bounded",
+                dataset=_ds(cases),
+                task=slow_task,
+                scorers=[lambda ctx: 1.0],
+                max_concurrency=cases,
+                timeout=60,
+                local=True,
+                progress=False,
+            )
+        )
+        await asyncio.wait_for(all_started.wait(), timeout=5.0)
+
+        run_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_task
+
+        assert cancelled_cases == set(range(cases))
